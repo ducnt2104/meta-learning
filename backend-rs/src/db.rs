@@ -105,8 +105,8 @@ impl DbManager {
         let mut opts = ClientOptions::parse(uri)
             .await
             .map_err(|e| format!("Invalid MONGODB_URI: {e}"))?;
-        opts.max_pool_size = Some(10);
-        opts.min_pool_size = Some(1);
+        opts.max_pool_size = Some(self.config.mongodb_max_pool_size);
+        opts.min_pool_size = Some(self.config.mongodb_min_pool_size);
         opts.connect_timeout = Some(Duration::from_secs(5));
         opts.server_selection_timeout = Some(Duration::from_secs(5));
         opts.app_name = Some("metalearn-ai-backend".to_string());
@@ -124,6 +124,9 @@ impl DbManager {
         }
         if let Err(e) = seed_admin_if_missing(&db, &self.config).await {
             tracing::warn!(error = %e, "Failed to auto-seed Super Admin account");
+        }
+        if let Err(e) = crate::seed::seed_if_empty(&db, &self.config).await {
+            tracing::warn!(error = %e, "Failed to run idempotent demo seed");
         }
 
         tracing::info!(db = %self.config.mongodb_db_name, "Connected to MongoDB successfully");
@@ -242,6 +245,36 @@ async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
                 .options(
                     IndexOptions::builder()
                         .expire_after(Duration::from_secs(86_400))
+                        .build(),
+                )
+                .build(),
+        ])
+        .await?;
+
+    // shared_library (Upgrade Module 2)
+    let library = db.collection::<mongodb::bson::Document>("shared_library");
+    library
+        .create_indexes([
+            IndexModel::builder()
+                .keys(doc! { "id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "slug": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "is_verified": 1, "usage_count": -1 })
+                .build(),
+            IndexModel::builder()
+                .keys(doc! {
+                    "title": "text",
+                    "normalized_keywords": "text",
+                    "subject": "text"
+                })
+                .options(
+                    IndexOptions::builder()
+                        .default_language("none".to_string())
                         .build(),
                 )
                 .build(),

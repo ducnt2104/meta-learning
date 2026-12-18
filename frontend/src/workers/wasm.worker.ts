@@ -1,0 +1,287 @@
+/// <reference lib="webworker" />
+
+interface RawWasmModule {
+  default?: () => Promise<unknown>;
+  parse_exam_text?: (raw: string) => string;
+  score_draft?: (answersJson: string, questionsJson: string) => string;
+  compute_exam_analytics?: (submissionsJson: string, questionsJson: string) => string;
+  compress_text?: (input: string) => string;
+  extract_csv_users?: (csv: string) => string;
+  detect_guesses?: (timingsJson: string, questionsJson: string, answersJson: string) => string;
+  fuzzy_search_library?: (
+    itemsJson: string,
+    query: string,
+    subjectFilter: string,
+    gradeFilter: string
+  ) => string;
+  compress_json_payload?: (jsonStr: string) => string;
+  analyze_timing_local?: (timingsJson: string, totalQuestions: number) => string;
+}
+
+interface WorkerRequest {
+  id: number;
+  fn: string;
+  args: unknown[];
+}
+
+const wasmModules = import.meta.glob<RawWasmModule>('../wasm-pkg/wasm_core.js');
+let cachedWasm: RawWasmModule | null = null;
+let initPromise: Promise<'wasm' | 'js'> | null = null;
+
+async function ensureInit(): Promise<'wasm' | 'js'> {
+  if (initPromise) return initPromise;
+  initPromise = (async () => {
+    const loader = wasmModules['../wasm-pkg/wasm_core.js'];
+    if (!loader) return 'js';
+    try {
+      const mod = await loader();
+      if (typeof mod.default === 'function') await mod.default();
+      if (typeof mod.parse_exam_text === 'function') {
+        cachedWasm = mod;
+        return 'wasm';
+      }
+    } catch {
+      // fall back to JS
+    }
+    return 'js';
+  })();
+  return initPromise;
+}
+
+function foldVi(input: string): string {
+  return (input || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/[^a-z0-9\s]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function subsequenceScore(query: string, target: string): number {
+  let qi = 0;
+  for (let ti = 0; ti < target.length && qi < query.length; ti++) {
+    if (target[ti] === query[qi]) qi++;
+  }
+  return qi === query.length ? Math.round((query.length / Math.max(target.length, 1)) * 20) : 0;
+}
+
+function jsFuzzySearch(itemsJson: string, query: string, subjectFilter: string, gradeFilter: string) {
+  const t0 = performance.now();
+  let items: Array<Record<string, unknown>> = [];
+  try {
+    items = JSON.parse(itemsJson);
+  } catch {
+    return { results: [], total: 0, elapsed_us: 0 };
+  }
+  const qFold = foldVi(query);
+  const sFold = foldVi(subjectFilter);
+  const gFold = foldVi(gradeFilter);
+  const qTokens = qFold ? qFold.split(' ').filter(Boolean) : [];
+
+  const results: Array<{ id: string; score: number; matched_fields: string[] }> = [];
+
+  for (const item of items) {
+    const id = String(item.id ?? '');
+    const title = String(item.title ?? '');
+    const subject = String(item.subject ?? '');
+    const grade = String(item.grade ?? '');
+    const desc = String(item.description ?? '');
+    const kwRaw = Array.isArray(item.keywords)
+      ? item.keywords.join(' ')
+      : String(item.normalized_keywords ?? item.keywords ?? '');
+
+    if (sFold && !foldVi(subject).includes(sFold)) continue;
+    if (gFold && !foldVi(grade).includes(gFold)) continue;
+
+    if (!qFold) {
+      results.push({ id, score: 1, matched_fields: [] });
+      continue;
+    }
+
+    const tFold = foldVi(title);
+    const subFold = foldVi(subject);
+    const kFold = foldVi(kwRaw);
+    const dFold = foldVi(desc);
+    const matched: string[] = [];
+    let score = 0;
+
+    if (tFold === qFold) {
+      score += 120;
+      matched.push('title');
+    } else if (tFold.includes(qFold)) {
+      score += 80;
+      matched.push('title');
+    }
+    if (kFold.includes(qFold)) {
+      score += 50;
+      matched.push('keywords');
+    }
+    if (subFold.includes(qFold)) {
+      score += 35;
+      matched.push('subject');
+    }
+    if (dFold.includes(qFold)) {
+      score += 25;
+      matched.push('description');
+    }
+    let tokenHits = 0;
+    for (const tok of qTokens) {
+      if (tFold.includes(tok)) {
+        score += 16;
+        tokenHits++;
+      } else if (kFold.includes(tok)) {
+        score += 10;
+        tokenHits++;
+      } else if (subFold.includes(tok) || dFold.includes(tok)) {
+        score += 6;
+        tokenHits++;
+      }
+    }
+    if (score === 0 && qFold.length >= 3) {
+      const sub = subsequenceScore(qFold.replace(/\s+/g, ''), tFold.replace(/\s+/g, ''));
+      if (sub > 0) {
+        score += sub;
+        matched.push('fuzzy');
+      }
+    }
+    if (tokenHits > 0 && matched.length === 0) matched.push('tokens');
+    if (score > 0) results.push({ id, score, matched_fields: Array.from(new Set(matched)) });
+  }
+
+  results.sort((a, b) => b.score - a.score);
+  const elapsed_us = Math.max(1, Math.round((performance.now() - t0) * 1000));
+  return { results, total: results.length, elapsed_us };
+}
+
+function jsCompressJson(jsonStr: string) {
+  const enc = new TextEncoder();
+  const original_bytes = enc.encode(jsonStr).length;
+  try {
+    const parsed = JSON.parse(jsonStr);
+    const minified = JSON.stringify(parsed);
+    const minified_bytes = enc.encode(minified).length;
+    const saved_percent =
+      original_bytes > 0
+        ? Math.max(0, Math.round(((original_bytes - minified_bytes) / original_bytes) * 1000) / 10)
+        : 0;
+    return { minified, original_bytes, minified_bytes, saved_percent };
+  } catch (e) {
+    return {
+      error: e instanceof Error ? e.message : 'Invalid JSON',
+      minified: jsonStr,
+      original_bytes,
+      minified_bytes: original_bytes,
+      saved_percent: 0,
+    };
+  }
+}
+
+function jsAnalyzeTiming(timingsJson: string, totalQuestions: number) {
+  let values: number[] = [];
+  try {
+    const raw = JSON.parse(timingsJson);
+    if (Array.isArray(raw)) {
+      values = raw
+        .map((x) => (typeof x === 'number' ? x : Number(x?.time_ms ?? 0)))
+        .filter((n) => Number.isFinite(n) && n > 0);
+    } else if (raw && typeof raw === 'object') {
+      values = Object.values(raw)
+        .map((x) => Number(x))
+        .filter((n) => Number.isFinite(n) && n > 0);
+    }
+  } catch {
+    values = [];
+  }
+  if (values.length === 0) {
+    return {
+      answered_count: 0,
+      total_questions: totalQuestions,
+      total_ms: 0,
+      avg_ms: 0,
+      median_ms: 0,
+      min_ms: 0,
+      max_ms: 0,
+      fast_count: 0,
+      pacing_status: 'idle',
+      summary: 'Chưa có dữ liệu thời gian từng câu.',
+    };
+  }
+  const sorted = [...values].sort((a, b) => a - b);
+  const total_ms = sorted.reduce((a, b) => a + b, 0);
+  const avg_ms = Math.round(total_ms / sorted.length);
+  const median_ms =
+    sorted.length % 2 === 1
+      ? sorted[Math.floor(sorted.length / 2)]
+      : Math.round((sorted[sorted.length / 2 - 1] + sorted[sorted.length / 2]) / 2);
+  const fast_count = sorted.filter((v) => v < 3000).length;
+  const pacing_status =
+    fast_count >= Math.ceil(sorted.length * 0.4) || avg_ms < 3500
+      ? 'rushed'
+      : avg_ms > 90000
+      ? 'slow'
+      : 'good';
+  const summary =
+    pacing_status === 'rushed'
+      ? `Phản xạ khá nhanh (${fast_count} câu < 3s) — nên đọc kỹ đề hơn.`
+      : pacing_status === 'slow'
+      ? 'Thời gian trung bình mỗi câu hơi cao — luyện tập thêm để tăng tốc.'
+      : 'Nhịp độ làm bài ổn định và cân đối.';
+  return {
+    answered_count: sorted.length,
+    total_questions: totalQuestions,
+    total_ms,
+    avg_ms,
+    median_ms,
+    min_ms: sorted[0],
+    max_ms: sorted[sorted.length - 1],
+    fast_count,
+    pacing_status,
+    summary,
+  };
+}
+
+self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
+  const { id, fn, args } = event.data;
+  try {
+    const mode = await ensureInit();
+    if (mode === 'wasm' && cachedWasm) {
+      const wasmFn = cachedWasm[fn as keyof RawWasmModule];
+      if (typeof wasmFn === 'function') {
+        const resultStr = (wasmFn as (...a: unknown[]) => string)(...args);
+        self.postMessage({ id, ok: true, mode: 'wasm', data: JSON.parse(resultStr) });
+        return;
+      }
+    }
+
+    // Worker-side JS fallback for new v2 exports (existing 6 fall back to main-thread TS if WASM absent)
+    if (fn === 'fuzzy_search_library') {
+      const data = jsFuzzySearch(String(args[0]), String(args[1]), String(args[2]), String(args[3]));
+      self.postMessage({ id, ok: true, mode: 'js', data });
+      return;
+    }
+    if (fn === 'compress_json_payload') {
+      const data = jsCompressJson(String(args[0]));
+      self.postMessage({ id, ok: true, mode: 'js', data });
+      return;
+    }
+    if (fn === 'analyze_timing_local') {
+      const data = jsAnalyzeTiming(String(args[0]), Number(args[1] || 0));
+      self.postMessage({ id, ok: true, mode: 'js', data });
+      return;
+    }
+    if (fn === '__init__') {
+      self.postMessage({ id, ok: true, mode, data: { mode } });
+      return;
+    }
+    self.postMessage({ id, ok: false, mode: 'js', error: 'FALLBACK_MAIN' });
+  } catch (err) {
+    self.postMessage({
+      id,
+      ok: false,
+      mode: 'js',
+      error: err instanceof Error ? err.message : 'WORKER_ERROR',
+    });
+  }
+};

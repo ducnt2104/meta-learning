@@ -6,8 +6,12 @@
     <title>MetaLearn AI — Học tập Thích ứng & Khảo thí Thông minh</title>
     <meta
       name="description"
-      content="Nền tảng học tập cá nhân hóa với chẩn đoán năng lực 4 lớp trong 5 phút, phòng thí nghiệm ảo tương tác và hệ thống khảo thí Azota-Plus."
+      content="Nền tảng học tập cá nhân hóa với chẩn đoán năng lực 4 lớp trong 5 phút, phòng thí nghiệm ảo tương tác offline và hệ thống khảo thí Azota-Plus."
     />
+    <meta name="theme-color" content="#1966db" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="apple-touch-icon" href="/icon.svg" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
@@ -18,9 +22,15 @@
       (function () {
         try {
           var saved = localStorage.getItem('metalearn_theme');
-          var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
-          if (saved === 'dark' || (!saved && prefersDark)) {
-            document.documentElement.classList.add('dark');
+          var root = document.documentElement;
+          if (saved === 'dark') {
+            root.classList.add('dark');
+          } else if (saved === 'tet') {
+            root.classList.add('theme-tet');
+          } else if (saved === 'xmas') {
+            root.classList.add('theme-xmas');
+          } else if (!saved && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            root.classList.add('dark');
           }
         } catch (e) {}
       })();

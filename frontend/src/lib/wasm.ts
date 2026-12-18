@@ -1,8 +1,11 @@
 import type {
   Difficulty,
   ExamAnalytics,
+  FuzzySearchResult,
+  JsonCompressResult,
   Question,
   SubmissionResult,
+  TimingAnalysisResult,
   UserRole,
   WasmCompressResult,
   WasmCsvUserRow,
@@ -21,6 +24,14 @@ interface RawWasmModule {
   compress_text?: (input: string) => string;
   extract_csv_users?: (csv: string) => string;
   detect_guesses?: (timingsJson: string, questionsJson: string, answersJson: string) => string;
+  fuzzy_search_library?: (
+    itemsJson: string,
+    query: string,
+    subjectFilter: string,
+    gradeFilter: string
+  ) => string;
+  compress_json_payload?: (jsonStr: string) => string;
+  analyze_timing_local?: (timingsJson: string, totalQuestions: number) => string;
 }
 
 const wasmModules = import.meta.glob<RawWasmModule>('../wasm-pkg/wasm_core.js');
@@ -29,6 +40,68 @@ let cachedWasm: RawWasmModule | null = null;
 let engineMode: 'wasm' | 'js' = 'js';
 let initPromise: Promise<'wasm' | 'js'> | null = null;
 const listeners = new Set<(mode: 'wasm' | 'js') => void>();
+
+// Web Worker RPC bridge (keeps main thread 60fps!)
+let workerInstance: Worker | null = null;
+let workerFailed = false;
+let nextRpcId = 1;
+const pendingRpcs = new Map<
+  number,
+  { resolve: (val: unknown) => void; reject: (err: Error) => void }
+>();
+
+function getWorker(): Worker | null {
+  if (workerFailed || typeof Worker === 'undefined') return null;
+  if (workerInstance) return workerInstance;
+  try {
+    const w = new Worker(new URL('../workers/wasm.worker.ts', import.meta.url), {
+      type: 'module',
+    });
+    w.onmessage = (ev: MessageEvent<{ id: number; ok: boolean; mode?: 'wasm' | 'js'; data?: unknown; error?: string }>) => {
+      const { id, ok, mode, data, error } = ev.data;
+      if (mode) setMode(mode);
+      const entry = pendingRpcs.get(id);
+      if (!entry) return;
+      pendingRpcs.delete(id);
+      if (ok) entry.resolve(data);
+      else entry.reject(new Error(error || 'WORKER_RPC_FAILED'));
+    };
+    w.onerror = () => {
+      workerFailed = true;
+      workerInstance = null;
+      pendingRpcs.forEach((p) => p.reject(new Error('WORKER_CRASHED')));
+      pendingRpcs.clear();
+    };
+    workerInstance = w;
+    return w;
+  } catch {
+    workerFailed = true;
+    return null;
+  }
+}
+
+async function callWorker<T>(fn: string, args: unknown[]): Promise<T | null> {
+  const w = getWorker();
+  if (!w) return null;
+  const id = nextRpcId++;
+  return new Promise<T | null>((resolve) => {
+    const timer = setTimeout(() => {
+      pendingRpcs.delete(id);
+      resolve(null);
+    }, 10000);
+    pendingRpcs.set(id, {
+      resolve: (val) => {
+        clearTimeout(timer);
+        resolve(val as T);
+      },
+      reject: () => {
+        clearTimeout(timer);
+        resolve(null);
+      },
+    });
+    w.postMessage({ id, fn, args });
+  });
+}
 
 export function getEngineMode(): 'wasm' | 'js' {
   return engineMode;
@@ -51,6 +124,11 @@ function setMode(mode: 'wasm' | 'js'): void {
 export async function initWasm(): Promise<'wasm' | 'js'> {
   if (initPromise) return initPromise;
   initPromise = (async () => {
+    const workerRes = await callWorker<{ mode: 'wasm' | 'js' }>('__init__', []);
+    if (workerRes?.mode === 'wasm') {
+      setMode('wasm');
+      return 'wasm';
+    }
     const loader = wasmModules['../wasm-pkg/wasm_core.js'];
     if (!loader) {
       setMode('js');
@@ -442,6 +520,8 @@ function jsDetectGuesses(
 // ============================================================
 
 export async function parseExamText(raw: string): Promise<WasmParseResult> {
+  const fromWorker = await callWorker<WasmParseResult>('parse_exam_text', [raw]);
+  if (fromWorker) return fromWorker;
   await initWasm();
   if (cachedWasm?.parse_exam_text) {
     try {
@@ -457,6 +537,11 @@ export async function scoreDraft(
   answers: Record<string, number | null>,
   questions: Question[]
 ): Promise<WasmScoreDraftResult> {
+  const fromWorker = await callWorker<WasmScoreDraftResult>('score_draft', [
+    JSON.stringify(answers),
+    JSON.stringify(questions),
+  ]);
+  if (fromWorker) return fromWorker;
   await initWasm();
   if (cachedWasm?.score_draft) {
     try {
@@ -474,6 +559,11 @@ export async function computeExamAnalytics(
   submissions: SubmissionResult[],
   questions: Question[]
 ): Promise<ExamAnalytics> {
+  const fromWorker = await callWorker<ExamAnalytics>('compute_exam_analytics', [
+    JSON.stringify(submissions),
+    JSON.stringify(questions),
+  ]);
+  if (fromWorker) return fromWorker;
   await initWasm();
   if (cachedWasm?.compute_exam_analytics) {
     try {
@@ -488,6 +578,8 @@ export async function computeExamAnalytics(
 }
 
 export async function compressText(input: string): Promise<WasmCompressResult> {
+  const fromWorker = await callWorker<WasmCompressResult>('compress_text', [input]);
+  if (fromWorker) return fromWorker;
   await initWasm();
   if (cachedWasm?.compress_text) {
     try {
@@ -500,6 +592,8 @@ export async function compressText(input: string): Promise<WasmCompressResult> {
 }
 
 export async function extractCsvUsers(csv: string): Promise<WasmCsvUsersResult> {
+  const fromWorker = await callWorker<WasmCsvUsersResult>('extract_csv_users', [csv]);
+  if (fromWorker) return fromWorker;
   await initWasm();
   if (cachedWasm?.extract_csv_users) {
     try {
@@ -516,6 +610,13 @@ export async function detectGuesses(
   questions: Question[],
   answers: Record<string, number | null>
 ): Promise<WasmGuessFlag[]> {
+  const fromWorker = await callWorker<WasmGuessFlag[] | { flagged?: WasmGuessFlag[]; guesses?: WasmGuessFlag[] }>(
+    'detect_guesses',
+    [JSON.stringify(timings), JSON.stringify(questions), JSON.stringify(answers)]
+  );
+  if (fromWorker) {
+    return Array.isArray(fromWorker) ? fromWorker : fromWorker.flagged || fromWorker.guesses || [];
+  }
   await initWasm();
   if (cachedWasm?.detect_guesses) {
     try {
@@ -528,4 +629,110 @@ export async function detectGuesses(
     }
   }
   return jsDetectGuesses(timings, questions, answers);
+}
+
+// ============================================================
+// Upgrade Module 2 Exports (Web Worker off-main-thread first!)
+// ============================================================
+
+function foldViMain(input: string): string {
+  return (input || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/[^a-z0-9\s]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export async function fuzzySearchLibrary(
+  items: Array<Record<string, unknown>>,
+  query: string,
+  subjectFilter = '',
+  gradeFilter = ''
+): Promise<FuzzySearchResult> {
+  const itemsJson = JSON.stringify(items);
+  const fromWorker = await callWorker<FuzzySearchResult>('fuzzy_search_library', [
+    itemsJson,
+    query,
+    subjectFilter,
+    gradeFilter,
+  ]);
+  if (fromWorker) return fromWorker;
+  const t0 = performance.now();
+  const qFold = foldViMain(query);
+  const sFold = foldViMain(subjectFilter);
+  const gFold = foldViMain(gradeFilter);
+  const results = items
+    .filter((it) => {
+      if (sFold && !foldViMain(String(it.subject ?? '')).includes(sFold)) return false;
+      if (gFold && !foldViMain(String(it.grade ?? '')).includes(gFold)) return false;
+      if (!qFold) return true;
+      const hay = foldViMain(`${it.title ?? ''} ${it.subject ?? ''} ${it.description ?? ''} ${it.normalized_keywords ?? ''}`);
+      return hay.includes(qFold);
+    })
+    .map((it) => ({ id: String(it.id ?? ''), score: 10, matched_fields: ['title'] }));
+  return { results, total: results.length, elapsed_us: Math.max(1, Math.round((performance.now() - t0) * 1000)) };
+}
+
+export async function compressJsonPayload(jsonStr: string): Promise<JsonCompressResult> {
+  const fromWorker = await callWorker<JsonCompressResult>('compress_json_payload', [jsonStr]);
+  if (fromWorker) return fromWorker;
+  const enc = new TextEncoder();
+  const original_bytes = enc.encode(jsonStr).length;
+  try {
+    const minified = JSON.stringify(JSON.parse(jsonStr));
+    const minified_bytes = enc.encode(minified).length;
+    const saved_percent =
+      original_bytes > 0 ? Math.max(0, Math.round(((original_bytes - minified_bytes) / original_bytes) * 1000) / 10) : 0;
+    return { minified, original_bytes, minified_bytes, saved_percent };
+  } catch (e) {
+    return { error: String(e), minified: jsonStr, original_bytes, minified_bytes: original_bytes, saved_percent: 0 };
+  }
+}
+
+export async function analyzeTimingLocal(
+  timings: Record<string, number> | Array<{ question_id: string; time_ms: number }> | number[],
+  totalQuestions: number
+): Promise<TimingAnalysisResult> {
+  const json = JSON.stringify(timings);
+  const fromWorker = await callWorker<TimingAnalysisResult>('analyze_timing_local', [json, totalQuestions]);
+  if (fromWorker) return fromWorker;
+  const values = (Array.isArray(timings)
+    ? timings.map((x) => (typeof x === 'number' ? x : x.time_ms))
+    : Object.values(timings)
+  ).filter((n) => Number.isFinite(n) && n > 0);
+  if (values.length === 0) {
+    return {
+      answered_count: 0,
+      total_questions: totalQuestions,
+      total_ms: 0,
+      avg_ms: 0,
+      median_ms: 0,
+      min_ms: 0,
+      max_ms: 0,
+      fast_count: 0,
+      pacing_status: 'idle',
+      summary: 'Chưa có dữ liệu thời gian từng câu.',
+    };
+  }
+  const sorted = [...values].sort((a, b) => a - b);
+  const total_ms = sorted.reduce((a, b) => a + b, 0);
+  const avg_ms = Math.round(total_ms / sorted.length);
+  const median_ms = sorted[Math.floor(sorted.length / 2)];
+  const fast_count = sorted.filter((v) => v < 3000).length;
+  const pacing_status = fast_count >= Math.ceil(sorted.length * 0.4) || avg_ms < 3500 ? 'rushed' : avg_ms > 90000 ? 'slow' : 'good';
+  return {
+    answered_count: sorted.length,
+    total_questions: totalQuestions,
+    total_ms,
+    avg_ms,
+    median_ms,
+    min_ms: sorted[0],
+    max_ms: sorted[sorted.length - 1],
+    fast_count,
+    pacing_status,
+    summary: pacing_status === 'rushed' ? `Phản xạ nhanh (${fast_count} câu < 3s).` : pacing_status === 'slow' ? 'Thời gian mỗi câu hơi cao.' : 'Nhịp độ làm bài cân đối.',
+  };
 }

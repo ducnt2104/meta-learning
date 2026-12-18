@@ -145,7 +145,7 @@ pub fn compress_text_impl(input: &str) -> CompressTextResult {
 }
 
 /// Remove Vietnamese diacritics and fold ASCII to lowercase for resilient header/role matching.
-fn fold_vietnamese(s: &str) -> String {
+pub(crate) fn fold_vietnamese(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.nfd() {
         match ch {
@@ -347,6 +347,36 @@ fn get_col(row: &[String], col: Option<usize>) -> String {
         .unwrap_or_default()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompressJsonResult {
+    pub minified: String,
+    pub original_bytes: usize,
+    pub minified_bytes: usize,
+    pub saved_percent: f64,
+}
+
+/// Lossless canonical JSON minification preserving all falsy/zero/null values (e.g. `correct_index: 0`, `selected_index: null`).
+pub fn compress_json_payload_impl(json_str: &str) -> Result<CompressJsonResult, String> {
+    let original_bytes = json_str.len();
+    let val: serde_json::Value =
+        serde_json::from_str(json_str).map_err(|e| format!("JSON không hợp lệ: {}", e))?;
+    let minified =
+        serde_json::to_string(&val).map_err(|e| format!("Lỗi tuần tự hóa JSON: {}", e))?;
+    let minified_bytes = minified.len();
+    let saved_percent = if original_bytes > 0 {
+        let pct = ((original_bytes as f64 - minified_bytes as f64) / original_bytes as f64) * 100.0;
+        (pct.max(0.0) * 100.0).round() / 100.0
+    } else {
+        0.0
+    };
+    Ok(CompressJsonResult {
+        minified,
+        original_bytes,
+        minified_bytes,
+        saved_percent,
+    })
+}
+
 pub fn extract_csv_users_impl(csv: &str) -> ExtractCsvUsersResult {
     let stripped = csv.strip_prefix('\u{feff}').unwrap_or(csv);
     if stripped.trim().is_empty() {
@@ -525,5 +555,32 @@ hs03,hs03@school.edu.vn,Role Sai,SUPERMAN,123456,10A1\r\n";
         let res = extract_csv_users_impl(csv);
         assert_eq!(res.users.len(), 0);
         assert_eq!(res.errors.len(), 1);
+    }
+
+    #[test]
+    fn minifies_json_losslessly_preserving_zero_and_null() {
+        let raw = r#"{
+            "attempt_id": "att_123",
+            "answers": [
+                { "question_id": "q1", "selected_index": 0 },
+                { "question_id": "q2", "selected_index": null }
+            ],
+            "correct_index": 0,
+            "is_late": false,
+            "note": ""
+        }"#;
+        let res = compress_json_payload_impl(raw).unwrap();
+        assert!(res.minified_bytes < res.original_bytes);
+        assert!(res.saved_percent > 20.0);
+
+        let orig_val: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let mini_val: serde_json::Value = serde_json::from_str(&res.minified).unwrap();
+        assert_eq!(orig_val, mini_val);
+        assert_eq!(mini_val["correct_index"], 0);
+        assert!(mini_val["answers"][1]["selected_index"].is_null());
+        assert_eq!(mini_val["is_late"], false);
+        assert_eq!(mini_val["note"], "");
+
+        assert!(compress_json_payload_impl("{invalid").is_err());
     }
 }

@@ -130,3 +130,74 @@
     scroll-behavior: auto !important;
   }
 }
+
+/* ================= Seasonal High-Contrast Themes ================= */
+/* Tết Theme: Warm Crimson & Amber-Gold accents */
+html.theme-tet body {
+  background-color: #fffaf5;
+  color: #2b1612;
+}
+html.theme-tet .card {
+  border-color: #f3d5c1;
+  background-color: #ffffff;
+}
+html.theme-tet header,
+html.theme-tet aside {
+  border-color: #f3d5c1;
+  background-color: #fffdf9;
+}
+html.theme-tet .btn-accent {
+  background-color: #b91c1c;
+  color: #fffbeb;
+}
+html.theme-tet .btn-accent:hover {
+  background-color: #991b1b;
+}
+html.theme-tet .badge-accent {
+  border-color: #f59e0b;
+  background-color: #fffbeb;
+  color: #9a3412;
+}
+
+/* Giáng sinh (Xmas) Theme: Crisp Pine Green & Berry Red accents */
+html.theme-xmas body {
+  background-color: #f4fbf7;
+  color: #0e241b;
+}
+html.theme-xmas .card {
+  border-color: #c7e2d3;
+  background-color: #ffffff;
+}
+html.theme-xmas header,
+html.theme-xmas aside {
+  border-color: #c7e2d3;
+  background-color: #fafffc;
+}
+html.theme-xmas .btn-accent {
+  background-color: #166534;
+  color: #f0fdf4;
+}
+html.theme-xmas .btn-accent:hover {
+  background-color: #14532d;
+}
+html.theme-xmas .badge-accent {
+  border-color: #fca5a5;
+  background-color: #fef2f2;
+  color: #991b1b;
+}
+
+/* Mobile bottom-sheet safe slide animation */
+@keyframes sheet-up {
+  from {
+    opacity: 0;
+    transform: translateY(18px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.animate-sheet-up {
+  animation: sheet-up 0.22s cubic-bezier(0.23, 1, 0.32, 1);
+}
+

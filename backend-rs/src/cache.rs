@@ -1,0 +1,148 @@
+use crate::analytics::LeaderboardEntry;
+use crate::models::{Exam, SharedLabItem, SharedLabManifestItem};
+use crate::routes::exams::PublicExamMeta;
+use moka::future::Cache;
+use serde::Serialize;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub hit_rate: f64,
+}
+
+pub struct AppCache {
+    pub public_exams: Cache<String, PublicExamMeta>,
+    pub exams_by_code: Cache<String, Exam>,
+    pub leaderboards: Cache<String, Vec<LeaderboardEntry>>,
+    pub shared_library_manifest: Cache<String, Vec<SharedLabManifestItem>>,
+    pub shared_library_list: Cache<String, Vec<SharedLabManifestItem>>,
+    pub shared_library_item: Cache<String, SharedLabItem>,
+    pub ai_cache: Cache<String, (String, String)>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+impl AppCache {
+    pub fn new() -> Self {
+        Self {
+            public_exams: Cache::builder()
+                .max_capacity(500)
+                .time_to_live(Duration::from_secs(120))
+                .build(),
+            exams_by_code: Cache::builder()
+                .max_capacity(500)
+                .time_to_live(Duration::from_secs(120))
+                .build(),
+            leaderboards: Cache::builder()
+                .max_capacity(500)
+                .time_to_live(Duration::from_secs(15))
+                .build(),
+            shared_library_manifest: Cache::builder()
+                .max_capacity(20)
+                .time_to_live(Duration::from_secs(60))
+                .build(),
+            shared_library_list: Cache::builder()
+                .max_capacity(100)
+                .time_to_live(Duration::from_secs(60))
+                .build(),
+            shared_library_item: Cache::builder()
+                .max_capacity(200)
+                .time_to_live(Duration::from_secs(300))
+                .build(),
+            ai_cache: Cache::builder()
+                .max_capacity(200)
+                .time_to_live(Duration::from_secs(900))
+                .build(),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+        }
+    }
+
+    pub fn record_hit(&self) {
+        self.hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_miss(&self) {
+        self.misses.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn stats(&self) -> CacheStats {
+        let hits = self.hits.load(Ordering::Relaxed);
+        let misses = self.misses.load(Ordering::Relaxed);
+        let total = hits + misses;
+        let hit_rate = if total == 0 {
+            0.0
+        } else {
+            ((hits as f64 / total as f64) * 10000.0).round() / 10000.0
+        };
+        CacheStats {
+            hits,
+            misses,
+            hit_rate,
+        }
+    }
+
+    pub async fn invalidate_exam(&self, share_code: &str, exam_id: &str) {
+        let code = share_code.trim().to_ascii_uppercase();
+        self.public_exams.invalidate(&code).await;
+        self.exams_by_code.invalidate(&code).await;
+        self.leaderboards.invalidate(exam_id).await;
+    }
+
+    pub async fn invalidate_leaderboard(&self, exam_id: &str) {
+        self.leaderboards.invalidate(exam_id).await;
+    }
+
+    pub async fn invalidate_library(&self) {
+        self.shared_library_manifest.invalidate_all();
+        self.shared_library_list.invalidate_all();
+        self.shared_library_item.invalidate_all();
+    }
+
+    pub async fn invalidate_all(&self) {
+        self.public_exams.invalidate_all();
+        self.exams_by_code.invalidate_all();
+        self.leaderboards.invalidate_all();
+        self.shared_library_manifest.invalidate_all();
+        self.shared_library_list.invalidate_all();
+        self.shared_library_item.invalidate_all();
+        self.ai_cache.invalidate_all();
+    }
+}
+
+impl Default for AppCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cache_hit_miss_stats_and_invalidation() {
+        let cache = AppCache::new();
+        assert_eq!(cache.stats().hits, 0);
+        assert_eq!(cache.stats().misses, 0);
+        assert_eq!(cache.stats().hit_rate, 0.0);
+
+        // Miss then insert then hit
+        assert!(cache.leaderboards.get("exam-1").await.is_none());
+        cache.record_miss();
+        cache.leaderboards.insert("exam-1".to_string(), vec![]).await;
+
+        assert!(cache.leaderboards.get("exam-1").await.is_some());
+        cache.record_hit();
+        let st = cache.stats();
+        assert_eq!(st.hits, 1);
+        assert_eq!(st.misses, 1);
+        assert_eq!(st.hit_rate, 0.5);
+
+        cache.invalidate_leaderboard("exam-1").await;
+        assert!(cache.leaderboards.get("exam-1").await.is_none());
+    }
+}

@@ -1,7 +1,9 @@
 use crate::auth::{hash_password, normalize_email, normalize_username, AuthUser};
+use crate::cache::CacheStats;
 use crate::error::{AppError, AppResult};
 use crate::gemini::PoolSummary;
-use crate::models::{now_iso, Role, User, UserPublic};
+use crate::models::{now_iso, AuditEvent, Role, User, UserPublic};
+use crate::seed::SeedSummary;
 use crate::state::AppState;
 use axum::extract::{Path, Query, State};
 use axum::Json;
@@ -21,6 +23,9 @@ pub struct AdminStatsResponse {
     pub total_exams: u64,
     pub total_submissions: u64,
     pub total_learning_paths: u64,
+    pub total_library_labs: u64,
+    pub cache_stats: CacheStats,
+    pub recent_events: Vec<AuditEvent>,
     pub gemini_pool: PoolSummary,
 }
 
@@ -117,6 +122,7 @@ pub async fn get_stats(State(state): State<AppState>, auth: AuthUser) -> AppResu
     let exams_col = db.collection::<Document>("exams");
     let subs_col = db.collection::<Document>("submissions");
     let paths_col = db.collection::<Document>("learning_paths");
+    let lib_col = db.collection::<Document>("shared_library");
 
     let (
         total_users,
@@ -128,6 +134,7 @@ pub async fn get_stats(State(state): State<AppState>, auth: AuthUser) -> AppResu
         total_exams,
         total_submissions,
         total_learning_paths,
+        total_library_labs,
         gemini_pool,
     ) = tokio::join!(
         users.count_documents(doc! {}),
@@ -139,6 +146,7 @@ pub async fn get_stats(State(state): State<AppState>, auth: AuthUser) -> AppResu
         exams_col.count_documents(doc! {}),
         subs_col.count_documents(doc! {}),
         paths_col.count_documents(doc! {}),
+        lib_col.count_documents(doc! {}),
         async { Ok::<_, mongodb::error::Error>(state.gemini.summary().await) }
     );
 
@@ -152,6 +160,9 @@ pub async fn get_stats(State(state): State<AppState>, auth: AuthUser) -> AppResu
         total_exams: total_exams?,
         total_submissions: total_submissions?,
         total_learning_paths: total_learning_paths?,
+        total_library_labs: total_library_labs?,
+        cache_stats: state.cache.stats(),
+        recent_events: state.worker.recent_events(),
         gemini_pool: gemini_pool.unwrap_or(PoolSummary {
             total: 0,
             healthy: 0,
@@ -546,4 +557,31 @@ pub async fn reset_key(
         .ok_or_else(|| AppError::not_found("Không tìm thấy API key trong pool."))?;
     let summary = state.gemini.summary().await;
     Ok(Json(serde_json::json!({ "key": key, "summary": summary })))
+}
+
+#[derive(Deserialize, Default)]
+pub struct SeedDemoRequest {
+    #[serde(default)]
+    pub reset: bool,
+}
+
+pub async fn seed_demo_endpoint(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    body: Option<Json<SeedDemoRequest>>,
+) -> AppResult<Json<SeedSummary>> {
+    auth.require_admin()?;
+    let reset = body.map(|b| b.reset).unwrap_or(false);
+    let db = state.db.get().await?;
+    let summary = crate::seed::seed_demo(&db, &state.config, reset).await?;
+    state.cache.invalidate_all().await;
+    state.worker.try_send(crate::worker::BgJob::RecordAuditEvent {
+        kind: "DEMO_SEEDED".to_string(),
+        message: format!(
+            "Nạp dữ liệu mẫu (reset={reset}): {} labs, {} exams, {} submissions",
+            summary.labs_inserted, summary.exams_inserted, summary.submissions_inserted
+        ),
+        actor: Some(auth.user.username),
+    });
+    Ok(Json(summary))
 }

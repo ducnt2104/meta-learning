@@ -397,18 +397,65 @@ pub async fn generate_virtual_lab(
         wrap_untrusted_input(&path.modules[module_idx].objective)
     );
 
-    let (html, source) = match state
-        .gemini
-        .generate(SYS_PROMPT_VIRTUAL_LAB, &prompt, None, false)
-        .await
-    {
-        Ok(raw) if raw.contains('<') && raw.len() > 200 => {
-            (sanitize_virtual_lab_html(&raw), "ai".to_string())
+    let lab_cache_key = format!(
+        "lab|{}|{}",
+        path.subject.trim().to_ascii_lowercase(),
+        topic_hint.trim().to_ascii_lowercase()
+    );
+    let (html, source) = if !req.force_regenerate {
+        if let Some((cached_html, cached_src)) = state.cache.ai_cache.get(&lab_cache_key).await {
+            state.cache.record_hit();
+            (cached_html, cached_src)
+        } else {
+            state.cache.record_miss();
+            let gemini = state.gemini.clone();
+            let cache = state.cache.clone();
+            let prompt_c = prompt.clone();
+            let key_c = lab_cache_key.clone();
+            let title_c = path.modules[module_idx].title.clone();
+            let topic_c = topic_hint.clone();
+            state
+                .singleflight_lab
+                .run(lab_cache_key, move || async move {
+                    let pair = match gemini
+                        .generate(SYS_PROMPT_VIRTUAL_LAB, &prompt_c, None, false)
+                        .await
+                    {
+                        Ok(raw) if raw.contains('<') && raw.len() > 200 => {
+                            (sanitize_virtual_lab_html(&raw), "ai".to_string())
+                        }
+                        _ => (
+                            curated_virtual_lab(&topic_c, &title_c),
+                            "template_fallback".to_string(),
+                        ),
+                    };
+                    cache.ai_cache.insert(key_c, pair.clone()).await;
+                    Ok(pair)
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    (
+                        curated_virtual_lab(&topic_hint, &path.modules[module_idx].title),
+                        "template_fallback".to_string(),
+                    )
+                })
         }
-        _ => (
-            curated_virtual_lab(&topic_hint, &path.modules[module_idx].title),
-            "template_fallback".to_string(),
-        ),
+    } else {
+        match state
+            .gemini
+            .generate(SYS_PROMPT_VIRTUAL_LAB, &prompt, None, false)
+            .await
+        {
+            Ok(raw) if raw.contains('<') && raw.len() > 200 => {
+                let pair = (sanitize_virtual_lab_html(&raw), "ai".to_string());
+                state.cache.ai_cache.insert(lab_cache_key, pair.clone()).await;
+                pair
+            }
+            _ => (
+                curated_virtual_lab(&topic_hint, &path.modules[module_idx].title),
+                "template_fallback".to_string(),
+            ),
+        }
     };
 
     path.modules[module_idx].virtual_lab_html = Some(html.clone());

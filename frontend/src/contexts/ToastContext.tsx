@@ -4,18 +4,29 @@ import { createId } from '@/lib/id';
 
 type ToastVariant = 'success' | 'error' | 'warning' | 'info';
 
+export interface ToastAction {
+  label: string;
+  onClick: () => void;
+}
+
+interface ToastOptions {
+  action?: ToastAction;
+  durationMs?: number;
+}
+
 interface ToastItem {
   id: string;
   message: string;
   variant: ToastVariant;
+  action?: ToastAction;
 }
 
 interface ToastContextValue {
   toast: {
-    success: (message: string) => void;
-    error: (message: string) => void;
-    warning: (message: string) => void;
-    info: (message: string) => void;
+    success: (message: string, options?: ToastOptions) => void;
+    error: (message: string, options?: ToastOptions) => void;
+    warning: (message: string, options?: ToastOptions) => void;
+    info: (message: string, options?: ToastOptions) => void;
   };
 }
 
@@ -29,19 +40,20 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const push = useCallback(
-    (variant: ToastVariant, message: string) => {
+    (variant: ToastVariant, message: string, options?: ToastOptions) => {
       const id = createId('toast');
-      setItems((prev) => [...prev.slice(-4), { id, message, variant }]);
-      setTimeout(() => remove(id), 4200);
+      setItems((prev) => [...prev.slice(-4), { id, message, variant, action: options?.action }]);
+      const delay = options?.durationMs ?? (options?.action ? 6500 : 4200);
+      setTimeout(() => remove(id), delay);
     },
     [remove]
   );
 
   const toast = {
-    success: (m: string) => push('success', m),
-    error: (m: string) => push('error', m),
-    warning: (m: string) => push('warning', m),
-    info: (m: string) => push('info', m),
+    success: (m: string, o?: ToastOptions) => push('success', m, o),
+    error: (m: string, o?: ToastOptions) => push('error', m, o),
+    warning: (m: string, o?: ToastOptions) => push('warning', m, o),
+    info: (m: string, o?: ToastOptions) => push('info', m, o),
   };
 
   return (
@@ -83,7 +95,21 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
               className={`pointer-events-auto flex items-start gap-2.5 rounded-xl border p-3.5 shadow-lg shadow-zinc-950/5 animate-fade-in ${colorCls}`}
             >
               <Icon className={`mt-0.5 h-4 w-4 shrink-0 ${iconCls}`} />
-              <p className="min-w-0 flex-1 text-sm leading-snug">{item.message}</p>
+              <div className="min-w-0 flex-1">
+                <p className="text-sm leading-snug">{item.message}</p>
+                {item.action && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      item.action?.onClick();
+                      remove(item.id);
+                    }}
+                    className="mt-1.5 inline-flex items-center rounded-md border border-zinc-200 bg-zinc-50 px-2.5 py-0.5 text-xs font-semibold text-accent-700 hover:bg-accent-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-accent-300"
+                  >
+                    {item.action.label}
+                  </button>
+                )}
+              </div>
               <button
                 type="button"
                 onClick={() => remove(item.id)}

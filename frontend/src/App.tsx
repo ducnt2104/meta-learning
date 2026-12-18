@@ -16,6 +16,7 @@ import { ExamCreatorPage } from '@/pages/ExamCreatorPage';
 import { ExamAnalyticsPage } from '@/pages/ExamAnalyticsPage';
 import { AdminDashboardPage } from '@/pages/AdminDashboardPage';
 import { NotFoundPage } from '@/pages/NotFoundPage';
+import { LibraryPage } from '@/pages/LibraryPage';
 
 export function App() {
   return (
@@ -28,7 +29,8 @@ export function App() {
               <Route path="/login" element={<LoginPage />} />
               <Route path="/register" element={<RegisterPage />} />
 
-              {/* Public / Guest-Friendly Learning & Exam Join */}
+              {/* Public / Guest-Friendly Learning, Library & Exam Join */}
+              <Route path="/library" element={<LibraryPage />} />
               <Route path="/learn" element={<LearnPage />} />
               <Route path="/learn/:pathId" element={<LearningPathPage />} />
               <Route path="/join" element={<JoinExamPage />} />

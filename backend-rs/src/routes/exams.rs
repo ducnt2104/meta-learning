@@ -8,6 +8,7 @@ use crate::models::{
     ExamAttempt, PublicQuestion, Question, QuestionTiming, Role, Submission, SubmissionDetail,
 };
 use crate::state::AppState;
+use crate::worker::BgJob;
 use argon2::password_hash::rand_core::{OsRng, RngCore};
 use axum::body::to_bytes;
 use axum::extract::{Multipart, Path, Request, State};
@@ -109,7 +110,7 @@ pub struct ParseExamJsonRequest {
     pub use_ai: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct PublicExamMeta {
     pub id: String,
     pub title: String,
@@ -408,11 +409,39 @@ pub async fn generate_exam_ai(
         }
     );
 
-    if let Ok(raw) = state
-        .gemini
-        .generate(SYS_PROMPT_EXAM_GEN, &prompt, None, true)
-        .await
-    {
+    let sf_key = format!(
+        "exam_ai|{}|{}|{}|{}|{count}|{}",
+        topic.to_ascii_lowercase(),
+        req.subject.to_ascii_lowercase(),
+        req.grade.to_ascii_lowercase(),
+        req.difficulty.to_ascii_lowercase(),
+        source_excerpt.len()
+    );
+    let ai_result = if let Some((cached_raw, _)) = state.cache.ai_cache.get(&sf_key).await {
+        state.cache.record_hit();
+        Ok(cached_raw)
+    } else {
+        state.cache.record_miss();
+        let gemini = state.gemini.clone();
+        let cache = state.cache.clone();
+        let prompt_c = prompt.clone();
+        let key_c = sf_key.clone();
+        state
+            .singleflight_text
+            .run(sf_key, move || async move {
+                let res = gemini
+                    .generate(SYS_PROMPT_EXAM_GEN, &prompt_c, None, true)
+                    .await?;
+                cache
+                    .ai_cache
+                    .insert(key_c, (res.clone(), "ai".to_string()))
+                    .await;
+                Ok(res)
+            })
+            .await
+    };
+
+    if let Ok(raw) = ai_result {
         let clean = strip_json_fences(&raw);
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&clean) {
             if let Some(arr) = val.get("questions").and_then(|v| v.as_array()) {
@@ -529,6 +558,7 @@ pub async fn update_exam(
         .find_one(doc! { "id": &id })
         .await?
         .ok_or_else(|| AppError::not_found("Không tìm thấy đề thi."))?;
+    state.cache.invalidate_exam(&updated.share_code, &updated.id).await;
     Ok(Json(updated))
 }
 
@@ -539,10 +569,11 @@ pub async fn delete_exam(
 ) -> AppResult<Json<serde_json::Value>> {
     auth.require_teacher_or_admin()?;
     let db = state.db.get().await?;
-    let _existing = find_owned_exam(&db, &id, &auth).await?;
+    let existing = find_owned_exam(&db, &id, &auth).await?;
     db.collection::<Exam>("exams").delete_one(doc! { "id": &id }).await?;
     db.collection::<Submission>("submissions").delete_many(doc! { "exam_id": &id }).await?;
     db.collection::<ExamAttempt>("exam_attempts").delete_many(doc! { "exam_id": &id }).await?;
+    state.cache.invalidate_exam(&existing.share_code, &existing.id).await;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -583,18 +614,38 @@ pub async fn duplicate_exam(
 // PUBLIC EXAM ACCESS, SERVER-TRACKED START & SUBMIT
 // =========================================================================
 
-pub async fn get_public_exam(
-    State(state): State<AppState>,
-    Path(share_code): Path<String>,
-) -> AppResult<Json<PublicExamMeta>> {
-    let code = share_code.trim().to_ascii_uppercase();
+pub async fn featured_exams(State(state): State<AppState>) -> AppResult<Json<Vec<PublicExamMeta>>> {
     let db = state.db.get().await?;
-    let exam = db
-        .collection::<Exam>("exams")
-        .find_one(doc! { "share_code": &code })
+    let col = db.collection::<Exam>("exams");
+    let preferred = vec!["TOAN11", "LY11PRO", "ENG2026", "TIN2026"];
+    let mut exams = col
+        .find(doc! { "share_code": { "$in": &preferred }, "is_published": true })
         .await?
-        .ok_or_else(|| AppError::not_found("Không tìm thấy đề thi với mã này."))?;
+        .try_collect::<Vec<_>>()
+        .await?;
 
+    if exams.is_empty() {
+        exams = col
+            .find(doc! { "is_published": true })
+            .sort(doc! { "created_at": -1 })
+            .limit(4)
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+    } else {
+        exams.sort_by_key(|e| {
+            preferred
+                .iter()
+                .position(|c| *c == e.share_code)
+                .unwrap_or(99)
+        });
+    }
+
+    let metas = exams.into_iter().map(exam_to_public_meta).collect();
+    Ok(Json(metas))
+}
+
+fn exam_to_public_meta(exam: Exam) -> PublicExamMeta {
     // NEVER leak correct_index or explanation on public GET!
     let questions = exam
         .questions
@@ -609,7 +660,7 @@ pub async fn get_public_exam(
         })
         .collect();
 
-    Ok(Json(PublicExamMeta {
+    PublicExamMeta {
         id: exam.id,
         title: exam.title,
         description: exam.description,
@@ -626,7 +677,55 @@ pub async fn get_public_exam(
         is_published: exam.is_published,
         question_count: exam.questions.len(),
         questions,
-    }))
+    }
+}
+
+async fn load_exam_by_code_cached(state: &AppState, db: &mongodb::Database, code: &str) -> AppResult<Exam> {
+    if let Some(cached) = state.cache.exams_by_code.get(code).await {
+        state.cache.record_hit();
+        return Ok(cached);
+    }
+    state.cache.record_miss();
+    let exam = db
+        .collection::<Exam>("exams")
+        .find_one(doc! { "share_code": code })
+        .await?
+        .ok_or_else(|| AppError::not_found("Không tìm thấy đề thi với mã này."))?;
+    state
+        .cache
+        .exams_by_code
+        .insert(code.to_string(), exam.clone())
+        .await;
+    Ok(exam)
+}
+
+pub async fn get_public_exam(
+    State(state): State<AppState>,
+    Path(share_code): Path<String>,
+) -> AppResult<Response> {
+    let code = share_code.trim().to_ascii_uppercase();
+    if let Some(cached) = state.cache.public_exams.get(&code).await {
+        state.cache.record_hit();
+        return Ok((
+            StatusCode::OK,
+            [(header::HeaderName::from_static("x-cache"), "HIT")],
+            Json(cached),
+        )
+            .into_response());
+    }
+    state.cache.record_miss();
+
+    let db = state.db.get().await?;
+    let exam = load_exam_by_code_cached(&state, &db, &code).await?;
+    let meta = exam_to_public_meta(exam);
+    state.cache.public_exams.insert(code, meta.clone()).await;
+
+    Ok((
+        StatusCode::OK,
+        [(header::HeaderName::from_static("x-cache"), "MISS")],
+        Json(meta),
+    )
+        .into_response())
 }
 
 pub async fn start_public_exam(
@@ -638,11 +737,7 @@ pub async fn start_public_exam(
 ) -> AppResult<Json<StartExamResponse>> {
     let code = share_code.trim().to_ascii_uppercase();
     let db = state.db.get().await?;
-    let exam = db
-        .collection::<Exam>("exams")
-        .find_one(doc! { "share_code": &code })
-        .await?
-        .ok_or_else(|| AppError::not_found("Không tìm thấy đề thi với mã này."))?;
+    let exam = load_exam_by_code_cached(&state, &db, &code).await?;
 
     if !exam.is_published {
         return Err(AppError::forbidden(
@@ -768,11 +863,7 @@ pub async fn submit_public_exam(
 ) -> AppResult<Json<SubmitExamResponse>> {
     let code = share_code.trim().to_ascii_uppercase();
     let db = state.db.get().await?;
-    let exam = db
-        .collection::<Exam>("exams")
-        .find_one(doc! { "share_code": &code })
-        .await?
-        .ok_or_else(|| AppError::not_found("Không tìm thấy đề thi."))?;
+    let exam = load_exam_by_code_cached(&state, &db, &code).await?;
 
     // Atomically lock attempt so double-submit race conditions are impossible
     let attempts_col = db.collection::<ExamAttempt>("exam_attempts");
@@ -850,6 +941,19 @@ pub async fn submit_public_exam(
         .insert_one(&submission)
         .await?;
 
+    // Non-blocking background post-processing (instant response to student)
+    state.worker.try_send(BgJob::InvalidateLeaderboard {
+        exam_id: exam.id.clone(),
+    });
+    state.worker.try_send(BgJob::RecomputeExamStats {
+        exam_id: exam.id.clone(),
+    });
+    state.worker.try_send(BgJob::RecordAuditEvent {
+        kind: "EXAM_SUBMITTED".to_string(),
+        message: format!("{} nộp đề {} ({:.2}/10)", submission.student_name, exam.share_code, score),
+        actor: Some(submission.student_name.clone()),
+    });
+
     if exam.show_result_immediately {
         Ok(Json(SubmitExamResponse {
             submission_id,
@@ -891,10 +995,22 @@ pub async fn get_leaderboard(
     State(state): State<AppState>,
     auth: AuthUser,
     Path(id): Path<String>,
-) -> AppResult<Json<Vec<LeaderboardEntry>>> {
+) -> AppResult<Response> {
     auth.require_teacher_or_admin()?;
     let db = state.db.get().await?;
     let exam = find_owned_exam(&db, &id, &auth).await?;
+
+    if let Some(cached) = state.cache.leaderboards.get(&exam.id).await {
+        state.cache.record_hit();
+        return Ok((
+            StatusCode::OK,
+            [(header::HeaderName::from_static("x-cache"), "HIT")],
+            Json(cached),
+        )
+            .into_response());
+    }
+    state.cache.record_miss();
+
     let subs = db
         .collection::<Submission>("submissions")
         .find(doc! { "exam_id": &exam.id })
@@ -902,7 +1018,15 @@ pub async fn get_leaderboard(
         .await?
         .try_collect::<Vec<_>>()
         .await?;
-    Ok(Json(crate::analytics::build_leaderboard(&subs)))
+    let lb: Vec<LeaderboardEntry> = crate::analytics::build_leaderboard(&subs);
+    state.cache.leaderboards.insert(exam.id, lb.clone()).await;
+
+    Ok((
+        StatusCode::OK,
+        [(header::HeaderName::from_static("x-cache"), "MISS")],
+        Json(lb),
+    )
+        .into_response())
 }
 
 pub async fn get_analytics(
@@ -1021,13 +1145,42 @@ pub async fn explain_question(
         wrap_untrusted_input(&format!("{}\n{}", req.question_content, opts_text))
     );
 
-    if let Ok(explanation) = state
-        .gemini
-        .generate(SYS_PROMPT_EXPLAIN, &prompt, None, false)
-        .await
-    {
+    let cache_key = format!(
+        "explain|{}|{sel_str}|{cor_str}|{}",
+        req.subject.to_ascii_lowercase(),
+        req.question_content.trim()
+    );
+    if let Some((cached, source)) = state.cache.ai_cache.get(&cache_key).await {
+        state.cache.record_hit();
         return Ok(Json(json!({
-            "explanation": explanation.trim(),
+            "explanation": cached,
+            "source": source
+        })));
+    }
+    state.cache.record_miss();
+
+    let gemini = state.gemini.clone();
+    let cache = state.cache.clone();
+    let prompt_c = prompt.clone();
+    let key_c = cache_key.clone();
+    let sf_res = state
+        .singleflight_text
+        .run(cache_key, move || async move {
+            let text = gemini
+                .generate(SYS_PROMPT_EXPLAIN, &prompt_c, None, false)
+                .await?;
+            let clean = text.trim().to_string();
+            cache
+                .ai_cache
+                .insert(key_c, (clean.clone(), "ai".to_string()))
+                .await;
+            Ok(clean)
+        })
+        .await;
+
+    if let Ok(explanation) = sf_res {
+        return Ok(Json(json!({
+            "explanation": explanation,
             "source": "ai"
         })));
     }

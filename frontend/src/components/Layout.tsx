@@ -4,6 +4,9 @@ import {
   BookOpen,
   CloudUpload,
   FilePlus2,
+  FlaskConical,
+  Flame,
+  Gift,
   GraduationCap,
   KeyRound,
   LayoutDashboard,
@@ -11,18 +14,24 @@ import {
   LogOut,
   Menu,
   Moon,
+  Search,
   ShieldCheck,
   Sparkles,
   Sun,
   UserPlus,
+  Wifi,
+  WifiOff,
   X,
 } from 'lucide-react';
 import { BrandLogo } from './BrandLogo';
 import { EngineBadge } from './EngineBadge';
 import { SyncGuestModal } from './SyncGuestModal';
+import { CommandPalette } from './CommandPalette';
 import { useAuth } from '@/contexts/AuthContext';
-import { useTheme } from '@/contexts/ThemeContext';
+import { useTheme, type ThemeMode } from '@/contexts/ThemeContext';
+import { useToast } from '@/contexts/ToastContext';
 import { getGuestItemCount } from '@/lib/indexedDb';
+import { flushSubmissionQueue, subscribeQueueCount } from '@/lib/offlineQueue';
 import { getInitials, roleLabel } from '@/lib/format';
 
 interface NavItem {
@@ -31,13 +40,26 @@ interface NavItem {
   icon: React.ComponentType<{ className?: string }>;
 }
 
+const THEME_CYCLE: ThemeMode[] = ['light', 'dark', 'tet', 'xmas'];
+const THEME_META: Record<ThemeMode, { label: string; icon: React.ComponentType<{ className?: string }> }> = {
+  light: { label: 'Sáng', icon: Sun },
+  dark: { label: 'Tối', icon: Moon },
+  tet: { label: 'Tết', icon: Flame },
+  xmas: { label: 'Noel', icon: Gift },
+};
+
 export function Layout({ children }: { children: React.ReactNode }) {
   const { user, isAuthenticated, logout } = useAuth();
-  const { theme, toggleTheme } = useTheme();
+  const { theme, setTheme } = useTheme();
+  const toast = useToast();
   const navigate = useNavigate();
+
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [syncOpen, setSyncOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const [localCounts, setLocalCounts] = useState({ paths: 0, submissions: 0 });
+  const [isOnline, setIsOnline] = useState(() => (typeof navigator !== 'undefined' ? navigator.onLine : true));
+  const [queuedCount, setQueuedCount] = useState(0);
 
   const refreshGuestCounts = () => {
     getGuestItemCount().then(setLocalCounts).catch(() => {});
@@ -51,7 +73,47 @@ export function Layout({ children }: { children: React.ReactNode }) {
     }
   }, [isAuthenticated]);
 
+  // Global Ctrl+K / Cmd+K shortcut
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setPaletteOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  // Online / Offline & Offline submission queue sync indicator
+  useEffect(() => {
+    const unsub = subscribeQueueCount(setQueuedCount);
+    const onOnline = () => {
+      setIsOnline(true);
+      flushSubmissionQueue().then((res) => {
+        if (res.synced > 0) {
+          toast.success(`Đã kết nối mạng — tự động nộp thành công ${res.synced} bài thi đang chờ!`);
+        }
+      });
+    };
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      unsub();
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, [toast]);
+
+  const cycleTheme = () => {
+    const idx = THEME_CYCLE.indexOf(theme);
+    const next = THEME_CYCLE[(idx + 1) % THEME_CYCLE.length];
+    setTheme(next);
+  };
+
   const navItems: NavItem[] = [
+    { to: '/library', label: 'Thư viện Lab ảo', icon: FlaskConical },
     { to: '/learn', label: 'Học thích ứng AI', icon: Sparkles },
     { to: '/join', label: 'Vào phòng thi', icon: KeyRound },
   ];
@@ -72,8 +134,27 @@ export function Layout({ children }: { children: React.ReactNode }) {
     navigate('/');
   };
 
+  const ThemeIcon = THEME_META[theme].icon;
+
   const renderSidebarLinks = (onNavigate?: () => void) => (
     <nav className="flex flex-1 flex-col gap-1 px-3 py-4">
+      <button
+        type="button"
+        onClick={() => {
+          onNavigate?.();
+          setPaletteOpen(true);
+        }}
+        className="mb-3 flex items-center justify-between rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs text-zinc-500 transition-colors hover:border-zinc-300 hover:text-zinc-900 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100"
+      >
+        <span className="flex items-center gap-2">
+          <Search className="h-3.5 w-3.5" />
+          Tìm nhanh...
+        </span>
+        <kbd className="rounded border border-zinc-200 bg-white px-1.5 py-0.5 font-mono text-[10px] dark:border-zinc-700 dark:bg-zinc-950">
+          Ctrl K
+        </kbd>
+      </button>
+
       <p className="mb-1.5 px-3 text-[11px] font-medium uppercase tracking-wider text-zinc-400 dark:text-zinc-500">
         Không gian làm việc
       </p>
@@ -124,6 +205,25 @@ export function Layout({ children }: { children: React.ReactNode }) {
               MetaLearn <span className="text-accent-600 dark:text-accent-400">AI</span>
             </span>
           </Link>
+          <span
+            className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium ${
+              !isOnline
+                ? 'bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300'
+                : queuedCount > 0
+                ? 'bg-amber-50 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300'
+                : 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+            }`}
+            title={
+              !isOnline
+                ? 'Đang ngoại tuyến — các bài làm & Lab đã lưu sẵn trong IndexedDB'
+                : queuedCount > 0
+                ? `${queuedCount} bài nộp đang chờ đồng bộ`
+                : 'Trực tuyến & sẵn sàng'
+            }
+          >
+            {isOnline ? <Wifi className="h-3 w-3" /> : <WifiOff className="h-3 w-3" />}
+            {!isOnline ? 'Offline' : queuedCount > 0 ? `Chờ ${queuedCount}` : 'Online'}
+          </span>
         </div>
 
         {renderSidebarLinks()}
@@ -133,12 +233,12 @@ export function Layout({ children }: { children: React.ReactNode }) {
             <EngineBadge />
             <button
               type="button"
-              onClick={toggleTheme}
-              className="rounded-lg p-1.5 text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
-              title={theme === 'dark' ? 'Chuyển sang nền sáng' : 'Chuyển sang nền tối'}
-              aria-label="Đổi giao diện sáng/tối"
+              onClick={cycleTheme}
+              className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 px-2 py-1 text-[11px] font-medium text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 dark:border-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+              title="Nhấn để chuyển nhanh Sáng / Tối / Tết / Noel (hoặc Ctrl+K)"
             >
-              {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+              <ThemeIcon className="h-3.5 w-3.5" />
+              {THEME_META[theme].label}
             </button>
           </div>
 
@@ -200,9 +300,9 @@ export function Layout({ children }: { children: React.ReactNode }) {
             <div className="border-t border-zinc-200 p-4 dark:border-zinc-800">
               <div className="mb-3 flex items-center justify-between">
                 <EngineBadge />
-                <button type="button" onClick={toggleTheme} className="btn-secondary px-2.5 py-1.5 text-xs">
-                  {theme === 'dark' ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
-                  {theme === 'dark' ? 'Sáng' : 'Tối'}
+                <button type="button" onClick={cycleTheme} className="btn-secondary px-2.5 py-1.5 text-xs">
+                  <ThemeIcon className="h-3.5 w-3.5" />
+                  {THEME_META[theme].label}
                 </button>
               </div>
               {isAuthenticated && user ? (
@@ -243,19 +343,54 @@ export function Layout({ children }: { children: React.ReactNode }) {
               <span className="text-sm font-semibold">MetaLearn AI</span>
             </Link>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5">
             <button
               type="button"
-              onClick={toggleTheme}
+              onClick={() => setPaletteOpen(true)}
+              className="rounded-lg p-2 text-zinc-500 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800"
+              aria-label="Tìm nhanh"
+            >
+              <Search className="h-4 w-4" />
+            </button>
+            <span
+              className={`h-2.5 w-2.5 rounded-full ${
+                !isOnline ? 'bg-rose-500' : queuedCount > 0 ? 'bg-amber-500' : 'bg-emerald-500'
+              }`}
+              title={!isOnline ? 'Đang ngoại tuyến' : queuedCount > 0 ? `Chờ đồng bộ ${queuedCount} bài` : 'Trực tuyến'}
+            />
+            <button
+              type="button"
+              onClick={cycleTheme}
               className="rounded-lg p-2 text-zinc-500 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800"
               aria-label="Đổi giao diện"
             >
-              {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+              <ThemeIcon className="h-4 w-4" />
             </button>
           </div>
         </header>
 
-        {/* Guest Mode Banner */}
+        {/* Offline Queue / Guest Mode Banner */}
+        {(!isOnline || queuedCount > 0) && (
+          <div className="border-b border-rose-200 bg-rose-50/90 px-4 py-2 dark:border-rose-900/50 dark:bg-rose-950/35">
+            <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2 text-xs text-rose-900 dark:text-rose-200">
+              <span>
+                {!isOnline
+                  ? 'Bạn đang ngoại tuyến — vẫn mở được Lab đã lưu & tiếp tục làm bài (tự lưu nháp vào IndexedDB).'
+                  : `Có ${queuedCount} bài nộp ngoại tuyến đang chờ đồng bộ lên máy chủ.`}
+              </span>
+              {isOnline && queuedCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => flushSubmissionQueue().then((r) => toast.success(`Đã đồng bộ ${r.synced} bài nộp`))}
+                  className="rounded-md bg-rose-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-rose-700"
+                >
+                  Đồng bộ ngay
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
         {!isAuthenticated && (
           <div className="border-b border-amber-200 bg-amber-50/90 px-4 py-2.5 dark:border-amber-900/50 dark:bg-amber-950/35">
             <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2">
@@ -285,6 +420,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
       </div>
 
       <SyncGuestModal open={syncOpen} localCounts={localCounts} onClose={() => setSyncOpen(false)} onSynced={refreshGuestCounts} />
+      <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} />
     </div>
   );
 }

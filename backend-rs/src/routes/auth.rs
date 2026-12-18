@@ -366,6 +366,12 @@ pub async fn sync_guest(
     }))
 }
 
+pub async fn demo_accounts(
+    State(state): State<AppState>,
+) -> Json<Vec<crate::seed::DemoAccountView>> {
+    Json(crate::seed::demo_accounts_list(&state.config))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

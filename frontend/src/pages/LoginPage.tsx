@@ -1,9 +1,12 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
-import { ArrowLeft, LogIn } from 'lucide-react';
+import { ArrowLeft, LogIn, Sparkles } from 'lucide-react';
 import { BrandLogo } from '@/components/BrandLogo';
 import { useAuth } from '@/contexts/AuthContext';
 import { useToast } from '@/contexts/ToastContext';
+import { api } from '@/lib/api';
+import { roleLabel } from '@/lib/format';
+import type { DemoAccount } from '@/types';
 
 export function LoginPage() {
   const { login, homePathForRole } = useAuth();
@@ -16,6 +19,22 @@ export function LoginPage() {
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [demoAccounts, setDemoAccounts] = useState<DemoAccount[]>([]);
+
+  useEffect(() => {
+    let active = true;
+    api
+      .get<DemoAccount[] | { accounts?: DemoAccount[] }>('/api/auth/demo-accounts', { skipAuth: true })
+      .then((res) => {
+        if (!active) return;
+        const list = Array.isArray(res) ? res : res?.accounts || [];
+        setDemoAccounts(list);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -93,6 +112,31 @@ export function LoginPage() {
               {loading ? 'Đang đăng nhập...' : 'Đăng nhập'}
             </button>
           </form>
+
+          {demoAccounts.length > 0 && (
+            <div className="mt-5 border-t border-zinc-200 pt-4 dark:border-zinc-800">
+              <p className="mb-2 flex items-center gap-1.5 text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                <Sparkles className="h-3.5 w-3.5 text-accent-600 dark:text-accent-400" />
+                Điền nhanh tài khoản Demo:
+              </p>
+              <div className="flex flex-wrap gap-1.5">
+                {demoAccounts.map((acc) => (
+                  <button
+                    key={acc.username}
+                    type="button"
+                    onClick={() => {
+                      setIdentifier(acc.username);
+                      setPassword(acc.password);
+                      setError('');
+                    }}
+                    className="rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1 text-[11px] font-medium text-zinc-700 transition-colors hover:border-accent-400 hover:bg-accent-50 hover:text-accent-700 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200"
+                  >
+                    {acc.label || acc.full_name || acc.username} ({roleLabel(acc.role)})
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
 
           <div className="mt-5 border-t border-zinc-200 pt-4 text-center text-xs text-zinc-500 dark:border-zinc-800 dark:text-zinc-400">
             Chưa có tài khoản?{' '}

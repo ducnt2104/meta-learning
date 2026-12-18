@@ -1,5 +1,6 @@
 mod analytics;
 mod auth;
+mod cache;
 mod config;
 mod db;
 mod error;
@@ -9,14 +10,21 @@ mod labs;
 mod models;
 mod rate_limit;
 mod routes;
+mod seed;
+mod seed_labs;
+mod singleflight;
 mod state;
+mod worker;
 
+use crate::cache::AppCache;
 use crate::config::AppConfig;
 use crate::db::DbManager;
 use crate::error::AppError;
 use crate::gemini::GeminiPool;
 use crate::rate_limit::{rate_limit_middleware, RateLimiter};
+use crate::singleflight::Singleflight;
 use crate::state::AppState;
+use crate::worker::BgWorkerHandle;
 use axum::extract::DefaultBodyLimit;
 use axum::http::{header, HeaderValue, Method};
 use axum::middleware;
@@ -63,11 +71,19 @@ async fn main() {
         cfg.gemini_api_keys.clone(),
         cfg.gemini_model.clone(),
     ));
+    let cache = Arc::new(AppCache::new());
+    let singleflight_text = Arc::new(Singleflight::<String>::new());
+    let singleflight_lab = Arc::new(Singleflight::<(String, String)>::new());
+    let (worker, worker_join) = BgWorkerHandle::spawn(db.clone(), cache.clone());
 
     let state = AppState {
         config: cfg.clone(),
         db,
         gemini,
+        cache,
+        singleflight_text,
+        singleflight_lab,
+        worker,
         started_at: Instant::now(),
     };
 
@@ -83,8 +99,10 @@ async fn main() {
         .route("/api/auth/me", get(routes::auth::me))
         .route("/api/auth/change-password", post(routes::auth::change_password))
         .route("/api/auth/sync-guest", post(routes::auth::sync_guest))
+        .route("/api/auth/demo-accounts", get(routes::auth::demo_accounts))
         // Admin
         .route("/api/admin/stats", get(routes::admin::get_stats))
+        .route("/api/admin/seed-demo", post(routes::admin::seed_demo_endpoint))
         .route("/api/admin/users", get(routes::admin::list_users).post(routes::admin::create_user))
         .route("/api/admin/users/bulk", post(routes::admin::bulk_create_users))
         .route(
@@ -136,11 +154,33 @@ async fn main() {
         .route("/api/exams/{id}/leaderboard", get(routes::exams::get_leaderboard))
         .route("/api/exams/{id}/analytics", get(routes::exams::get_analytics))
         .route("/api/exams/{id}/export-csv", get(routes::exams::export_csv))
+        .route("/api/public/featured-exams", get(routes::exams::featured_exams))
         .route("/api/public/exams/{share_code}", get(routes::exams::get_public_exam))
         .route("/api/public/exams/{share_code}/start", post(routes::exams::start_public_exam))
         .route("/api/public/exams/{share_code}/submit", post(routes::exams::submit_public_exam))
         .route("/api/submissions/mine", get(routes::exams::my_submissions))
         .route("/api/ai/explain-question", post(routes::exams::explain_question))
+        // Shared Virtual Lab Library (Upgrade Module 2)
+        .route(
+            "/api/library",
+            get(routes::library::list_library).post(routes::library::create_library_item),
+        )
+        .route(
+            "/api/library/manifest",
+            get(routes::library::list_library_manifest),
+        )
+        .route(
+            "/api/library/{id}",
+            get(routes::library::get_library_item).delete(routes::library::delete_library_item),
+        )
+        .route(
+            "/api/library/{id}/upvote",
+            post(routes::library::upvote_library_item),
+        )
+        .route(
+            "/api/library/{id}/flag",
+            post(routes::library::flag_library_item),
+        )
         // Learning paths
         .route(
             "/api/learning/extract-document",
@@ -183,10 +223,10 @@ async fn main() {
     let app = api_router
         .fallback_service(spa)
         .layer(DefaultBodyLimit::max(10 * 1024 * 1024))
-        .layer(CompressionLayer::new())
+        .layer(CompressionLayer::new().br(true).gzip(true))
         .layer(cors)
         .layer(TraceLayer::new_for_http())
-        .with_state(state);
+        .with_state(state.clone());
 
     let addr = SocketAddr::from(([0, 0, 0, 0], cfg.port));
     tracing::info!(%addr, "MetaLearn AI backend listening");
@@ -201,6 +241,11 @@ async fn main() {
     .with_graceful_shutdown(shutdown_signal())
     .await
     .expect("HTTP server exited with error");
+
+    // Drop state (and background worker sender) so worker drains cleanly before exit.
+    drop(state);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), worker_join).await;
+    tracing::info!("MetaLearn AI backend shutdown complete");
 }
 
 async fn api_not_found() -> AppError {

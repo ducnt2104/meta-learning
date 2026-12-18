@@ -20,7 +20,8 @@ import {
 } from 'recharts';
 import { Layout } from '@/components/Layout';
 import { MathText } from '@/components/MathText';
-import { EmptyState, LoadingSpinner } from '@/components/EmptyState';
+import { SkeletonDashboard } from '@/components/Skeleton';
+import { EmptyState } from '@/components/EmptyState';
 import { useToast } from '@/contexts/ToastContext';
 import { api } from '@/lib/api';
 import { exportAnalyticsToCsv, exportAnalyticsToXlsx, triggerDownload } from '@/lib/export';
@@ -69,7 +70,7 @@ export function ExamAnalyticsPage() {
   if (loading) {
     return (
       <Layout>
-        <LoadingSpinner label="Đang tổng hợp phổ điểm và phân tích câu hỏi..." />
+        <SkeletonDashboard />
       </Layout>
     );
   }

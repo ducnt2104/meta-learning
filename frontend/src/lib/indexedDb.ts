@@ -1,12 +1,24 @@
-import type { ExamDraft, LearningPath, LocalSubmissionRecord } from '@/types';
+import type {
+  ExamDraft,
+  LearningPath,
+  LibraryItem,
+  LibraryManifestItem,
+  LocalSubmissionRecord,
+  QuestionFlag,
+  QueuedSubmission,
+} from '@/types';
 import { createId } from './id';
 
 const DB_NAME = 'metalearn_ai_local';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_META = 'meta';
 const STORE_PATHS = 'learning_paths';
 const STORE_SUBMISSIONS = 'local_submissions';
 const STORE_DRAFTS = 'exam_drafts';
+const STORE_LIBRARY_MANIFEST = 'library_manifest';
+const STORE_LIBRARY_ITEMS = 'library_items';
+const STORE_SUBMISSION_QUEUE = 'submission_queue';
+const STORE_QUESTION_FLAGS = 'question_flags';
 const GUEST_ID_KEY = 'metalearn_guest_session_id';
 
 let dbPromise: Promise<IDBDatabase | null> | null = null;
@@ -31,6 +43,18 @@ function openDb(): Promise<IDBDatabase | null> {
         }
         if (!db.objectStoreNames.contains(STORE_DRAFTS)) {
           db.createObjectStore(STORE_DRAFTS, { keyPath: 'share_code' });
+        }
+        if (!db.objectStoreNames.contains(STORE_LIBRARY_MANIFEST)) {
+          db.createObjectStore(STORE_LIBRARY_MANIFEST, { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains(STORE_LIBRARY_ITEMS)) {
+          db.createObjectStore(STORE_LIBRARY_ITEMS, { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains(STORE_SUBMISSION_QUEUE)) {
+          db.createObjectStore(STORE_SUBMISSION_QUEUE, { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains(STORE_QUESTION_FLAGS)) {
+          db.createObjectStore(STORE_QUESTION_FLAGS, { keyPath: 'key' });
         }
       };
       request.onsuccess = () => resolve(request.result);
@@ -224,4 +248,106 @@ export async function deleteExamDraft(shareCode: string): Promise<void> {
 export async function getGuestItemCount(): Promise<{ paths: number; submissions: number }> {
   const [paths, submissions] = await Promise.all([getLocalLearningPaths(), getLocalSubmissions()]);
   return { paths: paths.length, submissions: submissions.length };
+}
+
+// ============================================================
+// Library Manifest & Offline Lab HTML Cache
+// ============================================================
+
+export async function getCachedLibraryManifest(): Promise<LibraryManifestItem[]> {
+  return idbGetAll<LibraryManifestItem>(STORE_LIBRARY_MANIFEST, 'ml_library_manifest');
+}
+
+export async function saveLibraryManifest(items: LibraryManifestItem[]): Promise<void> {
+  lsSet('ml_library_manifest', items);
+  const db = await openDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(STORE_LIBRARY_MANIFEST, 'readwrite');
+      const store = tx.objectStore(STORE_LIBRARY_MANIFEST);
+      store.clear();
+      for (const item of items) {
+        if (item.id) store.put(item);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+export async function getCachedLibraryItem(idOrSlug: string): Promise<LibraryItem | null> {
+  const all = await idbGetAll<LibraryItem>(STORE_LIBRARY_ITEMS, 'ml_library_items');
+  return all.find((x) => x.id === idOrSlug || x.slug === idOrSlug) || null;
+}
+
+export async function getCachedLibraryItemIds(): Promise<Set<string>> {
+  const all = await idbGetAll<LibraryItem>(STORE_LIBRARY_ITEMS, 'ml_library_items');
+  const set = new Set<string>();
+  for (const x of all) {
+    if (x.id) set.add(x.id);
+    if (x.slug) set.add(x.slug);
+  }
+  return set;
+}
+
+export async function saveCachedLibraryItem(item: LibraryItem): Promise<void> {
+  await idbPut(STORE_LIBRARY_ITEMS, item);
+  const lsList = lsGet<LibraryItem[]>('ml_library_items', []).filter((x) => x.id !== item.id);
+  lsSet('ml_library_items', [item, ...lsList].slice(0, 20));
+}
+
+export async function deleteCachedLibraryItem(id: string): Promise<void> {
+  await idbDelete(STORE_LIBRARY_ITEMS, id);
+  const lsList = lsGet<LibraryItem[]>('ml_library_items', []).filter((x) => x.id !== id && x.slug !== id);
+  lsSet('ml_library_items', lsList);
+}
+
+// ============================================================
+// Offline Exam Submission Queue
+// ============================================================
+
+export async function getQueuedSubmissions(): Promise<QueuedSubmission[]> {
+  const list = await idbGetAll<QueuedSubmission>(STORE_SUBMISSION_QUEUE, 'ml_submission_queue');
+  return list.sort((a, b) => a.created_at - b.created_at);
+}
+
+export async function putQueuedSubmission(item: QueuedSubmission): Promise<void> {
+  await idbPut(STORE_SUBMISSION_QUEUE, item);
+  const list = lsGet<QueuedSubmission[]>('ml_submission_queue', []).filter((x) => x.id !== item.id);
+  lsSet('ml_submission_queue', [...list, item]);
+}
+
+export async function removeQueuedSubmission(id: string): Promise<void> {
+  await idbDelete(STORE_SUBMISSION_QUEUE, id);
+  const list = lsGet<QueuedSubmission[]>('ml_submission_queue', []).filter((x) => x.id !== id);
+  lsSet('ml_submission_queue', list);
+}
+
+// ============================================================
+// Question Flags / Bookmarks (Optimistic Exam Room markers)
+// ============================================================
+
+export async function getQuestionFlags(shareCode: string): Promise<Record<string, boolean>> {
+  const all = await idbGetAll<QuestionFlag>(STORE_QUESTION_FLAGS, 'ml_question_flags');
+  const map: Record<string, boolean> = {};
+  for (const f of all) {
+    if (f.share_code === shareCode && f.flagged) map[f.question_id] = true;
+  }
+  return map;
+}
+
+export async function setQuestionFlag(shareCode: string, questionId: string, flagged: boolean): Promise<void> {
+  const rec: QuestionFlag = {
+    key: `${shareCode}:${questionId}`,
+    share_code: shareCode,
+    question_id: questionId,
+    flagged,
+    updated_at: Date.now(),
+  };
+  await idbPut(STORE_QUESTION_FLAGS, rec);
+  const list = lsGet<QuestionFlag[]>('ml_question_flags', []).filter((x) => x.key !== rec.key);
+  lsSet('ml_question_flags', [...list, rec]);
 }

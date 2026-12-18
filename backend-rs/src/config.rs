@@ -8,6 +8,9 @@ pub struct AppConfig {
     pub port: u16,
     pub mongodb_uri: Option<String>,
     pub mongodb_db_name: String,
+    pub mongodb_min_pool_size: u32,
+    pub mongodb_max_pool_size: u32,
+    pub enable_demo_login: bool,
     pub gemini_api_keys: Vec<String>,
     pub gemini_model: String,
     pub jwt_secret: String,
@@ -36,6 +39,28 @@ impl AppConfig {
             .filter(|v| !v.is_empty())
             .or_else(|| mongodb_uri.as_deref().and_then(extract_db_name_from_uri))
             .unwrap_or_else(|| "metalearn_ai".to_string());
+
+        let mongodb_min_pool_size = env::var("MONGODB_MIN_POOL_SIZE")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(2)
+            .clamp(1, 50);
+
+        let mongodb_max_pool_size = env::var("MONGODB_MAX_POOL_SIZE")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(20)
+            .clamp(mongodb_min_pool_size, 200);
+
+        let enable_demo_login = env::var("ENABLE_DEMO_LOGIN")
+            .ok()
+            .map(|v| {
+                !matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "false" | "0" | "no" | "off"
+                )
+            })
+            .unwrap_or(true);
 
         let gemini_api_keys = env::var("GEMINI_API_KEYS")
             .unwrap_or_default()
@@ -87,6 +112,9 @@ impl AppConfig {
             port,
             mongodb_uri,
             mongodb_db_name,
+            mongodb_min_pool_size,
+            mongodb_max_pool_size,
+            enable_demo_login,
             gemini_api_keys,
             gemini_model,
             jwt_secret,

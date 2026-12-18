@@ -57,9 +57,16 @@ export function ExamCreatorPage() {
   const [aiDifficulty, setAiDifficulty] = useState<Difficulty>('medium');
   const [generatingAi, setGeneratingAi] = useState(false);
 
-  // Upload / WASM tab state
+  // Upload / WASM Instant Paste-to-Exam tab state
   const [rawPaste, setRawPaste] = useState('');
   const [parsing, setParsing] = useState(false);
+  const [livePreview, setLivePreview] = useState<{
+    count: number;
+    confidence: number;
+    keys: number;
+    elapsedMs: number;
+    items: Question[];
+  } | null>(null);
   const [parseMeta, setParseMeta] = useState<{
     confidence: number;
     keys: number;
@@ -68,6 +75,41 @@ export function ExamCreatorPage() {
     source: 'wasm-local' | 'server';
   } | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
+
+  // Real-time WASM Worker parse preview as teacher pastes Word/Zalo/PDF text
+  useEffect(() => {
+    const trimmed = rawPaste.trim();
+    if (!trimmed || trimmed.length < 15) {
+      setLivePreview(null);
+      return;
+    }
+    let active = true;
+    const t = setTimeout(async () => {
+      const t0 = performance.now();
+      const parsed = await parseExamText(trimmed);
+      const elapsed = performance.now() - t0;
+      if (!active) return;
+      setLivePreview({
+        count: parsed.questions.length,
+        confidence: parsed.confidence,
+        keys: parsed.detected_answer_key_count,
+        elapsedMs: elapsed,
+        items: parsed.questions.slice(0, 3).map((q) => ({
+          id: q.id || createId('q'),
+          content: q.content,
+          options: q.options.length >= 2 ? q.options : ['', '', '', ''],
+          correct_index: q.correct_index ?? 0,
+          explanation: q.explanation || '',
+          topic_tag: q.topic_tag || subject,
+          difficulty: q.difficulty || 'medium',
+        })),
+      });
+    }, 120);
+    return () => {
+      active = false;
+      clearTimeout(t);
+    };
+  }, [rawPaste, subject]);
 
   useEffect(() => {
     if (!id) return;
@@ -414,7 +456,7 @@ export function ExamCreatorPage() {
         {/* 3-Way Creator Tabs */}
         <div className="flex flex-wrap gap-1 border-b border-zinc-200 dark:border-zinc-800">
           {[
-            { id: 'upload' as CreatorTab, label: 'Tải file / Dán đề (WASM)', icon: FileUp },
+            { id: 'upload' as CreatorTab, label: 'Dán văn bản (Word / Zalo / PDF)', icon: FileUp },
             { id: 'ai' as CreatorTab, label: 'Sinh đề bằng AI', icon: Sparkles },
             { id: 'manual' as CreatorTab, label: `Biên tập thủ công (${questions.length})`, icon: Edit3 },
           ].map((t) => {
@@ -464,10 +506,17 @@ export function ExamCreatorPage() {
             />
 
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <button type="button" onClick={handleParsePasted} disabled={parsing} className="btn-accent text-xs">
-                <Cpu className="h-3.5 w-3.5" />
-                Bóc tách văn bản ngay
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button type="button" onClick={handleParsePasted} disabled={parsing} className="btn-accent text-xs">
+                  <Cpu className="h-3.5 w-3.5" />
+                  Đưa {livePreview?.count || ''} câu vào đề thi
+                </button>
+                {livePreview && (
+                  <span className="badge-success font-mono">
+                    Live WASM: {livePreview.count} câu • {livePreview.elapsedMs.toFixed(1)} ms
+                  </span>
+                )}
+              </div>
               {parseMeta && (
                 <div className="flex flex-wrap items-center gap-2 text-xs">
                   <span className="badge-success">
@@ -478,6 +527,24 @@ export function ExamCreatorPage() {
                 </div>
               )}
             </div>
+
+            {livePreview && livePreview.items.length > 0 && (
+              <div className="rounded-xl border border-zinc-200 bg-zinc-50/70 p-3.5 space-y-2 dark:border-zinc-800 dark:bg-zinc-950/50">
+                <p className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                  Xem trước tức thì (tối đa 3 câu đầu • nhận diện {livePreview.keys} đáp án đúng):
+                </p>
+                {livePreview.items.map((pq, i) => (
+                  <div key={pq.id} className="rounded-lg border border-zinc-200 bg-white px-3 py-2 text-xs dark:border-zinc-800 dark:bg-zinc-900">
+                    <p className="font-medium text-zinc-900 dark:text-zinc-100">
+                      Câu {i + 1}: {pq.content.slice(0, 140)}{pq.content.length > 140 ? '…' : ''}
+                    </p>
+                    <p className="mt-0.5 text-zinc-500">
+                      {pq.options.filter(Boolean).length} phương án • Đáp án: {String.fromCharCode(65 + (pq.correct_index ?? 0))}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            )}
 
             {parseMeta && parseMeta.warnings.length > 0 && (
               <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-300">

@@ -2,15 +2,20 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import {
   AlertTriangle,
+  Bookmark,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Maximize2,
   Send,
   ShieldAlert,
   Sparkles,
+  WifiOff,
   XCircle,
   ArrowLeft,
   Save,
+  Timer,
 } from 'lucide-react';
 import { Layout } from '@/components/Layout';
 import { MathText } from '@/components/MathText';
@@ -18,20 +23,25 @@ import { EmptyState, LoadingSpinner } from '@/components/EmptyState';
 import { ConfirmModal } from '@/components/ConfirmModal';
 import { useAuth } from '@/contexts/AuthContext';
 import { useToast } from '@/contexts/ToastContext';
-import { api } from '@/lib/api';
+import { api, ApiError } from '@/lib/api';
 import {
   deleteExamDraft,
   getGuestSessionId,
+  getQuestionFlags,
   loadExamDraft,
   saveExamDraft,
   saveLocalSubmission,
+  setQuestionFlag,
 } from '@/lib/indexedDb';
+import { enqueueOfflineSubmission } from '@/lib/offlineQueue';
+import { analyzeTimingLocal } from '@/lib/wasm';
 import { formatDurationSeconds, formatScore, optionLetter } from '@/lib/format';
 import type {
   ExamStartResponse,
   PublicExamResponse,
   Question,
   SubmissionResult,
+  TimingAnalysisResult,
 } from '@/types';
 
 type RoomPhase = 'lobby' | 'taking' | 'submitted';
@@ -70,10 +80,29 @@ export function ExamRoomPage() {
   const startedAtClientRef = useRef<number>(Date.now());
   const qFocusedAtRef = useRef<{ id: string; t: number } | null>(null);
 
-  // Result state
+  // Result state & mobile bottom sheet & optimistic flags
   const [result, setResult] = useState<SubmissionResult | null>(null);
+  const [queuedOfflineMeta, setQueuedOfflineMeta] = useState<{ origBytes: number; compBytes: number } | null>(null);
+  const [timingSummary, setTimingSummary] = useState<TimingAnalysisResult | null>(null);
+  const [flaggedMap, setFlaggedMap] = useState<Record<string, boolean>>({});
+  const [sheetOpen, setSheetOpen] = useState(false);
+  const sheetStartYRef = useRef<number | null>(null);
   const [aiExplanations, setAiExplanations] = useState<Record<string, string>>({});
   const [explainingId, setExplainingId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!normalizedCode) return;
+    getQuestionFlags(normalizedCode).then(setFlaggedMap).catch(() => {});
+  }, [normalizedCode]);
+
+  const toggleFlag = (qId: string) => {
+    const prev = Boolean(flaggedMap[qId]);
+    const next = !prev;
+    setFlaggedMap((m) => ({ ...m, [qId]: next }));
+    setQuestionFlag(normalizedCode, qId, next).catch(() => {
+      setFlaggedMap((m) => ({ ...m, [qId]: prev }));
+    });
+  };
 
   useEffect(() => {
     if (user?.full_name && !studentName) {
@@ -172,26 +201,33 @@ export function ExamRoomPage() {
       }
 
       const elapsedSec = Math.max(1, Math.round((Date.now() - startedAtClientRef.current) / 1000));
+      const submitPayload = {
+        attempt_id: attemptId,
+        student_name: studentName.trim(),
+        class_name: className.trim(),
+        guest_session_id: getGuestSessionId(),
+        answers: Object.entries(answers).map(([question_id, selected_index]) => ({
+          question_id,
+          selected_index,
+        })),
+        question_timings: Object.entries(finalTimings).map(([question_id, time_ms]) => ({
+          question_id,
+          time_ms,
+        })),
+        tab_switch_count: tabSwitches,
+        time_spent_seconds: elapsedSec,
+      };
+
+      // Local WASM timing analytics shown immediately on result/review
+      analyzeTimingLocal(finalTimings, questions.length)
+        .then(setTimingSummary)
+        .catch(() => {});
 
       try {
-        const res = await api.post<SubmissionResult>(`/api/public/exams/${normalizedCode}/submit`, {
-          attempt_id: attemptId,
-          student_name: studentName.trim(),
-          class_name: className.trim(),
-          guest_session_id: getGuestSessionId(),
-          answers: Object.entries(answers).map(([question_id, selected_index]) => ({
-            question_id,
-            selected_index,
-          })),
-          question_timings: Object.entries(finalTimings).map(([question_id, time_ms]) => ({
-            question_id,
-            time_ms,
-          })),
-          tab_switch_count: tabSwitches,
-          time_spent_seconds: elapsedSec,
-        });
+        const res = await api.post<SubmissionResult>(`/api/public/exams/${normalizedCode}/submit`, submitPayload);
 
         setResult(res);
+        setQueuedOfflineMeta(null);
         setPhase('submitted');
         await deleteExamDraft(normalizedCode);
         await saveLocalSubmission({
@@ -218,7 +254,28 @@ export function ExamRoomPage() {
         }
         toast.success(isAuto ? 'Hết giờ làm bài! Hệ thống đã tự động nộp bài.' : 'Đã nộp bài thi thành công!');
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : 'Lỗi nộp bài — bản nháp vẫn an toàn trên thiết bị.');
+        const isNetworkFail =
+          (err instanceof ApiError && (err.status === 0 || err.status >= 502)) ||
+          (typeof navigator !== 'undefined' && !navigator.onLine);
+        if (isNetworkFail) {
+          const queued = await enqueueOfflineSubmission(normalizedCode, studentName.trim(), submitPayload);
+          setQueuedOfflineMeta({ origBytes: queued.original_bytes, compBytes: queued.compressed_bytes });
+          setResult({
+            id: queued.id,
+            exam_id: exam?.id || '',
+            student_name: studentName.trim(),
+            class_name: className.trim(),
+            score: null,
+            total_questions: questions.length,
+            time_spent_seconds: elapsedSec,
+            tab_switch_count: tabSwitches,
+            show_result_immediately: false,
+          });
+          setPhase('submitted');
+          toast.warning('Mất mạng — bài làm đã nén & xếp hàng tự nộp ngay khi có Internet!');
+        } else {
+          toast.error(err instanceof Error ? err.message : 'Lỗi nộp bài — bản nháp vẫn an toàn trên thiết bị.');
+        }
       } finally {
         setSubmitting(false);
       }
@@ -489,7 +546,31 @@ export function ExamRoomPage() {
               </div>
             </div>
 
-            {!showDetails && (
+            {queuedOfflineMeta && (
+              <div className="mt-4 flex items-center justify-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
+                <WifiOff className="h-4 w-4 shrink-0" />
+                <span>
+                  Bài nộp đã được lưu an toàn vào hàng đợi ngoại tuyến ({queuedOfflineMeta.compBytes}/{queuedOfflineMeta.origBytes} bytes) và sẽ tự đồng bộ ngay khi có mạng.
+                </span>
+              </div>
+            )}
+
+            {timingSummary && timingSummary.answered_count > 0 && (
+              <div className="mt-4 rounded-xl border border-zinc-200 bg-zinc-50/70 p-4 text-left text-xs dark:border-zinc-800 dark:bg-zinc-950/60">
+                <p className="mb-1.5 flex items-center gap-1.5 font-semibold text-zinc-900 dark:text-zinc-100">
+                  <Timer className="h-3.5 w-3.5 text-accent-600 dark:text-accent-400" />
+                  Phân tích tốc độ làm bài (WASM Local)
+                </p>
+                <p className="text-zinc-600 dark:text-zinc-300">{timingSummary.summary}</p>
+                <div className="mt-2 flex flex-wrap gap-3 font-mono text-[11px] text-zinc-500">
+                  <span>TB: {(timingSummary.avg_ms / 1000).toFixed(1)}s/câu</span>
+                  <span>Trung vị: {(timingSummary.median_ms / 1000).toFixed(1)}s</span>
+                  <span>Câu &lt;3s: {timingSummary.fast_count}</span>
+                </div>
+              </div>
+            )}
+
+            {!showDetails && !queuedOfflineMeta && (
               <p className="mt-4 text-xs text-zinc-500">
                 Giáo viên đã cấu hình ẩn điểm và đáp án chi tiết ngay sau khi nộp.
               </p>
@@ -604,7 +685,7 @@ export function ExamRoomPage() {
 
   return (
     <Layout>
-      <div className="space-y-5">
+      <div className="space-y-5 pb-20 lg:pb-0">
         {/* Sticky Exam Control Bar */}
         <div className="card sticky top-2 z-30 flex flex-wrap items-center justify-between gap-3 px-4 py-3 shadow-sm">
           <div className="min-w-0">
@@ -676,13 +757,28 @@ export function ExamRoomPage() {
             {questions.map((q, qIdx) => {
               return (
                 <div key={q.id} id={`exam-q-${qIdx}`} className="card scroll-mt-24 p-5">
-                  <div className="mb-3 flex items-center gap-2">
-                    <span className="inline-flex h-6 items-center rounded-md bg-zinc-900 px-2 font-mono text-xs font-semibold text-white dark:bg-zinc-100 dark:text-zinc-900">
-                      Câu {qIdx + 1}
-                    </span>
-                    {answers[q.id] !== undefined && (
-                      <span className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400">Đã chọn</span>
-                    )}
+                  <div className="mb-3 flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className="inline-flex h-6 items-center rounded-md bg-zinc-900 px-2 font-mono text-xs font-semibold text-white dark:bg-zinc-100 dark:text-zinc-900">
+                        Câu {qIdx + 1}
+                      </span>
+                      {answers[q.id] !== undefined && (
+                        <span className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400">Đã chọn</span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => toggleFlag(q.id)}
+                      className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors ${
+                        flaggedMap[q.id]
+                          ? 'border-amber-300 bg-amber-50 text-amber-700 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-300'
+                          : 'border-zinc-200 text-zinc-500 hover:bg-zinc-50 dark:border-zinc-700 dark:text-zinc-400'
+                      }`}
+                      title="Đánh dấu xem lại"
+                    >
+                      <Bookmark className="h-3 w-3" />
+                      {flaggedMap[q.id] ? 'Đã đánh dấu' : 'Đánh dấu'}
+                    </button>
                   </div>
 
                   <div className="text-sm font-medium leading-relaxed text-zinc-900 dark:text-zinc-100 sm:text-base">
@@ -706,7 +802,7 @@ export function ExamRoomPage() {
                           key={`${q.id}-${displayIdx}`}
                           type="button"
                           onClick={() => handleSelectAnswer(q.id, originalIdx)}
-                          className={`flex items-start gap-2.5 rounded-xl border p-3 text-left text-sm transition-colors ${
+                          className={`flex min-h-[48px] items-start gap-2.5 rounded-xl border px-4 py-3 text-left text-sm transition-colors ${
                             selected
                               ? 'border-accent-500 bg-accent-50 text-zinc-950 dark:border-accent-600 dark:bg-accent-950/40 dark:text-white'
                               : 'border-zinc-200 bg-white text-zinc-700 hover:border-zinc-300 hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800/70'
@@ -765,6 +861,80 @@ export function ExamRoomPage() {
               </button>
             </div>
           </aside>
+        </div>
+      </div>
+
+      {/* Mobile Touch-Swipeable Bottom Sheet Navigator (< lg) */}
+      <div className="fixed inset-x-0 bottom-0 z-40 lg:hidden">
+        <div
+          className={`rounded-t-2xl border-t border-zinc-200 bg-white shadow-2xl transition-all duration-200 dark:border-zinc-800 dark:bg-zinc-900 ${
+            sheetOpen ? 'max-h-[70vh]' : 'max-h-[58px]'
+          } overflow-hidden`}
+        >
+          <button
+            type="button"
+            onClick={() => setSheetOpen((o) => !o)}
+            onTouchStart={(e) => {
+              sheetStartYRef.current = e.touches[0].clientY;
+            }}
+            onTouchEnd={(e) => {
+              if (sheetStartYRef.current === null) return;
+              const delta = sheetStartYRef.current - e.changedTouches[0].clientY;
+              if (delta > 30) setSheetOpen(true);
+              else if (delta < -30) setSheetOpen(false);
+              sheetStartYRef.current = null;
+            }}
+            className="flex w-full flex-col items-center px-4 pb-2.5 pt-2 text-xs font-medium text-zinc-700 dark:text-zinc-200"
+          >
+            <span className="mb-1.5 h-1 w-10 rounded-full bg-zinc-300 dark:bg-zinc-700" />
+            <div className="flex w-full items-center justify-between">
+              <span className="tabular-nums">
+                Bảng câu hỏi: <strong>{answeredCount}/{questions.length}</strong>
+              </span>
+              <span className="inline-flex items-center gap-1 text-accent-600 dark:text-accent-400">
+                {sheetOpen ? 'Thu gọn' : 'Mở danh sách'}
+                {sheetOpen ? <ChevronDown className="h-4 w-4" /> : <ChevronUp className="h-4 w-4" />}
+              </span>
+            </div>
+          </button>
+
+          {sheetOpen && (
+            <div className="max-h-[55vh] overflow-y-auto px-4 pb-5 pt-2">
+              <div className="grid grid-cols-6 gap-2">
+                {questions.map((q, idx) => {
+                  const done = answers[q.id] !== undefined;
+                  const flagged = Boolean(flaggedMap[q.id]);
+                  return (
+                    <a
+                      key={q.id}
+                      href={`#exam-q-${idx}`}
+                      onClick={() => setSheetOpen(false)}
+                      className={`flex h-11 items-center justify-center rounded-xl border font-mono text-xs font-semibold ${
+                        flagged
+                          ? 'border-amber-400 bg-amber-50 text-amber-800 dark:border-amber-700 dark:bg-amber-950/60 dark:text-amber-300'
+                          : done
+                          ? 'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300'
+                          : 'border-zinc-200 bg-white text-zinc-600 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-400'
+                      }`}
+                    >
+                      {idx + 1}
+                    </a>
+                  );
+                })}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setSheetOpen(false);
+                  setConfirmSubmitOpen(true);
+                }}
+                className="btn-accent mt-4 w-full py-2.5 text-sm"
+                disabled={submitting}
+              >
+                Nộp bài ({answeredCount}/{questions.length})
+              </button>
+            </div>
+          )}
         </div>
       </div>
 

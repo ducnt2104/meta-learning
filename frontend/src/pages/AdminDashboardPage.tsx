@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  Database,
   Edit3,
   KeyRound,
   Lock,
@@ -16,7 +17,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { Layout } from '@/components/Layout';
-import { LoadingSpinner } from '@/components/EmptyState';
+import { SkeletonDashboard } from '@/components/Skeleton';
 import { ConfirmModal } from '@/components/ConfirmModal';
 import { useToast } from '@/contexts/ToastContext';
 import { api } from '@/lib/api';
@@ -58,7 +59,34 @@ export function AdminDashboardPage() {
   const [bulkPreview, setBulkPreview] = useState<WasmCsvUserRow[] | null>(null);
   const [bulkErrors, setBulkErrors] = useState<Array<{ row: number; message: string }>>([]);
   const [importingBulk, setImportingBulk] = useState(false);
+  const [seedingDemo, setSeedingDemo] = useState(false);
   const bulkFileRef = useRef<HTMLInputElement | null>(null);
+
+  const handleSeedDemo = async () => {
+    setSeedingDemo(true);
+    try {
+      const res = await api.post<{
+        users_inserted?: number;
+        classes_inserted?: number;
+        exams_inserted?: number;
+        submissions_inserted?: number;
+        labs_inserted?: number;
+        message?: string;
+      }>('/api/admin/seed-demo', {
+        reset: false,
+      });
+      const detail =
+        res.labs_inserted !== undefined
+          ? `Đã nạp mẫu: ${res.labs_inserted ?? 0} Lab ảo, ${res.exams_inserted ?? 0} đề thi, ${res.submissions_inserted ?? 0} bài nộp, ${res.users_inserted ?? 0} tài khoản.`
+          : res.message || 'Đã nạp thành công dữ liệu mẫu!';
+      toast.success(detail);
+      fetchAll(true);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Lỗi nạp dữ liệu mẫu');
+    } finally {
+      setSeedingDemo(false);
+    }
+  };
 
   const fetchAll = useCallback(async (quiet = false) => {
     if (!quiet) setLoading(true);
@@ -269,7 +297,7 @@ export function AdminDashboardPage() {
   if (loading) {
     return (
       <Layout>
-        <LoadingSpinner label="Đang tải trung tâm quản trị..." />
+        <SkeletonDashboard />
       </Layout>
     );
   }
@@ -294,6 +322,9 @@ export function AdminDashboardPage() {
               />
               Tự làm mới (10s)
             </label>
+            <button type="button" onClick={handleSeedDemo} disabled={seedingDemo} className="btn-accent px-3 py-1.5 text-xs">
+              <Database className="h-3.5 w-3.5" /> {seedingDemo ? 'Đang nạp...' : 'Nạp lại dữ liệu mẫu'}
+            </button>
             <button type="button" onClick={() => fetchAll(true)} className="btn-secondary px-3 py-1.5 text-xs">
               <RefreshCw className="h-3.5 w-3.5" /> Làm mới
             </button>
@@ -325,6 +356,38 @@ export function AdminDashboardPage() {
             ))}
           </div>
         )}
+
+        {/* Live Cache Telemetry Card */}
+        {(stats as (AdminStats & { cache_stats?: { hits: number; misses: number; hit_rate: number } }) | null)?.cache_stats && (() => {
+          const cs = (stats as AdminStats & { cache_stats: { hits: number; misses: number; hit_rate: number } }).cache_stats;
+          const pct = Math.round((cs.hit_rate <= 1 ? cs.hit_rate * 100 : cs.hit_rate) * 10) / 10;
+          return (
+            <div className="card flex flex-wrap items-center justify-between gap-4 p-4">
+              <div>
+                <p className="text-xs font-semibold uppercase tracking-wide text-zinc-500">
+                  Hiệu năng In-Memory Cache (moka)
+                </p>
+                <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
+                  Giảm tải truy vấn MongoDB cho đề thi công khai, bảng xếp hạng và thư viện Lab ảo.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-5 font-mono text-sm tabular-nums">
+                <div>
+                  <span className="block text-[10px] uppercase text-zinc-400">Hits</span>
+                  <strong className="text-emerald-600 dark:text-emerald-400">{cs.hits}</strong>
+                </div>
+                <div>
+                  <span className="block text-[10px] uppercase text-zinc-400">Misses</span>
+                  <strong className="text-zinc-700 dark:text-zinc-300">{cs.misses}</strong>
+                </div>
+                <div>
+                  <span className="block text-[10px] uppercase text-zinc-400">Hit Rate</span>
+                  <strong className="text-accent-600 dark:text-accent-400">{pct}%</strong>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
 
         {/* Tabs */}
         <div className="flex gap-1 border-b border-zinc-200 dark:border-zinc-800">

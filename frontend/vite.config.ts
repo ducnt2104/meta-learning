@@ -37,4 +37,7 @@ export default defineConfig({
   optimizeDeps: {
     exclude: ['wasm_core'],
   },
+  worker: {
+    format: 'es',
+  },
 });

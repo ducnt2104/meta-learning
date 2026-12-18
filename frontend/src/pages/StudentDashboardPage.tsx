@@ -19,7 +19,8 @@ import {
   YAxis,
 } from 'recharts';
 import { Layout } from '@/components/Layout';
-import { EmptyState, LoadingSpinner } from '@/components/EmptyState';
+import { SkeletonDashboard } from '@/components/Skeleton';
+import { EmptyState } from '@/components/EmptyState';
 import { useAuth } from '@/contexts/AuthContext';
 import { useToast } from '@/contexts/ToastContext';
 import { api } from '@/lib/api';
@@ -98,7 +99,7 @@ export function StudentDashboardPage() {
   if (loading) {
     return (
       <Layout>
-        <LoadingSpinner label="Đang tải tổng quan học tập..." />
+        <SkeletonDashboard />
       </Layout>
     );
   }

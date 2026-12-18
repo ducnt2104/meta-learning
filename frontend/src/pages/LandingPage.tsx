@@ -17,16 +17,31 @@ import {
 } from 'lucide-react';
 import { BrandLogo } from '@/components/BrandLogo';
 import { EngineBadge } from '@/components/EngineBadge';
+import { CommandPalette } from '@/components/CommandPalette';
 import { useTheme } from '@/contexts/ThemeContext';
 import { useAuth } from '@/contexts/AuthContext';
 import { api } from '@/lib/api';
-import type { HealthResponse } from '@/types';
+import type { FeaturedExam, HealthResponse } from '@/types';
+import { Search } from 'lucide-react';
 
 export function LandingPage() {
   const { theme, toggleTheme } = useTheme();
   const { isAuthenticated, user, homePathForRole } = useAuth();
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [healthError, setHealthError] = useState(false);
+  const [featuredExams, setFeaturedExams] = useState<FeaturedExam[]>([]);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setPaletteOpen((p) => !p);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -41,6 +56,14 @@ export function LandingPage() {
       .catch(() => {
         if (active) setHealthError(true);
       });
+    api
+      .get<FeaturedExam[] | { exams?: FeaturedExam[] }>('/api/public/featured-exams', { skipAuth: true })
+      .then((res) => {
+        if (!active) return;
+        const list = Array.isArray(res) ? res : res?.exams || [];
+        setFeaturedExams(list.slice(0, 6));
+      })
+      .catch(() => {});
     return () => {
       active = false;
     };
@@ -101,6 +124,16 @@ export function LandingPage() {
 
             <button
               type="button"
+              onClick={() => setPaletteOpen(true)}
+              className="hidden items-center gap-2 rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-xs text-zinc-500 hover:border-zinc-300 hover:text-zinc-900 md:inline-flex dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-400"
+              title="Tìm nhanh (Ctrl + K)"
+            >
+              <Search className="h-3.5 w-3.5" />
+              <kbd className="font-mono text-[10px]">Ctrl K</kbd>
+            </button>
+
+            <button
+              type="button"
               onClick={toggleTheme}
               className="rounded-lg border border-zinc-200 bg-white p-2 text-zinc-600 hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800"
               aria-label="Đổi giao diện sáng/tối"
@@ -146,11 +179,31 @@ export function LandingPage() {
               <Sparkles className="h-4 w-4" />
               Học ngay (không cần đăng nhập)
             </Link>
+            <Link to="/library" className="btn-primary px-5 py-2.5">
+              <FlaskConical className="h-4 w-4" />
+              10 mô phỏng tương tác (Offline)
+            </Link>
             <Link to="/join" className="btn-secondary px-5 py-2.5">
               <KeyRound className="h-4 w-4" />
               Vào phòng thi bằng mã 6 ký tự
             </Link>
           </div>
+
+          {featuredExams.length > 0 && (
+            <div className="mt-6 flex flex-wrap items-center gap-2 text-xs">
+              <span className="font-medium text-zinc-500 dark:text-zinc-400">Đề mẫu thử ngay:</span>
+              {featuredExams.map((ex) => (
+                <Link
+                  key={ex.share_code}
+                  to={`/exam/${ex.share_code}`}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-zinc-200 bg-white px-3 py-1 font-medium text-zinc-700 transition-colors hover:border-accent-400 hover:text-accent-700 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200"
+                >
+                  <span className="font-mono font-bold text-accent-600 dark:text-accent-400">{ex.share_code}</span>
+                  <span className="hidden sm:inline">• {ex.subject || ex.title}</span>
+                </Link>
+              ))}
+            </div>
+          )}
         </div>
 
         {/* 4 Quick Action Cards */}
@@ -284,6 +337,7 @@ export function LandingPage() {
           </div>
         </div>
       </footer>
+      <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} />
     </div>
   );
 }

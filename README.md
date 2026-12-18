@@ -1,74 +1,132 @@
 # MetaLearn AI
 
-Nền tảng học tập cá nhân hóa và tổ chức thi trắc nghiệm trực tuyến (**Azota-Plus**) được thiết kế tối ưu cho **Render Free/Starter (<256MB RAM runtime)** với kiến trúc **Monorepo hiệu năng cao**: **Rust/WebAssembly** ở trình duyệt + **React 18 / Vite / TailwindCSS** + **Rust Axum / Tokio / MongoDB / Gemini Multi-Key Engine** ở backend.
+Nền tảng học tập cá nhân hóa và tổ chức thi trắc nghiệm trực tuyến (**Azota-Plus**) được thiết kế tối ưu cho **Render Free/Starter (<256MB RAM runtime)** và **300–500+ học sinh thi đồng thời**, với kiến trúc **Monorepo hiệu năng cao**: **Rust/WebAssembly chạy trong Web Worker** + **PWA Local-First (React 18 / Vite / TailwindCSS)** + **Rust Axum / Tokio / moka Cache / Singleflight / MongoDB / Gemini Multi-Key Engine**.
 
 ---
 
 ## 1. Tổng quan tính năng
 
-- **Học tập cá nhân hóa bằng AI**:
-  - Tải tài liệu học tập (`.pdf`, `.docx`, `.txt`, ảnh `.png`/`.jpg`/`.webp`), trích xuất nội dung cục bộ bằng Rust (`lopdf`, `zip` + `quick-xml`) hoặc OCR/multimodal Gemini.
-  - **Bài kiểm tra chẩn đoán 5 phút** (8–10 câu phân tầng, đo thời gian làm từng câu để phát hiện **đoán mò** `< 3000ms` ở câu trung bình/khó hoặc `< 1500ms` ở mọi câu).
-  - **Báo cáo chẩn đoán 4 tầng**: Kiến thức nền (đã vững), Lỗ hổng kiến thức, Hiểu nhầm (*misconceptions* theo từng phương án nhiễu), và Cảnh báo đoán mò.
-  - **Lộ trình học theo Module** kết hợp KaTeX, sơ đồ SVG/Mermaid, **Mini-Check** mở khóa bài tiếp theo và **Phòng thí nghiệm ảo tương tác (Virtual Lab)** được cache trong MongoDB (fallback về bộ template HTML5 Canvas/SVG chuẩn khi Key Pool rỗng hoặc cạn quota).
-- **Nền tảng thi trực tuyến Azota-Plus**:
-  - Tạo đề 3 cách: **AI Generator**, **Tải file đề** (parse trực tiếp trên trình duyệt qua **Rust/WASM** với fallback backend), và **Trình soạn thảo thủ công** có live preview KaTeX.
-  - Quản lý lớp học, mã tham gia 6 ký tự (`join_code`), ngân hàng câu hỏi, chia sẻ đề thi qua mã 6 ký tự (`share_code`) & **QR Code**.
-  - Phòng thi công khai không bắt buộc đăng nhập (nếu đề không bật `require_login`): đồng bộ đồng hồ server, đảo thứ tự câu/đáp án riêng cho từng thí sinh, tự động lưu nháp trên IndexedDB/localStorage, chống gian lận chuyển tab (`visibilitychange` / `fullscreenchange`), chấm điểm server-side.
-  - Bảng xếp hạng, **Biểu đồ phân bố điểm (Histogram)**, **Item Analysis** (câu sai nhiều nhất, phương án nhiễu phổ biến), giải thích câu hỏi bằng AI và xuất **CSV chuẩn Excel (UTF-8 BOM, chống CSV Formula Injection)**.
-- **Chế độ Khách (Local-First)**: Học và lưu nháp ngoại tuyến qua **IndexedDB**, đồng bộ toàn bộ lên MongoDB khi đăng ký/đăng nhập (`POST /api/auth/sync-guest`).
-- **Trang Quản trị (Admin)**: Theo dõi KPI hệ thống, quản lý người dùng (tạo hàng loạt từ CSV/Excel), và **Live Monitor Gemini API Key Pool** (thêm/xóa nóng, kiểm tra kết nối từng key, reset cooldown).
+### Học tập cá nhân hóa & Thư viện Thí nghiệm ảo (`/learn`, `/library`)
+- **Tải tài liệu học tập** (`.pdf`, `.docx`, `.txt`, ảnh `.png`/`.jpg`/`.webp`), trích xuất cục bộ bằng Rust (`lopdf`, `zip` + `quick-xml`) hoặc OCR/multimodal Gemini.
+- **Bài kiểm tra chẩn đoán 5 phút** (8–10 câu phân tầng, đo thời gian làm từng câu để phát hiện **đoán mò** `< 3000ms` ở câu trung bình/khó hoặc `< 1500ms` ở mọi câu).
+- **Báo cáo chẩn đoán 4 tầng**: Kiến thức nền (đã vững), Lỗ hổng kiến thức, Hiểu nhầm (*misconceptions* theo từng phương án nhiễu), và Cảnh báo đoán mò.
+- **Lộ trình học theo Module** kết hợp KaTeX, sơ đồ SVG (được lọc qua `DOMParser` strict allowlist) / Mermaid, **Mini-Check** mở khóa bài tiếp theo và **Phòng thí nghiệm ảo tương tác (Virtual Lab)** được cache trong MongoDB (fallback về bộ template HTML5 Canvas/SVG chuẩn khi Key Pool rỗng hoặc cạn quota).
+- **Thư viện Virtual Lab dùng chung (`/library`)**:
+  - Có sẵn **10 mô phỏng HTML5 Canvas/SVG xác minh** (tự chứa 100%, không gọi URL ngoài, hỗ trợ `ResizeObserver` & cảm ứng).
+  - **Tìm kiếm mờ tiếng Việt không dấu độ trễ ~0ms** chạy off-main-thread qua **Rust/WASM Web Worker** (`fuzzy_search_library` gộp dấu Unicode + `đ/Đ`, chịu lỗi chính tả nhẹ).
+  - **Offline Ready**: Mở Lab một lần sẽ cache toàn bộ HTML vào IndexedDB (`library_items`) để tương tác **100% ngoại tuyến**.
+  - **Optimistic Upvote & Flag** (cập nhật giao diện tức thì, tự hoàn tác kèm toast báo lỗi nếu API thất bại).
+
+### Nền tảng thi trực tuyến Azota-Plus (`/teacher`, `/exams/new`, `/join`, `/exam/:shareCode`)
+- **Tạo đề 3+ cách**: **AI Generator**, **Tải file đề** (`.docx`/`.pdf`/`.txt`), **Dán văn bản (Word / Zalo / PDF)** phân tích tức thì qua **WASM Web Worker** (hiển thị badge thời gian `ms`, `< 50ms`), và **Trình soạn thảo thủ công** live preview KaTeX.
+- **Quản lý lớp học & Chia sẻ Zalo**: Mã lớp 6 ký tự (`join_code`), mã đề 6 ký tự (`share_code`), ngân hàng câu hỏi, **Zalo-Ready Share Card** (`QrModal` gồm QR Code, nút **Copy tin nhắn Zalo 1-click**, và **tải ảnh PNG**).
+- **Phòng thi Mobile-First & Chống mất bài Offline**:
+  - Thanh chọn câu hỏi thu gọn thành **Bottom Sheet vuốt cảm ứng** dưới màn hình `lg`; nút chọn `A/B/C/D` đạt chuẩn chạm `min-h-[48px]`.
+  - Đồng bộ đồng hồ server, đảo thứ tự câu/đáp án riêng cho từng thí sinh, chống chuyển tab (`visibilitychange` / `fullscreenchange`), phân tích nhịp làm bài cục bộ bằng WASM (`analyze_timing_local`).
+  - **Auto-save 0ms** vào IndexedDB; khi mất mạng lúc nộp bài, payload được nén không mất mát (`compress_json_payload`) và đưa vào **Offline Submission Queue** (`submission_queue`), tự động gửi lại khi có mạng (`online` event + Background Sync trong `sw.js`).
+- **Phân tích sâu & Xuất điểm**: Bảng xếp hạng (`X-Cache: HIT|MISS`), Histogram, Item Analysis (`correct_rate` chuẩn `0..1`), hỏi AI giải thích câu hỏi (có Singleflight chống gọi trùng), và xuất **CSV/Excel UTF-8 BOM chống Formula Injection**.
+
+### Trải nghiệm người dùng toàn cục (Upgrade Module 2)
+- **Command Palette (`Ctrl + K` / `Cmd + K`)**: Tìm nhanh Virtual Lab bằng WASM Worker, nhập mã phòng thi (`TOAN11`, `LY11PRO`, `ENG2026`, `TIN2026`) để vào thẳng phòng thi, điều hướng nhanh và chuyển giao diện.
+- **4 giao diện (Themes)**: `Sáng (Light)`, `Tối (Dark)`, `Tết (đỏ–vàng ấm)`, và `Giáng sinh (xanh thông–đỏ tuyết)` — tương phản cao, lưu vào `localStorage`.
+- **Skeleton Loading & Undo Toast**: Khung xương loading đồng bộ bố cục (thay spinner toàn trang) và Toast hỗ trợ nút hành động hoàn tác (`action`).
+- **PWA (`manifest.webmanifest`, `icon.svg`, `sw.js`)**: Cài đặt như ứng dụng native, cache App Shell / `.wasm` / `.js` / `.css` và đồng bộ bài nộp nền.
+- **Chế độ Khách (Local-First)** & **Quản trị Admin (`/admin`)**: KPI hệ thống, **Cache Stats** (`hits`, `misses`, `hit_rate`), **Nạp lại dữ liệu mẫu** (`POST /api/admin/seed-demo`), CRUD/import người dùng hàng loạt, và Live Monitor Gemini API Key Pool.
 
 ---
 
-## 2. Kiến trúc hệ thống
+## 2. Kiến trúc hệ thống (Upgrade Module 2)
 
 ```mermaid
 flowchart LR
-    U["Người dùng (Trình duyệt / Mobile)"]
-    FE["Frontend SPA\nReact 18 + Vite + TailwindCSS\nKaTeX / Recharts / Mermaid"]
-    WASM["wasm-core (Rust -> WASM)\nParse đề / Chấm nháp / Thống kê\nNén văn bản / CSV / Guess Detect"]
-    IDB["IndexedDB\n(Guest Mode & Auto-save nháp)"]
+    U["Người dùng (Desktop / Mobile PWA)"]
+    FE["Frontend SPA (React 18 + Vite)\nCtrl+K Palette / 4 Themes / Bottom Sheet\nSkeletons / Undo Toast / Optimistic UI"]
+    SW["Service Worker (sw.js)\nApp Shell + WASM Cache\nBackground Sync Queue"]
+    WW["WASM Web Worker\nwasm-core (9 Rust->WASM exports)\nParse / Fuzzy Search / Compress / Timing"]
+    IDB["IndexedDB (Local-First)\nlibrary_manifest / library_items\nsubmission_queue / question_flags"]
     LAB["Virtual Lab Iframe\n(sandbox='allow-scripts')"]
-    BE["Backend API (Rust / Axum + Tokio)\nPhục vụ REST /api/* & SPA /app/static\nRate Limit + Argon2 + JWT"]
-    DB["MongoDB Atlas\n(rustls-tls, pool max=10)"]
+    BE["Backend API (Rust / Axum + Tokio)\nBrotli + Gzip / Rate Limit / Argon2 + JWT\nGraceful SIGTERM Shutdown"]
+    CACHE["moka Multi-Layer Cache\npublic_exams / leaderboards\nshared_library / ai_cache"]
+    SF["Singleflight Coalescing\n(broadcast + RAII Drop guard)"]
+    WK["tokio::mpsc Background Worker\n(cap 1024, audit ring buffer 50)"]
+    DB["MongoDB Atlas\n(rustls-tls, pool min=2..max=20)"]
     POOL["Gemini Multi-Key Pool\nRound-Robin + Cooldown 60s\nAuto-Failover & Fallback Templates"]
-    GM["Google Gemini API"]
 
     U --> FE
-    FE --> WASM
-    FE --> IDB
+    FE <--> SW
+    FE <--> WW
+    FE <--> IDB
     FE --> LAB
-    FE -->|"/api/* (REST JSON)"| BE
+    FE -->|"/api/* (REST JSON, br/gzip)"| BE
+    BE <--> CACHE
+    BE <--> SF
+    BE -.->|"try_send (non-blocking)"| WK
+    WK --> DB
+    WK --> CACHE
     BE --> DB
-    BE --> POOL
-    POOL --> GM
+    SF --> POOL
 ```
 
 ---
 
-## 3. Cấu trúc Monorepo
+## 3. Hiệu năng Backend & Chịu tải 300–500+ học sinh đồng thời
+
+- **Multi-Layer Cache (`moka`)**: Cache `public_exams` & `exams_by_code` (TTL 120s, max 500), `leaderboards` (TTL 15s, max 500), `shared_library_manifest` (TTL 60s, max 20), `shared_library_item` (TTL 300s, max 200), và `ai_cache` (TTL 900s, max 200). Trả header `X-Cache: HIT|MISS` và thống kê `cache_stats: { hits, misses, hit_rate }` trên `/api/health` và `/api/admin/stats`.
+- **Singleflight Request Coalescing (`src/singleflight.rs`)**: Dựa trên `tokio::sync::broadcast` kèm **RAII Drop guard** đảm bảo khi có lỗi, hủy request hoặc panic, mọi waiter đều được đánh thức và xóa key inflight (không deadlock). `N` request đồng thời cho cùng prompt Virtual Lab / AI Exam / AI Explain chỉ gửi **đúng 1 lần** tới Gemini.
+- **Background Worker (`src/worker.rs`)**: Kênh `tokio::sync::mpsc` giới hạn `1024` job (`try_send` không chặn HTTP thread), xử lý tăng lượt dùng Lab, invalidate leaderboard, tính lại thống kê đề thi và lưu ring buffer 50 sự kiện audit gần nhất. Khi học sinh nộp bài, server lưu MongoDB rồi trả kết quả ngay lập tức.
+- **Nén băng thông & Kết nối bền vững**: Bật toàn cục **Brotli + Gzip** (`CompressionLayer::new().br(true).gzip(true)`), pool MongoDB cấu hình qua `MONGODB_MIN_POOL_SIZE=2` / `MONGODB_MAX_POOL_SIZE=20`, xử lý tắt máy êm (**Graceful Shutdown**) cho cả `Ctrl+C` và `SIGTERM` trên Render (đợi drain worker).
+
+---
+
+## 4. Dữ liệu mẫu & Tài khoản Demo (Auto-Seed Idempotent)
+
+Khi khởi động với DB trống, `src/seed.rs` tự động nạp dữ liệu mẫu đúng 1 lần (không bao giờ nhân bản). Admin có thể nạp/reset lại bất kỳ lúc nào qua nút **"Nạp lại dữ liệu mẫu"** (`POST /api/admin/seed-demo`).
+
+- **10 Virtual Labs xác minh** trong `shared_library`: Vật lí (Định luật Ôm, Ném xiên, Con lắc đơn, Sóng cơ & giao thoa), Toán học (Parabol `y = ax^2 + bx + c`, Vòng tròn lượng giác), Hóa học (Tốc độ phản ứng, Chuẩn độ pH Axit–Bazơ), Tin học (Bubble/Quick Sort, Binary Search).
+- **4 đề thi mẫu đầy đủ KaTeX + lời giải**: `TOAN11` (12 câu), `LY11PRO` (12 câu), `ENG2026` (12 câu), `TIN2026` (10 câu).
+- **38 bài nộp thực tế** (phân bố điểm tự nhiên ~4.5–10.0, thời gian & log chuyển tab thực tế để biểu đồ Histogram / Item Analysis hoạt động ngay).
+- **2 lớp học mẫu**: `11A1 — Chuyên Toán Tin` (`join_code`: **`11A1PRO`**) và `11A9 — Nâng cao Vật lí` (`join_code`: **`11A9VIP`**).
+
+### Bảng tài khoản Demo *(chỉ hiển thị nút điền nhanh khi `ENABLE_DEMO_LOGIN=true`)*
+
+| Vai trò | Username | Mật khẩu mặc định | Ghi chú |
+|---|---|---|---|
+| `ADMIN` | `admin` *(hoặc `ADMIN_INIT_USERNAME`)* | `Admin@123456` *(hoặc `ADMIN_INIT_PASSWORD`)* | Quản trị hệ thống, Key Pool, Seed Demo |
+| `TEACHER` | `gv_toan` | `Teacher@123` | Thầy Trần Minh Tuấn (phụ trách `11A1`, `TOAN11`, `TIN2026`) |
+| `TEACHER` | `gv_ly` | `Teacher@123` | Cô Nguyễn Lan Hương (phụ trách `11A9`, `LY11PRO`, `ENG2026`) |
+| `STUDENT` | `hs_an` *(kèm `hs_binh`..`hs_em`)* | `Student@123` | Học sinh lớp `11A1` |
+
+> **Khuyến nghị bảo mật Production:** Đặt **`ENABLE_DEMO_LOGIN=false`** và đổi `ADMIN_INIT_PASSWORD` mạnh khi triển khai chính thức. Khi `ENABLE_DEMO_LOGIN=false`, `GET /api/auth/demo-accounts` trả `[]` và các nút điền nhanh ở trang `/login` tự ẩn hoàn toàn.
+
+---
+
+## 5. Cấu trúc Monorepo
 
 ```text
 metalearn-ai/
-├── wasm-core/          # Crate Rust biên dịch ra WebAssembly (wasm-pack -> wasm-core/pkg/)
+├── wasm-core/          # Crate Rust -> WASM (9 exports, unit test 22/22)
 │   ├── Cargo.toml
 │   └── src/
-├── backend-rs/         # Rust Axum + Tokio + MongoDB + Gemini Multi-Key Engine (rustls, không cần OpenSSL)
+├── backend-rs/         # Rust Axum + Tokio + moka + Singleflight + MongoDB (rustls, không cần OpenSSL)
 │   ├── Cargo.toml
 │   └── src/
-│       ├── main.rs     # Router, Middleware (Rate Limit, CORS, Compression, SPA fallback)
-│       ├── config.rs   # Đọc biến môi trường & fallback an toàn
-│       ├── db.rs       # Kết nối MongoDB, tạo index, auto-seed Super Admin
-│       ├── auth.rs     # Argon2 + JWT (24h) + Axum extractors
-│       ├── gemini.rs   # Thread-safe Multi-Key Rotation Engine + Anti-Prompt-Injection
-│       ├── labs.rs     # Curated HTML5 Canvas/SVG Virtual Lab fallback templates + sanitizer
-│       ├── extract.rs  # Trích xuất PDF/DOCX/TXT cục bộ (magic-byte check, max 10MB)
-│       └── routes/     # health, auth, admin, teacher, exams, learning
-├── frontend/           # React 18 + TypeScript + Vite + TailwindCSS
-│   ├── scripts/sync-wasm.mjs  # Tự động đồng bộ ../wasm-core/pkg -> src/wasm-pkg khi dev/build
-│   ├── package.json
+│       ├── main.rs         # Router, Brotli/Gzip, Rate Limit, SPA fallback, SIGTERM drain
+│       ├── config.rs       # Đọc env (pool size, ENABLE_DEMO_LOGIN, Gemini, JWT...)
+│       ├── cache.rs        # Multi-layer moka cache + hit/miss metrics
+│       ├── singleflight.rs # Broadcast request coalescing + RAII Drop guard
+│       ├── worker.rs       # Bounded tokio::mpsc background worker + audit ring buffer
+│       ├── seed.rs         # Idempotent auto-seed (users, classes, 4 exams, 38 submissions)
+│       ├── seed_labs.rs    # 10 verified self-contained HTML5 Canvas/SVG Virtual Labs
+│       ├── db.rs / auth.rs / gemini.rs / labs.rs / extract.rs / analytics.rs
+│       └── routes/         # health, auth, admin, teacher, exams, learning, library
+├── frontend/           # React 18 + TypeScript + Vite + TailwindCSS + PWA
+│   ├── public/         # manifest.webmanifest, icon.svg, sw.js
+│   ├── scripts/sync-wasm.mjs
 │   └── src/
+│       ├── workers/    # wasm.worker.ts (off-main-thread WASM engine)
+│       ├── lib/        # wasmClient.ts, indexedDb.ts, offlineQueue.ts, api.ts, export.ts
+│       ├── components/ # CommandPalette, VirtualLabSandbox, QrModal, Skeleton, MarkdownRichBlock...
+│       └── pages/      # Landing, Library, Learn, LearningPath, ExamRoom, ExamCreator, Admin...
 ├── Dockerfile          # Multi-stage build (wasm-builder -> frontend-builder -> backend-builder -> debian-slim)
 ├── render.yaml         # Render Blueprint triển khai 1-click
 ├── .env.example        # Mẫu biến môi trường local
@@ -79,26 +137,26 @@ metalearn-ai/
 
 ---
 
-## 4. Hướng dẫn chạy Local Development
+## 6. Hướng dẫn chạy Local Development
 
 ### Yêu cầu môi trường
 - **Rust** (`rustup`), target `wasm32-unknown-unknown` và **`wasm-pack`** (`>= 0.13`, khuyến nghị `0.15.1`)
 - **Node.js** `>= 20` và `npm`
-- (Khuyến nghị) **MongoDB** local hoặc URI **MongoDB Atlas** miễn phí (nếu chưa cấu hình, backend vẫn khởi động và trả `db_connected: false` ở `/api/health`)
+- **MongoDB** local hoặc **MongoDB Atlas** miễn phí (nếu chưa cấu hình, server vẫn khởi động ở chế độ degraded và báo `db_connected: false` ở `/api/health`)
 
-### Bước 1: Tạo file `.env` ở thư mục gốc (hoặc trong `backend-rs/`)
+### Bước 1: Tạo `.env`
 ```bash
 cp .env.example .env
 ```
-Sau đó điền `MONGODB_URI`, `GEMINI_API_KEYS` (tùy chọn), `JWT_SECRET`, và `ADMIN_INIT_PASSWORD`.
+Điền `MONGODB_URI`, `GEMINI_API_KEYS` (tùy chọn), `JWT_SECRET`, `ADMIN_INIT_PASSWORD`.
 
-### Bước 2: Build Rust WebAssembly (`wasm-core`)
+### Bước 2: Build Rust WebAssembly (`wasm-core` — 9 exports)
 ```bash
 cd wasm-core
 cargo test
 wasm-pack build --target web --out-dir pkg --release
 ```
-*(Nếu máy chưa có `wasm-opt` hoặc không muốn tải thêm, thêm cờ `--no-opt`.)*
+*(Nếu không muốn tải `wasm-opt`, thêm cờ `--no-opt`. Trong `Dockerfile` đã bật sẵn `--no-opt` và `CARGO_BUILD_JOBS=2` để build nhẹ trên Render Free.)*
 
 ### Bước 3: Chạy Rust Backend (`backend-rs`)
 ```bash
@@ -106,7 +164,7 @@ cd backend-rs
 cargo test
 cargo run --release
 ```
-Backend lắng nghe mặc định tại `http://localhost:8080` và kiểm tra sức khỏe ở `http://localhost:8080/api/health`.
+Mặc định lắng nghe ở `http://localhost:8080` (`GET /api/health`).
 
 ### Bước 4: Chạy React Frontend (`frontend`)
 ```bash
@@ -114,93 +172,91 @@ cd frontend
 npm install
 npm run dev
 ```
-Script `predev` (`scripts/sync-wasm.mjs`) sẽ tự sao chép `../wasm-core/pkg` vào `src/wasm-pkg/` nếu có; nếu chưa build WASM, frontend vẫn chạy mượt bằng bộ **TypeScript fallback engine**. Vite proxy toàn bộ request `/api/*` sang `http://localhost:8080`.
+`predev` / `prebuild` (`scripts/sync-wasm.mjs`) tự sao chép `../wasm-core/pkg` vào `src/wasm-pkg/`. Khi build production (`npm run build`), Vite đóng gói kèm WASM Web Worker, `sw.js`, `manifest.webmanifest` và `icon.svg` vào `dist/`.
 
 ---
 
-## 5. Tổng quan API (`backend-rs`)
+## 7. Tổng quan API (`backend-rs`)
 
 | Nhóm | Method & Endpoint | Quyền | Chức năng |
 |---|---|---|---|
-| **Health** | `GET /api/health` | Public | Trạng thái server, uptime, `db_connected`, tình trạng `gemini_pool` |
-| **Auth** | `POST /api/auth/register` | Public | Đăng ký tài khoản (ép vai trò `STUDENT`) |
-| | `POST /api/auth/login` | Public | Đăng nhập, trả JWT (hết hạn 24h) |
-| | `GET /api/auth/me` | Auth | Thông tin user hiện tại |
-| | `POST /api/auth/change-password` | Auth | Đổi mật khẩu |
-| | `POST /api/auth/sync-guest` | Auth | Nhập `learning_paths` & `local_submissions` từ IndexedDB khách |
-| **Admin** | `GET /api/admin/stats` | `ADMIN` | Thống kê tổng quan hệ thống |
-| | `GET/POST /api/admin/users`, `POST /api/admin/users/bulk` | `ADMIN` | Danh sách, tạo mới & import hàng loạt người dùng |
-| | `PATCH/DELETE /api/admin/users/:id`, `POST /api/admin/users/:id/reset-password` | `ADMIN` | Khóa/mở khóa, sửa, xóa, đặt lại mật khẩu |
-| | `GET/POST /api/admin/keys`, `DELETE /api/admin/keys/:id` | `ADMIN` | Quản lý nóng Gemini API Key Pool |
-| | `POST /api/admin/keys/:id/test`, `POST /api/admin/keys/:id/reset` | `ADMIN` | Kiểm tra key & reset trạng thái cooldown/dead |
-| **Lớp học & Ngân hàng** | `GET/POST /api/classes`, `GET/PATCH/DELETE /api/classes/:id` | Auth / `TEACHER` | Quản lý lớp học & mã `join_code` |
-| | `POST /api/classes/join` | Auth | Học sinh tham gia lớp bằng `join_code` |
-| | `DELETE /api/classes/:id/students/:student_id`, `POST .../reset-password` | `TEACHER` / `ADMIN` | Quản lý học sinh trong lớp (có kiểm tra quyền sở hữu) |
+| **Health** | `GET /api/health` | Public | Trạng thái server, `uptime_seconds`, `db_connected`, `demo_login_enabled`, `cache_stats`, `gemini_pool` |
+| **Auth** | `POST /api/auth/register`, `POST /api/auth/login` | Public | Đăng ký (ép `STUDENT`), đăng nhập (JWT 24h) |
+| | `GET /api/auth/demo-accounts` | Public | Trả danh sách tài khoản Demo khi `ENABLE_DEMO_LOGIN=true` (ngược lại trả `[]`) |
+| | `GET /api/auth/me`, `POST /api/auth/change-password`, `POST /api/auth/sync-guest` | Auth | Thông tin user, đổi mật khẩu, đồng bộ dữ liệu IndexedDB khách |
+| **Admin** | `GET /api/admin/stats` | `ADMIN` | KPI, `total_library_labs`, `cache_stats`, `recent_events` (ring buffer 50) |
+| | `POST /api/admin/seed-demo` | `ADMIN` | Nạp/reset dữ liệu mẫu (`{ reset?: bool }`) và xóa cache |
+| | `GET/POST /api/admin/users`, `POST /api/admin/users/bulk`, `PATCH/DELETE /api/admin/users/:id`, `POST .../reset-password` | `ADMIN` | Quản lý & import người dùng hàng loạt |
+| | `GET/POST /api/admin/keys`, `DELETE /api/admin/keys/:id`, `POST .../test`, `POST .../reset` | `ADMIN` | Quản lý nóng Gemini API Key Pool |
+| **Thư viện Lab** | `GET /api/library/manifest` | Public | Metadata nhẹ cho IndexedDB + WASM fuzzy search (`X-Cache: HIT\|MISS`) |
+| | `GET /api/library?subject=&grade=&q=&verified=` | Public | Danh sách Virtual Labs có lọc (`X-Cache: HIT\|MISS`) |
+| | `GET /api/library/:id` | Public | Chi tiết Lab + `html_content` theo `id` hoặc `slug` (`X-Cache: HIT\|MISS`, tăng lượt dùng nền) |
+| | `POST /api/library/:id/upvote`, `POST /api/library/:id/flag` | Public/Auth | Bình chọn & báo lỗi (hỗ trợ `guest_session_id` / `X-Guest-Session-Id`) |
+| | `POST /api/library`, `DELETE /api/library/:id` | `TEACHER` / `ADMIN` | Tạo mới & xóa Virtual Lab |
+| **Lớp học & Ngân hàng** | `GET/POST /api/classes`, `GET/PATCH/DELETE /api/classes/:id`, `POST /api/classes/join` | Auth / `TEACHER` | Quản lý lớp & mã `join_code` |
+| | `DELETE /api/classes/:id/students/:student_id`, `POST .../reset-password` | `TEACHER` / `ADMIN` | Quản lý học sinh trong lớp (kiểm tra quyền sở hữu) |
 | | `GET/POST /api/question-bank`, `PATCH/DELETE /api/question-bank/:id` | `TEACHER` / `ADMIN` | CRUD ngân hàng câu hỏi |
-| **Đề thi & Chấm điểm** | `GET/POST /api/exams`, `GET/PATCH/DELETE /api/exams/:id`, `POST /api/exams/:id/duplicate` | `TEACHER` / `ADMIN` | CRUD & nhân bản đề thi |
-| | `POST /api/exams/parse-file`, `POST /api/exams/generate-ai` | `TEACHER` / `ADMIN` | Parse đề từ PDF/DOCX/TXT hoặc tạo đề bằng AI |
-| | `GET /api/public/exams/:share_code` | Public | Lấy thông tin đề công khai (đã ẩn `correct_index` & `explanation`) |
-| | `POST /api/public/exams/:share_code/start` | Public/Auth | Tạo lượt làm bài có đồng hồ server & đảo câu/đáp án |
-| | `POST /api/public/exams/:share_code/submit` | Public/Auth | Nộp bài, kiểm tra quá giờ, chấm điểm & lưu `tab_switch_count` |
-| | `GET /api/exams/:id/leaderboard`, `GET /api/exams/:id/analytics`, `GET /api/exams/:id/export-csv` | `TEACHER` / `ADMIN` | Bảng xếp hạng, thống kê sâu & xuất CSV Excel-safe |
-| | `GET /api/submissions/mine`, `POST /api/ai/explain-question` | Auth / Public | Lịch sử làm bài cá nhân & hỏi AI giải thích câu hỏi |
-| **Học tập AI** | `POST /api/learning/extract-document` | Public/Auth | Trích xuất văn bản tài liệu học tập (tối đa 10MB) |
-| | `POST /api/learning/onboarding-diagnostic` | Public/Auth | Tạo bài chẩn đoán 5 phút (không lộ đáp án đúng) |
-| | `POST /api/learning/diagnostic/:path_id/submit` | Public/Auth | Chấm, phát hiện đoán mò, xuất báo cáo 4 tầng & lộ trình |
-| | `POST /api/learning/paths/:path_id/modules/:module_id/generate-lab` | Public/Auth | Sinh & cache Virtual Lab tương tác |
-| | `POST /api/learning/paths/:path_id/modules/:module_id/complete` | Public/Auth | Hoàn thành Mini-Check & mở khóa module kế tiếp |
-| | `GET /api/learning/paths`, `GET/DELETE /api/learning/paths/:path_id` | Public/Auth | Danh sách, xem chi tiết, xóa lộ trình (theo `user_id` hoặc `guest_session_id`) |
+| **Đề thi & Chấm điểm** | `GET /api/public/featured-exams` | Public | Danh sách đề nổi bật (`TOAN11`, `LY11PRO`, `ENG2026`, `TIN2026`) |
+| | `GET/POST /api/exams`, `GET/PATCH/DELETE /api/exams/:id`, `POST .../duplicate`, `POST .../parse-file`, `POST .../generate-ai` | `TEACHER` / `ADMIN` | CRUD, parse đề & sinh đề AI (Singleflight) |
+| | `GET /api/public/exams/:share_code` | Public | Meta đề công khai đã ẩn đáp án (`X-Cache: HIT\|MISS`) |
+| | `POST /api/public/exams/:share_code/start`, `POST .../submit` | Public/Auth | Tạo lượt làm bài, chấm server-side, đẩy audit/invalidate vào worker nền |
+| | `GET /api/exams/:id/leaderboard`, `GET .../analytics`, `GET .../export-csv` | `TEACHER` / `ADMIN` | Bảng xếp hạng (`X-Cache: HIT\|MISS`), phân tích sâu, xuất CSV Excel-safe |
+| | `GET /api/submissions/mine`, `POST /api/ai/explain-question` | Auth / Public | Lịch sử nộp bài & giải thích AI (Singleflight + cache) |
+| **Học tập AI** | `POST /api/learning/extract-document`, `POST .../onboarding-diagnostic`, `POST .../diagnostic/:path_id/submit` | Public/Auth | Trích xuất tài liệu, chẩn đoán 5 phút & báo cáo 4 tầng |
+| | `POST /api/learning/paths/:path_id/modules/:module_id/generate-lab`, `POST .../complete` | Public/Auth | Sinh Virtual Lab (Singleflight + cache DB) & hoàn thành Mini-Check |
+| | `GET /api/learning/paths`, `GET/DELETE /api/learning/paths/:path_id` | Public/Auth | Quản lý lộ trình cá nhân (`user_id` / `guest_session_id`) |
 
-> **Lưu ý:** Các endpoint `/api/learning/*` chấp nhận `guest_session_id` qua JSON body, query `?guest_session_id=...`, hoặc header `X-Guest-Session-Id`. Mọi endpoint `/api/*` không tồn tại đều trả JSON `404` thay vì `index.html`.
+> Endpoint `/api/*` không tồn tại luôn trả JSON `404`; mọi route giao diện SPA (`/learn`, `/library`, `/exam/TOAN11`, `/admin`...) đều được `ServeDir::fallback(ServeFile("index.html"))` trả `200 OK`.
 
 ---
 
-## 6. Bảng biến môi trường
+## 8. Bảng biến môi trường
 
 | Biến môi trường | Bắt buộc | Mặc định | Mô tả |
 |---|---|---|---|
 | `PORT` | Không | `8080` | Cổng lắng nghe HTTP của backend Axum |
 | `MONGODB_URI` | Có (để lưu dữ liệu) | — | Chuỗi kết nối MongoDB / MongoDB Atlas |
 | `MONGODB_DB_NAME` | Không | Tự tách từ URI / `metalearn_ai` | Tên database MongoDB (tùy chọn) |
-| `GEMINI_API_KEYS` | Khuyến nghị | *(trống)* | Danh sách Gemini API keys phân tách bằng dấu `;` (vd `key1;key2;key3`) |
+| `MONGODB_MIN_POOL_SIZE` | Không | `2` | Số kết nối tối thiểu trong MongoDB pool (`1..50`) |
+| `MONGODB_MAX_POOL_SIZE` | Không | `20` | Số kết nối tối đa trong MongoDB pool (`min..200`) |
+| `ENABLE_DEMO_LOGIN` | Không | `true` | Bật/tắt API & nút điền nhanh tài khoản Demo (đặt **`false`** khi production nghiêm ngặt) |
+| `GEMINI_API_KEYS` | Khuyến nghị | *(trống)* | Danh sách Gemini API keys phân tách bằng `;` (vd `key1;key2;key3`) |
 | `GEMINI_MODEL` | Không | `gemini-2.5-flash` | Tên model Gemini mặc định |
-| `JWT_SECRET` | Có (production) | Ngẫu nhiên ephemeral | Khóa ký JWT (tối thiểu 16 ký tự; nếu thiếu/ngắn server sinh CSPRNG tạm khi khởi động) |
-| `ADMIN_INIT_USERNAME` | Không | `admin` | Tên đăng nhập Super Admin tự động seed nếu DB chưa có `ADMIN` |
-| `ADMIN_INIT_PASSWORD` | Khuyến nghị | `Admin@123456` | Mật khẩu khởi tạo Super Admin (hãy đổi ngay khi deploy production!) |
+| `JWT_SECRET` | Có (production) | Ngẫu nhiên ephemeral | Khóa ký JWT (tối thiểu 16 ký tự; thiếu/ngắn thì sinh CSPRNG tạm) |
+| `ADMIN_INIT_USERNAME` | Không | `admin` | Username Super Admin tự động seed nếu DB chưa có `ADMIN` |
+| `ADMIN_INIT_PASSWORD` | Khuyến nghị | `Admin@123456` | Mật khẩu khởi tạo Super Admin (đổi ngay khi deploy!) |
 | `CORS_ORIGIN` | Không | `*` | `*` hoặc danh sách origin phân tách bằng dấu phẩy `,` |
-| `STATIC_DIR` | Không | `./static` (fallback `../frontend/dist`) | Thư mục chứa bản build frontend static (Docker dùng `/app/static`) |
-| `RUST_LOG` | Không | `info,metalearn_backend=info,tower_http=info` | Mức log của `tracing-subscriber` |
+| `STATIC_DIR` | Không | `./static` (fallback `../frontend/dist`) | Thư mục chứa bản build frontend (Docker dùng `/app/static`) |
+| `RUST_LOG` | Không | `info,metalearn_backend=info,tower_http=info` | Mức log `tracing-subscriber` |
 
 ---
 
-## 7. Deploy lên Render trong 3 bước
+## 9. Deploy lên Render trong 3 bước
 
 ### Bước 1: Chuẩn bị MongoDB Atlas & Gemini API Keys
-1. Tạo cụm **MongoDB Atlas M0 (Free)**, vào **Network Access → Add IP Address → Allow Access From Anywhere (`0.0.0.0/0`)** để Render có thể kết nối (IP outbound của Render thay đổi động).
-2. Lấy chuỗi kết nối dạng `mongodb+srv://<user>:<password>@<cluster>.mongodb.net/metalearn_ai?retryWrites=true&w=majority`.
-3. Tạo 1 hoặc nhiều **Gemini API Keys** từ Google AI Studio và ghép bằng dấu **chấm phẩy `;`**: `AIzaSyKey1;AIzaSyKey2;AIzaSyKey3`.
+1. Tạo cụm **MongoDB Atlas M0 (Free)** → **Network Access → Add IP Address → Allow Access From Anywhere (`0.0.0.0/0`)** vì IP outbound của Render thay đổi động.
+2. Lấy URI `mongodb+srv://<user>:<password>@<cluster>.mongodb.net/metalearn_ai?retryWrites=true&w=majority`.
+3. Tạo 1 hoặc nhiều **Gemini API Keys** và ghép bằng dấu **chấm phẩy `;`**: `AIzaSyKey1;AIzaSyKey2;AIzaSyKey3`.
 
-### Bước 2: Tạo Blueprint từ `render.yaml`
-1. Đẩy source code lên GitHub/GitLab repository của bạn (đảm bảo **không** commit `.env`).
-2. Vào **Render Dashboard → New → Blueprint**, chọn repository vừa đẩy. Render sẽ tự đọc `render.yaml`, dựng multi-stage Docker image (`Dockerfile`) với `CARGO_BUILD_JOBS=2` và cờ `--no-opt` để không bị OOM trong quá trình build.
-3. Khi Render yêu cầu nhập các biến `sync: false`, điền:
-   - `MONGODB_URI`: chuỗi kết nối MongoDB Atlas ở Bước 1.
-   - `GEMINI_API_KEYS`: chuỗi các key nối bằng dấu `;` (có thể thêm/xóa sau trong trang `/admin`).
-   - `ADMIN_INIT_PASSWORD`: mật khẩu mạnh cho tài khoản Super Admin (`admin`).
-   *(Biến `JWT_SECRET` được Render tự sinh an toàn bằng `generateValue: true`.)*
+### Bước 2: Triển khai Blueprint từ `render.yaml`
+1. Đẩy source code lên GitHub/GitLab (đảm bảo **không** commit `.env`).
+2. Vào **Render Dashboard → New → Blueprint**, chọn repository vừa đẩy. Render tự dựng multi-stage Docker image (`Dockerfile` với `CARGO_BUILD_JOBS=2` và `--no-opt` chống OOM).
+3. Điền các biến `sync: false`:
+   - `MONGODB_URI`
+   - `GEMINI_API_KEYS` (có thể quản lý nóng sau ở `/admin`)
+   - `ADMIN_INIT_PASSWORD`
+   - *(Tùy chọn bảo mật)* Đặt **`ENABLE_DEMO_LOGIN=false`** khi dùng thật cho trường học.
+   *(Biến `JWT_SECRET` được Render tự sinh bằng `generateValue: true`; `MONGODB_MIN_POOL_SIZE=2` & `MONGODB_MAX_POOL_SIZE=20` đã cấu hình sẵn.)*
 
 ### Bước 3: Kiểm tra & giữ ấm dịch vụ Free (Keep-Alive)
-1. Sau khi deploy xanh, truy cập `https://<ten-service>.onrender.com/api/health` để xác nhận `"status": "ok"`, `"db_connected": true` và số key `healthy` trong `gemini_pool`.
-2. **Mẹo chống ngủ trên gói Render Free:** Đăng ký miễn phí **UptimeRobot** (hoặc cron-job.org), tạo HTTP monitor ping `https://<ten-service>.onrender.com/api/health` mỗi **10–14 phút** để server không bị sleep sau 15 phút không có traffic.
+1. Truy cập `https://<ten-service>.onrender.com/api/health` xác nhận `"status": "ok"`, `"db_connected": true`, `cache_stats`, `demo_login_enabled` và `gemini_pool`.
+2. **Chống ngủ trên Render Free:** Tạo HTTP monitor miễn phí trên **UptimeRobot** (hoặc cron-job.org) ping `https://<ten-service>.onrender.com/api/health` mỗi **10–14 phút**.
 
 ---
 
-## 8. Điểm nhấn bảo mật
+## 10. Điểm nhấn bảo mật
 
-- **Băm mật khẩu & xác thực**: Sử dụng **Argon2** cho toàn bộ mật khẩu và **JWT (HS256, 24h)** kèm kiểm tra `is_active`, từ chối ngay tài khoản đã bị khóa. Nếu quên `JWT_SECRET`, server tạo khóa ngẫu nhiên bằng CSPRNG thay vì dùng secret yếu cố định.
-- **Phân quyền & chống IDOR**: Kiểm tra vai trò (`ADMIN` / `TEACHER` / `STUDENT`) và quyền sở hữu trên mọi lớp học, đề thi, câu hỏi, bài nộp và lộ trình học (`user_id` hoặc `guest_session_id`). Endpoint công khai `/api/public/exams/:share_code` loại bỏ hoàn toàn `correct_index` và `explanation`.
-- **Multi-Key Rotation & Failover**: `GeminiPool` thread-safe tự chuyển vòng Round-Robin, che ~80% ký tự key trên UI quản trị, tự đưa key gặp HTTP `429`/`503` vào trạng thái `COOLDOWN` (60 giây tự phục hồi) và đánh dấu `DEAD` khi gặp `403`, tự động thử key lành mạnh kế tiếp mà không gián đoạn người dùng.
-- **Chống Prompt Injection**: Mọi đầu vào người dùng gửi tới Gemini đều được cô lập trong delimiter `<UNTRUSTED_USER_INPUT>...</UNTRUSTED_USER_INPUT>` kết hợp System Prompt cưỡng chế ngữ cảnh giáo dục và schema JSON chặt chẽ.
-- **Cô lập Virtual Lab HTML**: Render mô phỏng thí nghiệm trong `<iframe sandbox="allow-scripts">` (tuyệt đối không cấp `allow-same-origin`) kết hợp sanitize loại bỏ script src ngoài ở backend.
-- **An toàn file & dữ liệu xuất**: Giới hạn upload `10MB` qua Axum `DefaultBodyLimit`, kiểm tra **magic bytes** cho PDF/DOCX/PNG/JPEG/WEBP, per-IP rate limiter bảo vệ endpoint nhạy cảm, và vô hiệu hóa **CSV Formula Injection** (chặn tiền tố `=`, `+`, `-`, `@`) khi xuất điểm Excel.
-- **Container tối giản non-root**: Image runtime `debian:bookworm-slim` chỉ cài `ca-certificates` và `curl`, chạy dưới user không đặc quyền `metalearn`.
+- **Argon2 & JWT (HS256, 24h)**: Kiểm tra `is_active`, sinh khóa CSPRNG ngẫu nhiên nếu thiếu `JWT_SECRET`, phân quyền chặt `ADMIN`/`TEACHER`/`STUDENT` và kiểm tra quyền sở hữu (chống IDOR).
+- **Bảo vệ nội dung hiển thị**: SVG bài học được sanitize bằng `DOMParser('image/svg+xml')` strict tag/attribute allowlist và hiển thị qua `<img src="data:image/svg+xml;...">`; toàn bộ Virtual Lab chạy trong `<iframe sandbox="allow-scripts">` (không cấp `allow-same-origin`).
+- **Gemini Multi-Key Rotation & Anti-Prompt-Injection**: Che ~80% ký tự key, cooldown 60s khi gặp HTTP `429`/`503`, đánh dấu `DEAD` khi `403`, cô lập dữ liệu người dùng bằng `<UNTRUSTED_USER_INPUT>...</UNTRUSTED_USER_INPUT>`.
+- **An toàn file, API & Container**: Giới hạn body `10MB`, kiểm tra magic bytes PDF/DOCX/ảnh, per-IP rate limiter, đề công khai ẩn hoàn toàn `correct_index`/`explanation`, CSV/XLSX vô hiệu hóa Formula Injection (`=`, `+`, `-`, `@`), và container runtime `debian:bookworm-slim` chạy user non-root `metalearn`.

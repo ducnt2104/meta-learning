@@ -1,0 +1,19 @@
+{
+  "name": "MetaLearn AI — Học tập Thích ứng & Khảo thí",
+  "short_name": "MetaLearn AI",
+  "description": "Chẩn đoán 4 lớp trong 5 phút, thư viện 10 thí nghiệm ảo tương tác offline và khảo thí Azota-Plus.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#09090b",
+  "theme_color": "#1966db",
+  "lang": "vi",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

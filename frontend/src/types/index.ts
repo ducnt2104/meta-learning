@@ -416,3 +416,110 @@ export interface LocalSubmissionRecord {
   tab_switch_count: number;
   submitted_at: string;
 }
+
+// ============================================================
+// Upgrade Module 2 Types
+// ============================================================
+
+export interface CacheStats {
+  hits: number;
+  misses: number;
+  hit_rate: number;
+}
+
+export interface LibraryManifestItem {
+  id: string;
+  slug: string;
+  title: string;
+  subject: string;
+  grade?: string;
+  description?: string;
+  keywords?: string[];
+  normalized_keywords?: string;
+  is_verified?: boolean;
+  upvotes?: number;
+  usage_count?: number;
+  upvoted?: boolean;
+  creator_id?: string;
+  creator_name?: string;
+  created_by?: string;
+  flag_count?: number;
+  updated_at?: string;
+  created_at?: string;
+}
+
+export interface LibraryItem extends LibraryManifestItem {
+  html_content: string;
+}
+
+export interface FuzzySearchHit {
+  id: string;
+  score: number;
+  matched_fields: string[];
+}
+
+export interface FuzzySearchResult {
+  results: FuzzySearchHit[];
+  total: number;
+  elapsed_us: number;
+}
+
+export interface JsonCompressResult {
+  minified: string;
+  original_bytes: number;
+  minified_bytes: number;
+  saved_percent: number;
+  error?: string;
+}
+
+export interface TimingAnalysisResult {
+  answered_count: number;
+  total_questions: number;
+  total_ms: number;
+  avg_ms: number;
+  median_ms: number;
+  min_ms: number;
+  max_ms: number;
+  fast_count: number;
+  pacing_status: 'good' | 'rushed' | 'slow' | 'idle';
+  summary: string;
+}
+
+export interface DemoAccount {
+  username: string;
+  password: string;
+  role: UserRole;
+  full_name?: string;
+  label?: string;
+}
+
+export interface FeaturedExam {
+  id?: string;
+  title: string;
+  subject?: string;
+  grade?: string;
+  share_code: string;
+  question_count?: number;
+  duration_minutes?: number;
+}
+
+export interface QueuedSubmission {
+  id: string;
+  share_code: string;
+  payload_json: string;
+  original_bytes: number;
+  compressed_bytes: number;
+  student_name: string;
+  created_at: number;
+  retry_count: number;
+  last_error?: string;
+}
+
+export interface QuestionFlag {
+  key: string; // `${share_code}:${question_id}`
+  share_code: string;
+  question_id: string;
+  flagged: boolean;
+  note?: string;
+  updated_at: number;
+}

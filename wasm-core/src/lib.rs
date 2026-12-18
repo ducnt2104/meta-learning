@@ -1,6 +1,7 @@
 pub mod analytics;
 pub mod codec;
 pub mod parser;
+pub mod search;
 
 use serde_json::json;
 use wasm_bindgen::prelude::*;
@@ -86,6 +87,64 @@ pub fn detect_guesses(timings_json: &str, questions_json: &str, answers_json: &s
     }
 }
 
+#[wasm_bindgen]
+pub fn fuzzy_search_library(
+    items_json: &str,
+    query: &str,
+    subject_filter: &str,
+    grade_filter: &str,
+) -> String {
+    match search::fuzzy_search_library_impl(items_json, query, subject_filter, grade_filter) {
+        Ok(res) => to_json_string(&res),
+        Err(err) => json!({
+            "error": err,
+            "results": [],
+            "total": 0,
+            "elapsed_us": 0
+        })
+        .to_string(),
+    }
+}
+
+#[wasm_bindgen]
+pub fn compress_json_payload(json_str: &str) -> String {
+    match codec::compress_json_payload_impl(json_str) {
+        Ok(res) => to_json_string(&res),
+        Err(err) => {
+            let len = json_str.len();
+            json!({
+                "error": err,
+                "minified": json_str,
+                "original_bytes": len,
+                "minified_bytes": len,
+                "saved_percent": 0.0
+            })
+            .to_string()
+        }
+    }
+}
+
+#[wasm_bindgen]
+pub fn analyze_timing_local(timings_json: &str, total_questions: usize) -> String {
+    match analytics::analyze_timing_local_impl(timings_json, total_questions) {
+        Ok(res) => to_json_string(&res),
+        Err(err) => json!({
+            "error": err,
+            "answered_count": 0,
+            "total_questions": total_questions,
+            "total_ms": 0,
+            "avg_ms": 0.0,
+            "median_ms": 0.0,
+            "min_ms": 0,
+            "max_ms": 0,
+            "fast_count": 0,
+            "pacing_status": "idle",
+            "summary": err
+        })
+        .to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,5 +194,32 @@ mod tests {
         let bad_score: serde_json::Value =
             serde_json::from_str(&score_draft("{bad", "[]")).unwrap();
         assert!(bad_score.get("error").is_some());
+
+        // Module 2 entry points
+        let search_res: serde_json::Value = serde_json::from_str(&fuzzy_search_library(
+            r#"[{"id":"l1","title":"Định luật Ôm","subject":"Vật lí","grade":11}]"#,
+            "dinh luat om",
+            "",
+            "11",
+        ))
+        .unwrap();
+        assert_eq!(search_res["total"], 1);
+        assert_eq!(search_res["results"][0]["id"], "l1");
+
+        let min_res: serde_json::Value = serde_json::from_str(&compress_json_payload(
+            r#"{ "correct_index": 0, "selected_index": null }"#,
+        ))
+        .unwrap();
+        assert_eq!(min_res["minified"], r#"{"correct_index":0,"selected_index":null}"#);
+
+        let bad_min: serde_json::Value =
+            serde_json::from_str(&compress_json_payload("{oops")).unwrap();
+        assert!(bad_min.get("error").is_some());
+        assert_eq!(bad_min["saved_percent"], 0.0);
+
+        let timing_res: serde_json::Value =
+            serde_json::from_str(&analyze_timing_local("[2000, 4000, 6000]", 5)).unwrap();
+        assert_eq!(timing_res["answered_count"], 3);
+        assert_eq!(timing_res["fast_count"], 1);
     }
 }

@@ -451,6 +451,102 @@ pub struct LearningPath {
     pub updated_at: String,
 }
 
+// =========================================================================
+// SHARED VIRTUAL LAB LIBRARY & AUDIT EVENTS (UPGRADE MODULE 2)
+// =========================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LabFlagEntry {
+    pub reason: String,
+    #[serde(default)]
+    pub reporter: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SharedLabItem {
+    pub id: String,
+    pub slug: String,
+    pub title: String,
+    pub subject: String,
+    pub grade: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    #[serde(default)]
+    pub normalized_keywords: String,
+    pub html_content: String,
+    #[serde(default)]
+    pub creator_id: Option<String>,
+    #[serde(default)]
+    pub creator_name: String,
+    #[serde(default)]
+    pub is_verified: bool,
+    #[serde(default)]
+    pub usage_count: u64,
+    #[serde(default)]
+    pub upvotes: u64,
+    #[serde(default)]
+    pub upvoted_by: Vec<String>,
+    #[serde(default)]
+    pub flag_count: u64,
+    #[serde(default)]
+    pub flags: Vec<LabFlagEntry>,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SharedLabManifestItem {
+    pub id: String,
+    pub slug: String,
+    pub title: String,
+    pub subject: String,
+    pub grade: String,
+    pub description: String,
+    pub keywords: Vec<String>,
+    pub normalized_keywords: String,
+    pub is_verified: bool,
+    pub usage_count: u64,
+    pub upvotes: u64,
+    pub flag_count: u64,
+    pub creator_name: String,
+    pub updated_at: String,
+}
+
+impl From<&SharedLabItem> for SharedLabManifestItem {
+    fn from(item: &SharedLabItem) -> Self {
+        Self {
+            id: item.id.clone(),
+            slug: item.slug.clone(),
+            title: item.title.clone(),
+            subject: item.subject.clone(),
+            grade: item.grade.clone(),
+            description: item.description.clone(),
+            keywords: item.keywords.clone(),
+            normalized_keywords: item.normalized_keywords.clone(),
+            is_verified: item.is_verified,
+            usage_count: item.usage_count,
+            upvotes: item.upvotes,
+            flag_count: item.flag_count,
+            creator_name: item.creator_name.clone(),
+            updated_at: item.updated_at.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditEvent {
+    pub kind: String,
+    pub message: String,
+    #[serde(default)]
+    pub actor: Option<String>,
+    pub timestamp: String,
+}
+
 pub fn default_true() -> bool {
     true
 }

@@ -15,7 +15,8 @@ import {
 } from 'lucide-react';
 import { Layout } from '@/components/Layout';
 import { MathText } from '@/components/MathText';
-import { EmptyState, LoadingSpinner } from '@/components/EmptyState';
+import { SkeletonCardGrid } from '@/components/Skeleton';
+import { EmptyState } from '@/components/EmptyState';
 import { ConfirmModal } from '@/components/ConfirmModal';
 import { QrModal } from '@/components/QrModal';
 import { useToast } from '@/contexts/ToastContext';
@@ -40,12 +41,42 @@ export function TeacherDashboardPage() {
   const [deleteClass, setDeleteClass] = useState<ClassItem | null>(null);
   const [deleteBankItem, setDeleteBankItem] = useState<Question | null>(null);
 
-  // Class create / detail
+  // Class create / detail / optimistic rename
   const [showCreateClass, setShowCreateClass] = useState(false);
   const [newClassName, setNewClassName] = useState('');
   const [newClassSubject, setNewClassSubject] = useState('');
   const [newClassGrade, setNewClassGrade] = useState('');
   const [selectedClass, setSelectedClass] = useState<ClassItem | null>(null);
+  const [renamingClassId, setRenamingClassId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+
+  const handleRenameClass = async (cls: ClassItem) => {
+    const nextName = renameDraft.trim();
+    setRenamingClassId(null);
+    if (!nextName || nextName === cls.name) return;
+    const prev = classes;
+    setClasses((curr) => curr.map((c) => (c.id === cls.id ? { ...c, name: nextName } : c)));
+    try {
+      await api.patch(`/api/classes/${cls.id}`, { name: nextName });
+      toast.success(`Đã đổi tên lớp thành "${nextName}"`);
+    } catch {
+      setClasses(prev);
+      toast.error('Đổi tên lớp thất bại — đã hoàn tác.');
+    }
+  };
+
+  const handleToggleExamPublish = async (exam: Exam) => {
+    const prev = exams;
+    const nextPublished = !(exam.is_published ?? true);
+    setExams((curr) => curr.map((e) => (e.id === exam.id ? { ...e, is_published: nextPublished } : e)));
+    try {
+      await api.patch(`/api/exams/${exam.id}`, { is_published: nextPublished });
+      toast.success(nextPublished ? 'Đã mở phát hành đề thi' : 'Đã tạm đóng đề thi');
+    } catch {
+      setExams(prev);
+      toast.error('Không thể cập nhật trạng thái đề — đã hoàn tác.');
+    }
+  };
 
   // Reset student password modal
   const [resetStudentTarget, setResetStudentTarget] = useState<{ classId: string; student: User } | null>(null);
@@ -265,7 +296,7 @@ export function TeacherDashboardPage() {
         </div>
 
         {loading ? (
-          <LoadingSpinner />
+          <SkeletonCardGrid count={4} cols="md:grid-cols-2" />
         ) : tab === 'exams' ? (
           exams.length === 0 ? (
             <EmptyState
@@ -286,7 +317,21 @@ export function TeacherDashboardPage() {
                   <div key={exam.id} className="card flex flex-col justify-between p-5">
                     <div>
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="badge-accent font-mono tracking-wider">{exam.share_code}</span>
+                        <div className="flex items-center gap-1.5">
+                          <span className="badge-accent font-mono tracking-wider">{exam.share_code}</span>
+                          <button
+                            type="button"
+                            onClick={() => handleToggleExamPublish(exam)}
+                            className={`rounded-full border px-2 py-0.5 text-[10px] font-medium transition-colors ${
+                              exam.is_published !== false
+                                ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900/60 dark:bg-emerald-950/50 dark:text-emerald-300'
+                                : 'border-zinc-200 bg-zinc-100 text-zinc-500 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-400'
+                            }`}
+                            title="Nhấn để bật/tắt phát hành đề (Optimistic UI)"
+                          >
+                            {exam.is_published !== false ? 'Đang mở' : 'Tạm đóng'}
+                          </button>
+                        </div>
                         <span className="text-xs text-zinc-500">{formatDateTime(exam.created_at)}</span>
                       </div>
                       <h3 className="mt-2.5 text-base font-semibold text-zinc-900 dark:text-zinc-100">{exam.title}</h3>
@@ -360,7 +405,35 @@ export function TeacherDashboardPage() {
                 <div key={cls.id} className="card flex flex-col justify-between p-5">
                   <div>
                     <div className="flex items-start justify-between gap-2">
-                      <h3 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">{cls.name}</h3>
+                      {renamingClassId === cls.id ? (
+                        <form
+                          className="flex flex-1 gap-1.5"
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            handleRenameClass(cls);
+                          }}
+                        >
+                          <input
+                            className="input py-1 text-sm"
+                            value={renameDraft}
+                            onChange={(e) => setRenameDraft(e.target.value)}
+                            autoFocus
+                            onBlur={() => handleRenameClass(cls)}
+                          />
+                        </form>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRenamingClassId(cls.id);
+                            setRenameDraft(cls.name);
+                          }}
+                          className="text-left text-base font-semibold text-zinc-900 hover:text-accent-600 dark:text-zinc-100 dark:hover:text-accent-400"
+                          title="Nhấn để đổi tên nhanh (Optimistic UI)"
+                        >
+                          {cls.name}
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => setDeleteClass(cls)}

@@ -114,6 +114,20 @@ pub struct DetectGuessesResult {
     pub risk_level: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct TimingAnalysisResult {
+    pub answered_count: usize,
+    pub total_questions: usize,
+    pub total_ms: u64,
+    pub avg_ms: f64,
+    pub median_ms: f64,
+    pub min_ms: u64,
+    pub max_ms: u64,
+    pub fast_count: usize,
+    pub pacing_status: String,
+    pub summary: String,
+}
+
 fn round2(val: f64) -> f64 {
     if !val.is_finite() {
         return 0.0;
@@ -582,6 +596,115 @@ pub fn detect_guesses_impl(
     })
 }
 
+/// Parses timing list from `{ qid: ms }`, `[{ question_id, time_ms }]`, OR `number[]`.
+fn parse_timing_values_vec(val: &Value) -> Vec<u64> {
+    match val {
+        Value::Object(obj) => obj.values().filter_map(value_to_opt_u64).collect(),
+        Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                if let Some(ms) = value_to_opt_u64(item) {
+                    out.push(ms);
+                } else if let Some(obj) = item.as_object() {
+                    let ms = obj
+                        .get("time_ms")
+                        .or_else(|| obj.get("elapsed_ms"))
+                        .or_else(|| obj.get("duration_ms"))
+                        .or_else(|| obj.get("ms"))
+                        .and_then(value_to_opt_u64);
+                    if let Some(t) = ms {
+                        out.push(t);
+                    }
+                }
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+pub fn analyze_timing_local_impl(
+    timings_json: &str,
+    total_questions: usize,
+) -> Result<TimingAnalysisResult, String> {
+    let val: Value =
+        serde_json::from_str(timings_json).map_err(|e| format!("timings_json không hợp lệ: {}", e))?;
+    let mut times = parse_timing_values_vec(&val);
+    let answered_count = times.len();
+
+    if answered_count == 0 {
+        return Ok(TimingAnalysisResult {
+            answered_count: 0,
+            total_questions,
+            total_ms: 0,
+            avg_ms: 0.0,
+            median_ms: 0.0,
+            min_ms: 0,
+            max_ms: 0,
+            fast_count: 0,
+            pacing_status: "idle".to_string(),
+            summary: "Chưa ghi nhận thời gian trả lời câu hỏi nào.".to_string(),
+        });
+    }
+
+    times.sort_unstable();
+    let total_ms: u64 = times.iter().copied().fold(0u64, u64::saturating_add);
+    let avg_ms = round2(total_ms as f64 / answered_count as f64);
+    let mid = answered_count / 2;
+    let median_ms = if answered_count % 2 == 1 {
+        times[mid] as f64
+    } else {
+        round2((times[mid - 1] as f64 + times[mid] as f64) / 2.0)
+    };
+    let min_ms = times[0];
+    let max_ms = times[answered_count - 1];
+    let fast_count = times.iter().filter(|&&ms| ms < 3000).count();
+
+    let fast_ratio = fast_count as f64 / answered_count as f64;
+    let (pacing_status, summary) = if fast_ratio >= 0.4 || avg_ms < 3500.0 {
+        (
+            "rushed",
+            format!(
+                "Tốc độ làm bài quá nhanh ({} câu < 3s, TB {:.1}s/câu) — dễ bị đoán mò hoặc đọc lướt.",
+                fast_count,
+                avg_ms / 1000.0
+            ),
+        )
+    } else if avg_ms > 90_000.0 {
+        (
+            "slow",
+            format!(
+                "Nhịp làm bài hơi chậm (TB {:.1}s/câu) — nên ưu tiên bỏ qua câu khó để quay lại sau.",
+                avg_ms / 1000.0
+            ),
+        )
+    } else {
+        (
+            "good",
+            format!(
+                "Nhịp độ ổn định (TB {:.1}s/câu, trung vị {:.1}s/câu, {}/{} câu đã đo thời gian).",
+                avg_ms / 1000.0,
+                median_ms / 1000.0,
+                answered_count,
+                total_questions.max(answered_count)
+            ),
+        )
+    };
+
+    Ok(TimingAnalysisResult {
+        answered_count,
+        total_questions,
+        total_ms,
+        avg_ms,
+        median_ms,
+        min_ms,
+        max_ms,
+        fast_count,
+        pacing_status: pacing_status.to_string(),
+        summary,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -695,5 +818,35 @@ mod tests {
         assert_eq!(res.mean, 0.0);
         assert_eq!(res.histogram.len(), 5);
         assert!(res.leaderboard.is_empty());
+    }
+
+    #[test]
+    fn analyzes_timing_all_formats_and_statuses() {
+        let good = analyze_timing_local_impl(r#"{"q1":4000,"q2":8000,"q3":6000,"q4":10000}"#, 10).unwrap();
+        assert_eq!(good.answered_count, 4);
+        assert_eq!(good.total_questions, 10);
+        assert_eq!(good.total_ms, 28000);
+        assert_eq!(good.avg_ms, 7000.0);
+        assert_eq!(good.median_ms, 7000.0);
+        assert_eq!(good.min_ms, 4000);
+        assert_eq!(good.max_ms, 10000);
+        assert_eq!(good.fast_count, 0);
+        assert_eq!(good.pacing_status, "good");
+
+        let rushed = analyze_timing_local_impl(
+            r#"[{"question_id":"q1","time_ms":1200},{"question_id":"q2","time_ms":2100},{"question_id":"q3","time_ms":5000}]"#,
+            5,
+        )
+        .unwrap();
+        assert_eq!(rushed.fast_count, 2);
+        assert_eq!(rushed.pacing_status, "rushed");
+
+        let slow = analyze_timing_local_impl("[95000, 110000, 100000]", 3).unwrap();
+        assert_eq!(slow.median_ms, 100000.0);
+        assert_eq!(slow.pacing_status, "slow");
+
+        let idle = analyze_timing_local_impl("[]", 8).unwrap();
+        assert_eq!(idle.answered_count, 0);
+        assert_eq!(idle.pacing_status, "idle");
     }
 }
