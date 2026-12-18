@@ -1,0 +1,33 @@
+# VCS & CI
+.git
+.gitignore
+.github
+
+# Secrets & local env
+.env
+.env.*
+!.env.example
+
+# Build outputs & dependencies (rebuilt inside Docker stages)
+target/
+**/target/
+node_modules/
+**/node_modules/
+dist/
+**/dist/
+wasm-core/pkg/
+frontend/src/wasm-pkg/
+
+# Logs, docs & local artifacts
+*.log
+*.tmp
+*.swp
+*.docx
+coverage/
+.nyc_output/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

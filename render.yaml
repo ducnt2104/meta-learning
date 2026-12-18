@@ -1,0 +1,30 @@
+services:
+  - type: web
+    name: metalearn-ai
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: PORT
+        value: "8080"
+      - key: STATIC_DIR
+        value: /app/static
+      - key: RUST_LOG
+        value: info
+      - key: MONGODB_URI
+        sync: false
+      - key: GEMINI_API_KEYS
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-2.5-flash
+      - key: JWT_SECRET
+        generateValue: true
+      - key: ADMIN_INIT_USERNAME
+        value: admin
+      - key: ADMIN_INIT_PASSWORD
+        sync: false
+      - key: CORS_ORIGIN
+        value: "*"

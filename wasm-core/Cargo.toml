@@ -1,0 +1,22 @@
+[package]
+name = "wasm-core"
+version = "0.1.0"
+edition = "2021"
+description = "MetaLearn AI high-speed Rust/WebAssembly engine for Vietnamese exam parsing, analytics, compression, CSV extraction, and guess detection"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+wasm-bindgen = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+unicode-normalization = "0.1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+# Keep target_features custom section intact for wasm-bindgen/wasm-opt; wasm-opt strips debug info.
+strip = false

@@ -1,0 +1,264 @@
+mod analytics;
+mod auth;
+mod config;
+mod db;
+mod error;
+mod extract;
+mod gemini;
+mod labs;
+mod models;
+mod rate_limit;
+mod routes;
+mod state;
+
+use crate::config::AppConfig;
+use crate::db::DbManager;
+use crate::error::AppError;
+use crate::gemini::GeminiPool;
+use crate::rate_limit::{rate_limit_middleware, RateLimiter};
+use crate::state::AppState;
+use axum::extract::DefaultBodyLimit;
+use axum::http::{header, HeaderValue, Method};
+use axum::middleware;
+use axum::routing::{any, delete, get, patch, post};
+use axum::Router;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Instant;
+use tower_http::compression::CompressionLayer;
+use tower_http::cors::{Any, CorsLayer};
+use tower_http::services::{ServeDir, ServeFile};
+use tower_http::trace::TraceLayer;
+use tracing_subscriber::EnvFilter;
+
+#[tokio::main]
+async fn main() {
+    dotenvy::dotenv().ok();
+
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("info,metalearn_backend=info,tower_http=info"));
+    tracing_subscriber::fmt().with_env_filter(filter).init();
+
+    let cfg = Arc::new(AppConfig::from_env());
+    if cfg.jwt_ephemeral {
+        tracing::warn!(
+            "JWT_SECRET is unset or too short (<16 chars); using ephemeral CSPRNG secret for this process."
+        );
+    }
+    if cfg.gemini_api_keys.is_empty() {
+        tracing::warn!(
+            "GEMINI_API_KEYS is empty; AI routes will transparently fall back to deterministic curated templates until keys are added via env or Admin panel."
+        );
+    } else {
+        tracing::info!(count = cfg.gemini_api_keys.len(), model = %cfg.gemini_model, "Loaded Gemini API key pool");
+    }
+
+    let db = DbManager::new(cfg.clone());
+    let db_ok = db.connect_initial().await;
+    if !db_ok {
+        tracing::warn!("Starting HTTP server without active MongoDB connection (health endpoint reports db_connected: false).");
+    }
+
+    let gemini = Arc::new(GeminiPool::new(
+        cfg.gemini_api_keys.clone(),
+        cfg.gemini_model.clone(),
+    ));
+
+    let state = AppState {
+        config: cfg.clone(),
+        db,
+        gemini,
+        started_at: Instant::now(),
+    };
+
+    let cors = build_cors(&cfg.cors_origin);
+    let limiter = RateLimiter::new();
+
+    let api_router = Router::new()
+        // Health
+        .route("/api/health", get(routes::health::health_check))
+        // Auth
+        .route("/api/auth/register", post(routes::auth::register))
+        .route("/api/auth/login", post(routes::auth::login))
+        .route("/api/auth/me", get(routes::auth::me))
+        .route("/api/auth/change-password", post(routes::auth::change_password))
+        .route("/api/auth/sync-guest", post(routes::auth::sync_guest))
+        // Admin
+        .route("/api/admin/stats", get(routes::admin::get_stats))
+        .route("/api/admin/users", get(routes::admin::list_users).post(routes::admin::create_user))
+        .route("/api/admin/users/bulk", post(routes::admin::bulk_create_users))
+        .route(
+            "/api/admin/users/{id}",
+            patch(routes::admin::update_user).delete(routes::admin::delete_user),
+        )
+        .route("/api/admin/users/{id}/reset-password", post(routes::admin::reset_user_password))
+        .route("/api/admin/keys", get(routes::admin::list_keys).post(routes::admin::add_key))
+        .route("/api/admin/keys/{id}", delete(routes::admin::delete_key))
+        .route("/api/admin/keys/{id}/test", post(routes::admin::test_key))
+        .route("/api/admin/keys/{id}/reset", post(routes::admin::reset_key))
+        // Teacher: classes & question bank
+        .route("/api/classes", get(routes::teacher::list_classes).post(routes::teacher::create_class))
+        .route("/api/classes/join", post(routes::teacher::join_class))
+        .route(
+            "/api/classes/{id}",
+            get(routes::teacher::get_class)
+                .patch(routes::teacher::update_class)
+                .delete(routes::teacher::delete_class),
+        )
+        .route(
+            "/api/classes/{id}/students/{student_id}",
+            delete(routes::teacher::remove_student),
+        )
+        .route(
+            "/api/classes/{id}/students/{student_id}/reset-password",
+            post(routes::teacher::reset_student_password),
+        )
+        .route(
+            "/api/question-bank",
+            get(routes::teacher::list_question_bank).post(routes::teacher::create_question_bank_item),
+        )
+        .route(
+            "/api/question-bank/{id}",
+            patch(routes::teacher::update_question_bank_item)
+                .delete(routes::teacher::delete_question_bank_item),
+        )
+        // Exams
+        .route("/api/exams", get(routes::exams::list_exams).post(routes::exams::create_exam))
+        .route("/api/exams/parse-file", post(routes::exams::parse_exam_file))
+        .route("/api/exams/generate-ai", post(routes::exams::generate_exam_ai))
+        .route(
+            "/api/exams/{id}",
+            get(routes::exams::get_exam)
+                .patch(routes::exams::update_exam)
+                .delete(routes::exams::delete_exam),
+        )
+        .route("/api/exams/{id}/duplicate", post(routes::exams::duplicate_exam))
+        .route("/api/exams/{id}/leaderboard", get(routes::exams::get_leaderboard))
+        .route("/api/exams/{id}/analytics", get(routes::exams::get_analytics))
+        .route("/api/exams/{id}/export-csv", get(routes::exams::export_csv))
+        .route("/api/public/exams/{share_code}", get(routes::exams::get_public_exam))
+        .route("/api/public/exams/{share_code}/start", post(routes::exams::start_public_exam))
+        .route("/api/public/exams/{share_code}/submit", post(routes::exams::submit_public_exam))
+        .route("/api/submissions/mine", get(routes::exams::my_submissions))
+        .route("/api/ai/explain-question", post(routes::exams::explain_question))
+        // Learning paths
+        .route(
+            "/api/learning/extract-document",
+            post(routes::learning::extract_learning_document),
+        )
+        .route(
+            "/api/learning/onboarding-diagnostic",
+            post(routes::learning::onboarding_diagnostic),
+        )
+        .route(
+            "/api/learning/diagnostic/{path_id}/submit",
+            post(routes::learning::submit_diagnostic),
+        )
+        .route(
+            "/api/learning/paths",
+            get(routes::learning::list_paths),
+        )
+        .route(
+            "/api/learning/paths/{path_id}",
+            get(routes::learning::get_path).delete(routes::learning::delete_path),
+        )
+        .route(
+            "/api/learning/paths/{path_id}/modules/{module_id}/generate-lab",
+            post(routes::learning::generate_virtual_lab),
+        )
+        .route(
+            "/api/learning/paths/{path_id}/modules/{module_id}/complete",
+            post(routes::learning::complete_module),
+        )
+        // Return JSON 404 for unknown /api/* routes instead of SPA index.html
+        .route("/api/{*rest}", any(api_not_found))
+        .layer(middleware::from_fn_with_state(limiter, rate_limit_middleware));
+
+    let static_dir = cfg.static_dir.clone();
+    let index_html = static_dir.join("index.html");
+    tracing::info!(static_dir = %static_dir.display(), "Serving SPA static assets");
+
+    let spa = ServeDir::new(&static_dir).fallback(ServeFile::new(index_html));
+
+    let app = api_router
+        .fallback_service(spa)
+        .layer(DefaultBodyLimit::max(10 * 1024 * 1024))
+        .layer(CompressionLayer::new())
+        .layer(cors)
+        .layer(TraceLayer::new_for_http())
+        .with_state(state);
+
+    let addr = SocketAddr::from(([0, 0, 0, 0], cfg.port));
+    tracing::info!(%addr, "MetaLearn AI backend listening");
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .expect("Failed to bind TCP listener");
+
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .expect("HTTP server exited with error");
+}
+
+async fn api_not_found() -> AppError {
+    AppError::not_found("Không tìm thấy endpoint API yêu cầu.")
+}
+
+fn build_cors(origin_cfg: &str) -> CorsLayer {
+    let base = CorsLayer::new()
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            header::ACCEPT,
+            header::HeaderName::from_static("x-guest-session-id"),
+        ]);
+
+    if origin_cfg.trim() == "*" {
+        base.allow_origin(Any)
+    } else {
+        let origins: Vec<HeaderValue> = origin_cfg
+            .split(',')
+            .filter_map(|s| HeaderValue::from_str(s.trim()).ok())
+            .collect();
+        if origins.is_empty() {
+            base.allow_origin(Any)
+        } else {
+            base.allow_origin(origins).allow_credentials(true)
+        }
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+    tracing::info!("Shutdown signal received; draining connections");
+}

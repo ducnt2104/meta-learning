@@ -1,0 +1,418 @@
+export type UserRole = 'ADMIN' | 'TEACHER' | 'STUDENT';
+export type Difficulty = 'easy' | 'medium' | 'hard';
+export type KeyStatus = 'HEALTHY' | 'COOLDOWN' | 'DEAD';
+
+export interface User {
+  id: string;
+  username: string;
+  email: string;
+  full_name: string;
+  role: UserRole;
+  is_active: boolean;
+  class_ids?: string[];
+  created_at?: string;
+}
+
+export interface AuthResponse {
+  token: string;
+  user: User;
+}
+
+export interface HealthResponse {
+  status: string;
+  uptime_seconds: number;
+  db_connected: boolean;
+  gemini_pool: {
+    total: number;
+    healthy: number;
+    cooldown: number;
+    dead: number;
+  };
+}
+
+export interface ApiKeyInfo {
+  id: string;
+  masked_key: string;
+  status: KeyStatus;
+  success_count: number;
+  error_count: number;
+  avg_latency_ms: number;
+  last_error?: string | null;
+  last_used_at?: string | null;
+  cooldown_until?: number | null;
+  cooldown_remaining_seconds?: number;
+}
+
+export interface AdminStats {
+  total_users?: number;
+  admin_count?: number;
+  teacher_count?: number;
+  student_count?: number;
+  active_users?: number;
+  total_classes?: number;
+  total_exams?: number;
+  total_submissions?: number;
+  total_learning_paths?: number;
+  // Optional alias fields
+  users?: number;
+  teachers?: number;
+  students?: number;
+  classes?: number;
+  exams?: number;
+  submissions?: number;
+  learning_paths?: number;
+  gemini_pool: {
+    total: number;
+    healthy: number;
+    cooldown: number;
+    dead: number;
+  };
+}
+
+export interface ClassItem {
+  id: string;
+  name: string;
+  subject?: string;
+  grade?: string;
+  description?: string;
+  join_code: string;
+  teacher_id: string;
+  teacher_name?: string;
+  student_count?: number;
+  students?: User[];
+  created_at?: string;
+}
+
+export interface Question {
+  id: string;
+  content: string;
+  options: string[];
+  option_order?: number[];
+  correct_index?: number | null;
+  explanation?: string;
+  topic_tag?: string;
+  difficulty?: Difficulty;
+  image_url?: string;
+  distractor_misconceptions?: Record<string, string>;
+  subject?: string;
+}
+
+export interface ExamSettings {
+  duration_minutes: number;
+  shuffle_questions: boolean;
+  shuffle_options: boolean;
+  show_result_immediately: boolean;
+  require_login: boolean;
+  require_class_name: boolean;
+  max_attempts: number;
+  anti_cheat_enabled?: boolean;
+}
+
+export interface Exam {
+  id: string;
+  title: string;
+  description?: string;
+  subject?: string;
+  grade?: string;
+  class_id?: string | null;
+  class_name?: string;
+  creator_id?: string;
+  creator_name?: string;
+  share_code: string;
+  duration_minutes?: number;
+  shuffle_questions?: boolean;
+  shuffle_options?: boolean;
+  require_login?: boolean;
+  show_result_immediately?: boolean;
+  ask_class_name?: boolean;
+  max_attempts?: number;
+  settings?: ExamSettings;
+  questions: Question[];
+  question_count?: number;
+  submission_count?: number;
+  is_published?: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface PublicExamResponse {
+  id: string;
+  title: string;
+  description?: string;
+  subject?: string;
+  grade?: string;
+  share_code: string;
+  duration_minutes?: number;
+  shuffle_questions?: boolean;
+  shuffle_options?: boolean;
+  require_login?: boolean;
+  show_result_immediately?: boolean;
+  ask_class_name?: boolean;
+  max_attempts?: number;
+  is_published?: boolean;
+  settings?: ExamSettings;
+  question_count: number;
+  questions?: Question[];
+}
+
+export interface ExamStartResponse {
+  attempt_id: string;
+  exam_id?: string;
+  title?: string;
+  share_code?: string;
+  started_at_ms: number;
+  expires_at_ms: number;
+  server_time_ms: number;
+  duration_minutes: number;
+  show_result_immediately?: boolean;
+  questions: Question[];
+  question_order?: string[];
+  option_orders?: Record<string, number[]>;
+}
+
+export interface ExamAnswerInput {
+  question_id: string;
+  selected_index: number | null;
+  time_spent_ms?: number;
+}
+
+export interface SubmissionDetail {
+  question_id: string;
+  content?: string;
+  options?: string[];
+  selected_index: number | null;
+  correct_index: number | null;
+  is_correct: boolean;
+  explanation?: string;
+}
+
+export interface SubmissionResult {
+  id: string;
+  submission_id?: string;
+  exam_id: string;
+  exam_title?: string;
+  share_code?: string;
+  student_id?: string | null;
+  student_name: string;
+  class_name?: string;
+  score: number | null;
+  correct_count?: number | null;
+  total_questions: number;
+  time_spent_seconds: number;
+  tab_switch_count: number;
+  show_result_immediately?: boolean;
+  details?: SubmissionDetail[];
+  submitted_at?: string;
+  created_at?: string;
+}
+
+export interface LeaderboardEntry {
+  submission_id: string;
+  name: string;
+  class_name?: string;
+  score: number;
+  time_spent_seconds: number;
+  tab_switch_count: number;
+  rank: number;
+  submitted_at?: string;
+}
+
+export interface HistogramBin {
+  range: string;
+  count: number;
+}
+
+export interface ItemAnalysisEntry {
+  question_id: string;
+  content: string;
+  correct_count: number;
+  attempt_count: number;
+  correct_rate: number;
+  option_counts: number[];
+  most_common_wrong_index: number | null;
+}
+
+export interface ExamAnalytics {
+  exam_id: string;
+  title?: string;
+  exam_title?: string;
+  share_code?: string;
+  total_submissions: number;
+  mean: number;
+  median: number;
+  min: number;
+  max: number;
+  histogram: HistogramBin[];
+  item_analysis: ItemAnalysisEntry[];
+  leaderboard: LeaderboardEntry[];
+  submissions?: SubmissionResult[];
+}
+
+export interface DiagnosticQuestion extends Question {
+  id: string;
+  content: string;
+  options: string[];
+  correct_index?: number | null;
+  topic_tag?: string;
+  concept_tag?: string;
+  difficulty?: Difficulty;
+  distractor_reasons?: Record<string, string>;
+}
+
+export interface DiagnosticLayerItem {
+  concept?: string;
+  detail?: string;
+  topic?: string;
+  description?: string;
+  question_id?: string;
+  chosen_option?: string;
+  correct_option?: string;
+  time_ms?: number;
+  severity?: 'low' | 'medium' | 'high';
+}
+
+export interface DiagnosticReport {
+  mastery_score?: number;
+  score?: number;
+  correct_count: number;
+  total_questions: number;
+  foundations: DiagnosticLayerItem[];
+  gaps: DiagnosticLayerItem[];
+  misconceptions: DiagnosticLayerItem[];
+  guesses: DiagnosticLayerItem[];
+  summary?: string;
+}
+
+export interface ModuleContentBlock {
+  type: 'text' | 'formula' | 'mermaid' | 'callout' | 'example' | 'svg';
+  title?: string;
+  content: string;
+}
+
+export interface LearningModule {
+  id: string;
+  order?: number;
+  title: string;
+  summary?: string;
+  objective?: string;
+  concept_tag?: string;
+  estimated_minutes?: number;
+  status?: 'locked' | 'unlocked' | 'completed';
+  completed?: boolean;
+  blocks?: ModuleContentBlock[];
+  content_markdown?: string;
+  mermaid_diagram?: string;
+  visual_mermaid?: string | null;
+  visual_svg?: string | null;
+  key_formulas?: string[];
+  virtual_lab_topic?: string | null;
+  virtual_lab_html?: string | null;
+  virtual_lab_source?: 'ai' | 'template_fallback' | string | null;
+  virtual_lab_title?: string | null;
+  mini_check: Question[];
+  completed_at?: string | null;
+  mini_check_score?: number | null;
+}
+
+export interface LearningPath {
+  id: string;
+  topic: string;
+  subject?: string;
+  grade?: string;
+  source_filename?: string | null;
+  user_id?: string | null;
+  guest_session_id?: string | null;
+  self_level?: string;
+  goal?: string;
+  current_level?: string;
+  learning_goal?: string;
+  status?: 'diagnostic_pending' | 'active' | 'completed' | string;
+  diagnostic_questions: DiagnosticQuestion[];
+  diagnostic_report?: DiagnosticReport | null;
+  modules: LearningModule[];
+  progress_percent?: number;
+  created_at?: string;
+  updated_at?: string;
+  is_local_only?: boolean;
+}
+
+export interface WasmParseResult {
+  questions: Array<{
+    id: string;
+    content: string;
+    options: string[];
+    correct_index: number | null;
+    explanation: string;
+    topic_tag: string;
+    difficulty: Difficulty;
+  }>;
+  confidence: number;
+  warnings: string[];
+  detected_answer_key_count: number;
+}
+
+export interface WasmScoreDraftResult {
+  score: number;
+  correct_count: number;
+  total_questions: number;
+  details: Array<{
+    question_id: string;
+    selected_index: number | null;
+    correct_index: number | null;
+    is_correct: boolean;
+  }>;
+}
+
+export interface WasmCsvUserRow {
+  username: string;
+  email: string;
+  full_name: string;
+  role: UserRole;
+  password: string;
+}
+
+export interface WasmCsvUsersResult {
+  users: WasmCsvUserRow[];
+  errors: Array<{ row: number; message: string }>;
+}
+
+export interface WasmGuessFlag {
+  question_id: string;
+  time_ms: number;
+  difficulty: string;
+  reason: string;
+}
+
+export interface WasmCompressResult {
+  compressed: string;
+  original_bytes: number;
+  compressed_bytes: number;
+  saved_percent: number;
+}
+
+export interface ExamDraft {
+  share_code: string;
+  attempt_id?: string;
+  student_name?: string;
+  class_name?: string;
+  answers: Record<string, number>;
+  question_timings?: Record<string, number>;
+  tab_switch_count: number;
+  updated_at: number;
+}
+
+export interface LocalSubmissionRecord {
+  id: string;
+  exam_id?: string;
+  exam_title?: string;
+  share_code?: string;
+  student_name: string;
+  class_name?: string;
+  answers?: Array<{ question_id: string; selected_index: number | null }>;
+  score: number | null;
+  correct_count?: number;
+  total_questions: number;
+  time_spent_seconds: number;
+  tab_switch_count: number;
+  submitted_at: string;
+}

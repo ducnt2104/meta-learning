@@ -1,0 +1,312 @@
+import { useCallback, useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
+import {
+  ArrowRight,
+  BookOpen,
+  FileCheck2,
+  KeyRound,
+  Plus,
+  Sparkles,
+  Users,
+} from 'lucide-react';
+import {
+  CartesianGrid,
+  Line,
+  LineChart,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
+import { Layout } from '@/components/Layout';
+import { EmptyState, LoadingSpinner } from '@/components/EmptyState';
+import { useAuth } from '@/contexts/AuthContext';
+import { useToast } from '@/contexts/ToastContext';
+import { api } from '@/lib/api';
+import { formatDateShort, formatDateTime, formatDurationSeconds, formatScore } from '@/lib/format';
+import type { ClassItem, LearningPath, SubmissionResult } from '@/types';
+
+export function StudentDashboardPage() {
+  const { user } = useAuth();
+  const toast = useToast();
+
+  const [loading, setLoading] = useState(true);
+  const [submissions, setSubmissions] = useState<SubmissionResult[]>([]);
+  const [paths, setPaths] = useState<LearningPath[]>([]);
+  const [classes, setClasses] = useState<ClassItem[]>([]);
+  const [joinCode, setJoinCode] = useState('');
+  const [joining, setJoining] = useState(false);
+
+  const loadData = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [subRes, pathRes, clsRes] = await Promise.allSettled([
+        api.get<SubmissionResult[] | { submissions?: SubmissionResult[] }>('/api/submissions/mine'),
+        api.get<LearningPath[] | { paths?: LearningPath[] }>('/api/learning/paths'),
+        api.get<ClassItem[] | { classes?: ClassItem[] }>('/api/classes'),
+      ]);
+      if (subRes.status === 'fulfilled') {
+        const val = subRes.value;
+        setSubmissions(Array.isArray(val) ? val : val?.submissions || []);
+      }
+      if (pathRes.status === 'fulfilled') {
+        const val = pathRes.value;
+        setPaths(Array.isArray(val) ? val : val?.paths || []);
+      }
+      if (clsRes.status === 'fulfilled') {
+        const val = clsRes.value;
+        setClasses(Array.isArray(val) ? val : val?.classes || []);
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadData();
+  }, [loadData]);
+
+  const handleJoinClass = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = joinCode.trim().toUpperCase();
+    if (!cleaned) return;
+    setJoining(true);
+    try {
+      await api.post('/api/classes/join', { join_code: cleaned });
+      toast.success(`Đã tham gia lớp học với mã ${cleaned}!`);
+      setJoinCode('');
+      loadData();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Mã lớp không hợp lệ');
+    } finally {
+      setJoining(false);
+    }
+  };
+
+  const chartData = [...submissions]
+    .filter((s) => typeof s.score === 'number')
+    .reverse()
+    .map((s, idx) => ({
+      label: s.submitted_at || s.created_at ? formatDateShort(s.submitted_at || s.created_at) : `Bài ${idx + 1}`,
+      score: Number(s.score),
+      title: s.exam_title || 'Bài thi',
+    }));
+
+  const avgScore =
+    chartData.length > 0 ? chartData.reduce((a, b) => a + b.score, 0) / chartData.length : null;
+
+  if (loading) {
+    return (
+      <Layout>
+        <LoadingSpinner label="Đang tải tổng quan học tập..." />
+      </Layout>
+    );
+  }
+
+  return (
+    <Layout>
+      <div className="space-y-8">
+        {/* Header */}
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <h1 className="text-2xl font-semibold text-zinc-900 dark:text-zinc-100">
+              Xin chào, {user?.full_name || user?.username}
+            </h1>
+            <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
+              Theo dõi điểm số, lớp học đã tham gia và các lộ trình học thích ứng AI.
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <Link to="/join" className="btn-secondary text-xs">
+              <KeyRound className="h-3.5 w-3.5" /> Nhập mã thi
+            </Link>
+            <Link to="/learn" className="btn-accent text-xs">
+              <Sparkles className="h-3.5 w-3.5" /> Học chủ đề mới
+            </Link>
+          </div>
+        </div>
+
+        {/* KPI Cards */}
+        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="card p-5">
+            <p className="text-xs text-zinc-500 dark:text-zinc-400">Bài thi đã nộp</p>
+            <p className="mt-1 font-mono text-2xl font-bold tabular-nums">{submissions.length}</p>
+          </div>
+          <div className="card p-5">
+            <p className="text-xs text-zinc-500 dark:text-zinc-400">Điểm trung bình</p>
+            <p className="mt-1 font-mono text-2xl font-bold tabular-nums text-accent-600 dark:text-accent-400">
+              {avgScore !== null ? formatScore(avgScore) : '—'}
+            </p>
+          </div>
+          <div className="card p-5">
+            <p className="text-xs text-zinc-500 dark:text-zinc-400">Lộ trình AI đã lưu</p>
+            <p className="mt-1 font-mono text-2xl font-bold tabular-nums">{paths.length}</p>
+          </div>
+          <div className="card p-5">
+            <p className="text-xs text-zinc-500 dark:text-zinc-400">Lớp học đang tham gia</p>
+            <p className="mt-1 font-mono text-2xl font-bold tabular-nums">{classes.length}</p>
+          </div>
+        </div>
+
+        {/* Progress Chart & Join Class */}
+        <div className="grid gap-6 lg:grid-cols-[1fr_320px]">
+          <div className="card p-5">
+            <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">Tiến bộ điểm số theo thời gian</h2>
+            {chartData.length > 0 ? (
+              <div className="mt-4 h-64 w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <LineChart data={chartData} margin={{ top: 10, right: 16, left: -12, bottom: 0 }}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="rgba(113,113,122,0.2)" />
+                    <XAxis dataKey="label" tick={{ fontSize: 12, fill: '#71717a' }} />
+                    <YAxis domain={[0, 10]} tick={{ fontSize: 12, fill: '#71717a' }} />
+                    <Tooltip
+                      contentStyle={{
+                        backgroundColor: '#18181b',
+                        borderColor: '#27272a',
+                        borderRadius: '0.75rem',
+                        color: '#fafafa',
+                        fontSize: '12px',
+                      }}
+                    />
+                    <Line
+                      type="monotone"
+                      dataKey="score"
+                      name="Điểm"
+                      stroke="#2d84f5"
+                      strokeWidth={2.5}
+                      dot={{ r: 4, fill: '#2d84f5' }}
+                    />
+                  </LineChart>
+                </ResponsiveContainer>
+              </div>
+            ) : (
+              <div className="mt-4">
+                <EmptyState
+                  icon={FileCheck2}
+                  title="Chưa có dữ liệu điểm số"
+                  description="Hoàn thành một đề thi có công bố điểm để biểu đồ tiến bộ được vẽ tự động."
+                />
+              </div>
+            )}
+          </div>
+
+          <div className="card flex flex-col justify-between p-5">
+            <div>
+              <h2 className="flex items-center gap-2 text-base font-semibold text-zinc-900 dark:text-zinc-100">
+                <Users className="h-4 w-4 text-accent-600 dark:text-accent-400" />
+                Tham gia lớp học
+              </h2>
+              <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
+                Nhập mã lớp (6 ký tự) do giáo viên cung cấp.
+              </p>
+              <form onSubmit={handleJoinClass} className="mt-3 flex gap-2">
+                <input
+                  className="input font-mono uppercase tracking-wider"
+                  placeholder="CLS123"
+                  value={joinCode}
+                  onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
+                />
+                <button type="submit" disabled={joining} className="btn-primary shrink-0 px-3 text-xs">
+                  <Plus className="h-4 w-4" />
+                </button>
+              </form>
+
+              <div className="mt-5 space-y-2">
+                <p className="text-xs font-medium text-zinc-500">Lớp của tôi ({classes.length})</p>
+                {classes.length === 0 ? (
+                  <p className="text-xs italic text-zinc-400">Bạn chưa tham gia lớp học nào.</p>
+                ) : (
+                  classes.map((cls) => (
+                    <div
+                      key={cls.id}
+                      className="flex items-center justify-between rounded-lg border border-zinc-200 bg-zinc-50/70 px-3 py-2 text-xs dark:border-zinc-800 dark:bg-zinc-950"
+                    >
+                      <span className="truncate font-medium">{cls.name}</span>
+                      <span className="font-mono text-zinc-500">{cls.join_code}</span>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Recent Submissions & Saved Paths */}
+        <div className="grid gap-6 lg:grid-cols-2">
+          <div className="card p-5">
+            <h2 className="mb-4 text-base font-semibold text-zinc-900 dark:text-zinc-100">Lịch sử nộp bài gần đây</h2>
+            {submissions.length === 0 ? (
+              <EmptyState icon={FileCheck2} title="Chưa có bài nộp nào" />
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-zinc-200 text-zinc-500 dark:border-zinc-800">
+                      <th className="pb-2 font-medium">Đề thi</th>
+                      <th className="pb-2 font-medium text-right">Điểm</th>
+                      <th className="pb-2 font-medium text-right">Thời gian</th>
+                      <th className="pb-2 font-medium text-right">Ngày nộp</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/70">
+                    {submissions.slice(0, 10).map((s) => (
+                      <tr key={s.id}>
+                        <td className="py-2.5 pr-3 font-medium text-zinc-900 dark:text-zinc-100">
+                          {s.exam_title || s.share_code || 'Bài thi'}
+                        </td>
+                        <td className="py-2.5 text-right font-mono font-semibold tabular-nums text-accent-600 dark:text-accent-400">
+                          {s.score !== null ? formatScore(s.score) : 'Ẩn'}
+                        </td>
+                        <td className="py-2.5 text-right font-mono tabular-nums text-zinc-500">
+                          {formatDurationSeconds(s.time_spent_seconds || 0)}
+                        </td>
+                        <td className="py-2.5 text-right text-zinc-500">
+                          {formatDateTime(s.submitted_at || s.created_at)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          <div className="card p-5">
+            <div className="mb-4 flex items-center justify-between">
+              <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">Lộ trình học thích ứng</h2>
+              <Link to="/learn" className="text-xs font-medium text-accent-600 hover:underline dark:text-accent-400">
+                Xem tất cả
+              </Link>
+            </div>
+            {paths.length === 0 ? (
+              <EmptyState icon={BookOpen} title="Chưa có lộ trình học" />
+            ) : (
+              <div className="space-y-2.5">
+                {paths.slice(0, 6).map((p) => {
+                  const total = p.modules?.length || 0;
+                  const done = p.modules?.filter((m) => m.completed || m.status === 'completed').length || 0;
+                  const pct = total > 0 ? Math.round((done / total) * 100) : p.progress_percent || 0;
+                  return (
+                    <Link
+                      key={p.id}
+                      to={`/learn/${p.id}`}
+                      className="flex items-center justify-between rounded-xl border border-zinc-200 p-3.5 transition-colors hover:border-accent-400 dark:border-zinc-800 dark:hover:border-accent-700"
+                    >
+                      <div className="min-w-0 pr-3">
+                        <p className="truncate text-sm font-medium text-zinc-900 dark:text-zinc-100">{p.topic}</p>
+                        <p className="text-xs text-zinc-500">
+                          {done}/{total} module • {pct}%
+                        </p>
+                      </div>
+                      <ArrowRight className="h-4 w-4 shrink-0 text-zinc-400" />
+                    </Link>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </Layout>
+  );
+}
