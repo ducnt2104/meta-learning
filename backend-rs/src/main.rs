@@ -125,6 +125,25 @@ async fn main() {
         .route("/api/admin/keys/{id}", delete(routes::admin::delete_key))
         .route("/api/admin/keys/{id}/test", post(routes::admin::test_key))
         .route("/api/admin/keys/{id}/reset", post(routes::admin::reset_key))
+        // Teacher scoped console (admin-like tools strictly for own classes/exams/students)
+        .route("/api/teacher/stats", get(routes::teacher::get_teacher_stats))
+        .route("/api/teacher/students", get(routes::teacher::list_my_students))
+        .route(
+            "/api/teacher/students/{student_id}",
+            patch(routes::teacher::update_my_student),
+        )
+        .route(
+            "/api/teacher/students/{student_id}/reset-password",
+            post(routes::teacher::reset_my_student_password),
+        )
+        .route(
+            "/api/teacher/classes/{class_id}/students",
+            post(routes::teacher::create_class_student),
+        )
+        .route(
+            "/api/teacher/classes/{class_id}/students/bulk",
+            post(routes::teacher::bulk_create_class_students),
+        )
         // Teacher: classes & question bank
         .route("/api/classes", get(routes::teacher::list_classes).post(routes::teacher::create_class))
         .route("/api/classes/join", post(routes::teacher::join_class))

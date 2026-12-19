@@ -15,7 +15,13 @@ interface AuthContextValue {
   isAuthenticated: boolean;
   guestSessionId: string;
   login: (identifier: string, password: string) => Promise<User>;
-  register: (payload: { username: string; email: string; full_name: string; password: string }) => Promise<User>;
+  register: (payload: {
+    username: string;
+    email: string;
+    full_name: string;
+    password: string;
+    role?: 'STUDENT' | 'TEACHER';
+  }) => Promise<User>;
   logout: () => void;
   refreshMe: () => Promise<User | null>;
   syncGuestData: () => Promise<{ synced_paths: number; synced_submissions: number }>;
@@ -84,7 +90,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const register = useCallback(
-    async (payload: { username: string; email: string; full_name: string; password: string }): Promise<User> => {
+    async (payload: {
+      username: string;
+      email: string;
+      full_name: string;
+      password: string;
+      role?: 'STUDENT' | 'TEACHER';
+    }): Promise<User> => {
       const res = await api.post<AuthResponse>(
         '/api/auth/register',
         {
@@ -92,6 +104,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           email: payload.email.trim(),
           full_name: payload.full_name.trim(),
           password: payload.password,
+          role: payload.role || 'STUDENT',
         },
         { skipAuth: true }
       );

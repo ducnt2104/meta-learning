@@ -163,6 +163,46 @@ pub fn can_view_bank(bank: &QuestionBank, user: &User) -> bool {
     matches!(bank.visibility, Visibility::PublicCommunity | Visibility::LinkOnly)
 }
 
+/// Strictly validates roles allowed on public self-registration (`/api/auth/register`).
+/// `ADMIN` (or any unknown role) is strictly forbidden (`403 FORBIDDEN`) to prevent privilege escalation.
+pub fn parse_public_register_role(raw: Option<&str>) -> AppResult<Role> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(Role::Student);
+    };
+    match s.to_lowercase().as_str() {
+        "student" | "học sinh" | "hoc_sinh" | "hs" => Ok(Role::Student),
+        "teacher" | "giáo viên" | "giao_vien" | "gv" => Ok(Role::Teacher),
+        "admin" | "quản trị" | "quan_tri" | "quản trị viên" | "superadmin" | "root" => {
+            Err(AppError::forbidden(
+                "ADMIN_SELF_REGISTER_BLOCKED",
+                "Không được phép tự đăng ký tài khoản Quản trị viên (ADMIN).",
+            ))
+        }
+        _ => Err(AppError::validation(
+            "INVALID_ROLE",
+            "Vai trò đăng ký chỉ chấp nhận Học sinh (STUDENT) hoặc Giáo viên (TEACHER).",
+        )),
+    }
+}
+
+/// Strict RBAC boundary for managing a target user account:
+/// - `ADMIN` can manage any user account.
+/// - `TEACHER` can manage ONLY `STUDENT` accounts enrolled in their own classes (`managed_student_ids`).
+/// - `STUDENT` cannot manage other users.
+pub fn can_teacher_manage_student(
+    actor: &User,
+    target: &User,
+    managed_student_ids: &[String],
+) -> bool {
+    match actor.role {
+        Role::Admin => true,
+        Role::Teacher => {
+            target.role == Role::Student && managed_student_ids.iter().any(|id| id == &target.id)
+        }
+        Role::Student => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -249,5 +289,38 @@ mod tests {
         assert!(!can_manage_bank(&bank, &student_b));
         assert!(!can_view_bank(&bank, &student_b));
         assert!(can_manage_bank(&bank, &admin));
+    }
+
+    #[test]
+    fn public_register_allows_student_and_teacher_blocks_admin() {
+        assert_eq!(parse_public_register_role(None).unwrap(), Role::Student);
+        assert_eq!(parse_public_register_role(Some("")).unwrap(), Role::Student);
+        assert_eq!(parse_public_register_role(Some("STUDENT")).unwrap(), Role::Student);
+        assert_eq!(parse_public_register_role(Some("teacher")).unwrap(), Role::Teacher);
+        assert_eq!(parse_public_register_role(Some("Giáo viên")).unwrap(), Role::Teacher);
+
+        assert!(parse_public_register_role(Some("ADMIN")).is_err());
+        assert!(parse_public_register_role(Some("admin")).is_err());
+        assert!(parse_public_register_role(Some("QUAN_TRI")).is_err());
+        assert!(parse_public_register_role(Some("superadmin")).is_err());
+        assert!(parse_public_register_role(Some("unknown")).is_err());
+    }
+
+    #[test]
+    fn teacher_can_only_manage_students_in_own_classes() {
+        let admin = user("adm", Role::Admin);
+        let t1 = user("t1", Role::Teacher);
+        let t2 = user("t2", Role::Teacher);
+        let s_in = user("s-in", Role::Student);
+        let s_out = user("s-out", Role::Student);
+        let t1_students = vec!["s-in".to_string()];
+
+        assert!(can_teacher_manage_student(&t1, &s_in, &t1_students));
+        assert!(!can_teacher_manage_student(&t1, &s_out, &t1_students));
+        assert!(!can_teacher_manage_student(&t1, &t2, &t1_students));
+        assert!(!can_teacher_manage_student(&t1, &admin, &t1_students));
+        assert!(!can_teacher_manage_student(&s_in, &s_out, &t1_students));
+        assert!(can_teacher_manage_student(&admin, &t1, &[]));
+        assert!(can_teacher_manage_student(&admin, &s_out, &[]));
     }
 }

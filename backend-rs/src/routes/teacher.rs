@@ -1,12 +1,16 @@
-use crate::auth::{generate_short_code, hash_password, AuthUser};
+use crate::access::can_teacher_manage_student;
+use crate::auth::{generate_short_code, hash_password, normalize_email, normalize_username, AuthUser};
 use crate::error::{AppError, AppResult};
-use crate::models::{default_medium, now_iso, Classroom, QuestionBankItem, Role, User, UserPublic};
+use crate::models::{default_medium, now_iso, Classroom, Exam, QuestionBankItem, Role, Submission, User, UserPublic};
+use crate::routes::admin::{BulkUserError, BulkUsersResponse};
+use crate::routes::classroom::can_manage_class;
 use crate::state::AppState;
 use axum::extract::{Path, Query, State};
 use axum::Json;
 use futures_util::TryStreamExt;
 use mongodb::bson::doc;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 #[derive(Deserialize)]
@@ -126,7 +130,7 @@ pub async fn get_class(
         .await?
         .ok_or_else(|| AppError::not_found("Không tìm thấy lớp học."))?;
 
-    let is_owner = classroom.teacher_id == auth.user.id;
+    let is_owner = can_manage_class(&classroom, &auth.user);
     let is_admin = auth.user.role == Role::Admin;
     let is_enrolled = classroom.student_ids.iter().any(|s| s == &auth.user.id);
     if !is_owner && !is_admin && !is_enrolled {
@@ -168,7 +172,7 @@ pub async fn update_class(
         .await?
         .ok_or_else(|| AppError::not_found("Không tìm thấy lớp học."))?;
 
-    if existing.teacher_id != auth.user.id && auth.user.role != Role::Admin {
+    if !can_manage_class(&existing, &auth.user) {
         return Err(AppError::forbidden("FORBIDDEN", "Bạn không sở hữu lớp học này."));
     }
 
@@ -295,7 +299,7 @@ pub async fn remove_student(
         .find_one(doc! { "id": &class_id })
         .await?
         .ok_or_else(|| AppError::not_found("Không tìm thấy lớp học."))?;
-    if existing.teacher_id != auth.user.id && auth.user.role != Role::Admin {
+    if !can_manage_class(&existing, &auth.user) {
         return Err(AppError::forbidden("FORBIDDEN", "Bạn không sở hữu lớp học này."));
     }
     col.update_one(
@@ -326,7 +330,7 @@ pub async fn reset_student_password(
         .await?
         .ok_or_else(|| AppError::not_found("Không tìm thấy lớp học."))?;
 
-    if classroom.teacher_id != auth.user.id && auth.user.role != Role::Admin {
+    if !can_manage_class(&classroom, &auth.user) {
         return Err(AppError::forbidden("FORBIDDEN", "Bạn không sở hữu lớp học này."));
     }
     if !classroom.student_ids.iter().any(|s| s == &student_id) {
@@ -585,4 +589,557 @@ fn normalize_difficulty(s: &str) -> String {
         "hard" | "khó" | "kho" | "vận dụng cao" => "hard".to_string(),
         _ => "medium".to_string(),
     }
+}
+
+// =========================================================================
+// SCOPED TEACHER CONSOLE (ADMIN-LIKE FEATURES STRICTLY FOR OWN CLASSES/EXAMS)
+// =========================================================================
+
+#[derive(Serialize)]
+pub struct TeacherStatsResponse {
+    pub total_classes: usize,
+    pub total_students: usize,
+    pub active_students: usize,
+    pub total_exams: u64,
+    pub total_submissions: u64,
+    pub total_bank_questions: u64,
+}
+
+#[derive(Serialize)]
+pub struct TeacherStudentRow {
+    #[serde(flatten)]
+    pub user: UserPublic,
+    pub class_ids: Vec<String>,
+    pub class_names: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub struct ListTeacherStudentsQuery {
+    pub class_id: Option<String>,
+    pub is_active: Option<bool>,
+    pub search: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct TeacherCreateStudentRequest {
+    pub username: String,
+    #[serde(default)]
+    pub email: String,
+    pub full_name: String,
+    pub password: String,
+}
+
+#[derive(Deserialize)]
+pub struct TeacherBulkStudentItem {
+    pub username: String,
+    #[serde(default)]
+    pub email: String,
+    #[serde(default)]
+    pub full_name: String,
+    #[serde(default)]
+    pub password: String,
+}
+
+#[derive(Deserialize)]
+pub struct TeacherBulkStudentsRequest {
+    pub students: Vec<TeacherBulkStudentItem>,
+}
+
+#[derive(Deserialize)]
+pub struct TeacherUpdateStudentRequest {
+    pub full_name: Option<String>,
+    pub email: Option<String>,
+    pub is_active: Option<bool>,
+}
+
+async fn load_managed_classes(db: &mongodb::Database, actor: &User) -> AppResult<Vec<Classroom>> {
+    let filter = match actor.role {
+        Role::Admin => doc! {},
+        Role::Teacher => {
+            doc! { "$or": [{ "teacher_id": &actor.id }, { "co_teacher_ids": &actor.id }] }
+        }
+        Role::Student => {
+            return Err(AppError::forbidden(
+                "TEACHER_REQUIRED",
+                "Chỉ giáo viên hoặc quản trị viên mới có quyền truy cập mục này.",
+            ))
+        }
+    };
+    let classes = db
+        .collection::<Classroom>("classes")
+        .find(filter)
+        .sort(doc! { "created_at": -1 })
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+    Ok(classes)
+}
+
+pub async fn get_teacher_stats(
+    State(state): State<AppState>,
+    auth: AuthUser,
+) -> AppResult<Json<TeacherStatsResponse>> {
+    auth.require_teacher_or_admin()?;
+    let db = state.db.get().await?;
+    let classes = load_managed_classes(&db, &auth.user).await?;
+
+    let mut student_ids: HashSet<String> = HashSet::new();
+    for c in &classes {
+        for sid in &c.student_ids {
+            student_ids.insert(sid.clone());
+        }
+    }
+    let sid_vec: Vec<String> = student_ids.into_iter().collect();
+
+    let (total_students, active_students) = if sid_vec.is_empty() {
+        (0usize, 0usize)
+    } else {
+        let users_col = db.collection::<User>("users");
+        let t = users_col
+            .count_documents(doc! { "id": { "$in": &sid_vec }, "role": "STUDENT" })
+            .await? as usize;
+        let a = users_col
+            .count_documents(doc! { "id": { "$in": &sid_vec }, "role": "STUDENT", "is_active": true })
+            .await? as usize;
+        (t, a)
+    };
+
+    let exam_filter = if auth.user.role == Role::Admin {
+        doc! {}
+    } else {
+        doc! { "creator_id": &auth.user.id }
+    };
+    let exam_ids: Vec<String> = db
+        .collection::<Exam>("exams")
+        .find(exam_filter.clone())
+        .await?
+        .try_collect::<Vec<Exam>>()
+        .await?
+        .into_iter()
+        .map(|e| e.id)
+        .collect();
+    let total_exams = exam_ids.len() as u64;
+
+    let total_submissions = if auth.user.role == Role::Admin {
+        db.collection::<Submission>("submissions")
+            .count_documents(doc! {})
+            .await?
+    } else if exam_ids.is_empty() {
+        0
+    } else {
+        db.collection::<Submission>("submissions")
+            .count_documents(doc! { "exam_id": { "$in": &exam_ids } })
+            .await?
+    };
+
+    let bank_filter = if auth.user.role == Role::Admin {
+        doc! {}
+    } else {
+        doc! { "teacher_id": &auth.user.id }
+    };
+    let total_bank_questions = db
+        .collection::<QuestionBankItem>("question_bank")
+        .count_documents(bank_filter)
+        .await?;
+
+    Ok(Json(TeacherStatsResponse {
+        total_classes: classes.len(),
+        total_students,
+        active_students,
+        total_exams,
+        total_submissions,
+        total_bank_questions,
+    }))
+}
+
+pub async fn list_my_students(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(q): Query<ListTeacherStudentsQuery>,
+) -> AppResult<Json<Vec<TeacherStudentRow>>> {
+    auth.require_teacher_or_admin()?;
+    let db = state.db.get().await?;
+    let all_managed = load_managed_classes(&db, &auth.user).await?;
+
+    let scoped_classes: Vec<&Classroom> = if let Some(cid) = q.class_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let Some(found) = all_managed.iter().find(|c| c.id == cid) else {
+            return Err(AppError::forbidden(
+                "FORBIDDEN",
+                "Bạn không có quyền xem học sinh của lớp học này.",
+            ));
+        };
+        vec![found]
+    } else {
+        all_managed.iter().collect()
+    };
+
+    let mut class_map: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    for c in scoped_classes {
+        for sid in &c.student_ids {
+            class_map
+                .entry(sid.clone())
+                .or_default()
+                .push((c.id.clone(), c.name.clone()));
+        }
+    }
+
+    let sid_vec: Vec<String> = class_map.keys().cloned().collect();
+    if sid_vec.is_empty() {
+        return Ok(Json(vec![]));
+    }
+
+    let mut filter = doc! {
+        "id": { "$in": &sid_vec },
+        "role": "STUDENT",
+    };
+    if let Some(active) = q.is_active {
+        filter.insert("is_active", active);
+    }
+    if let Some(search) = q.search.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let escaped = regex::escape(search);
+        filter.insert(
+            "$or",
+            vec![
+                doc! { "username": { "$regex": &escaped, "$options": "i" } },
+                doc! { "full_name": { "$regex": &escaped, "$options": "i" } },
+                doc! { "email": { "$regex": &escaped, "$options": "i" } },
+            ],
+        );
+    }
+
+    let users = db
+        .collection::<User>("users")
+        .find(filter)
+        .sort(doc! { "full_name": 1 })
+        .await?
+        .try_collect::<Vec<User>>()
+        .await?;
+
+    let rows = users
+        .into_iter()
+        .map(|u| {
+            let pairs = class_map.remove(&u.id).unwrap_or_default();
+            let class_ids = pairs.iter().map(|(id, _)| id.clone()).collect();
+            let class_names = pairs.into_iter().map(|(_, n)| n).collect();
+            TeacherStudentRow {
+                user: UserPublic::from(u),
+                class_ids,
+                class_names,
+            }
+        })
+        .collect();
+    Ok(Json(rows))
+}
+
+pub async fn create_class_student(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(class_id): Path<String>,
+    Json(req): Json<TeacherCreateStudentRequest>,
+) -> AppResult<Json<UserPublic>> {
+    auth.require_teacher_or_admin()?;
+    let db = state.db.get().await?;
+    let classes_col = db.collection::<Classroom>("classes");
+    let classroom = classes_col
+        .find_one(doc! { "id": &class_id })
+        .await?
+        .ok_or_else(|| AppError::not_found("Không tìm thấy lớp học."))?;
+    if !can_manage_class(&classroom, &auth.user) {
+        return Err(AppError::forbidden(
+            "FORBIDDEN",
+            "Bạn chỉ có thể tạo học sinh cho lớp học do mình quản lý.",
+        ));
+    }
+
+    let username = normalize_username(&req.username);
+    if username.len() < 3 || username.len() > 40 {
+        return Err(AppError::validation(
+            "INVALID_USERNAME",
+            "Tên đăng nhập phải từ 3 đến 40 ký tự.",
+        ));
+    }
+    if req.password.len() < 6 {
+        return Err(AppError::validation(
+            "WEAK_PASSWORD",
+            "Mật khẩu phải ít nhất 6 ký tự.",
+        ));
+    }
+    let full_name = if req.full_name.trim().is_empty() {
+        username.clone()
+    } else {
+        req.full_name.trim().to_string()
+    };
+    let email = normalize_email(&req.email);
+    if !email.is_empty() && (!email.contains('@') || !email.contains('.')) {
+        return Err(AppError::validation("INVALID_EMAIL", "Email không hợp lệ."));
+    }
+
+    let users = db.collection::<User>("users");
+    if users.find_one(doc! { "username": &username }).await?.is_some() {
+        return Err(AppError::conflict(
+            "Tên đăng nhập đã tồn tại. Nếu học sinh đã có tài khoản, hãy gửi mã lớp để học sinh tự tham gia.",
+        ));
+    }
+    if !email.is_empty() && users.find_one(doc! { "email": &email }).await?.is_some() {
+        return Err(AppError::conflict("Email này đã được sử dụng."));
+    }
+
+    let now = now_iso();
+    let student = User {
+        id: Uuid::new_v4().to_string(),
+        username,
+        email,
+        full_name,
+        // Strictly forced to STUDENT — teachers can NEVER create TEACHER/ADMIN accounts
+        role: Role::Student,
+        password_hash: hash_password(&req.password)?,
+        is_active: true,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    users.insert_one(&student).await?;
+    classes_col
+        .update_one(
+            doc! { "id": &class_id },
+            doc! {
+                "$addToSet": { "student_ids": &student.id },
+                "$set": { "updated_at": now }
+            },
+        )
+        .await?;
+
+    Ok(Json(UserPublic::from(student)))
+}
+
+pub async fn bulk_create_class_students(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(class_id): Path<String>,
+    Json(req): Json<TeacherBulkStudentsRequest>,
+) -> AppResult<Json<BulkUsersResponse>> {
+    auth.require_teacher_or_admin()?;
+    if req.students.len() > 200 {
+        return Err(AppError::bad_request(
+            "Tối đa 200 học sinh mỗi lần nhập hàng loạt.",
+        ));
+    }
+    let db = state.db.get().await?;
+    let classes_col = db.collection::<Classroom>("classes");
+    let classroom = classes_col
+        .find_one(doc! { "id": &class_id })
+        .await?
+        .ok_or_else(|| AppError::not_found("Không tìm thấy lớp học."))?;
+    if !can_manage_class(&classroom, &auth.user) {
+        return Err(AppError::forbidden(
+            "FORBIDDEN",
+            "Bạn chỉ có thể nhập học sinh vào lớp học do mình quản lý.",
+        ));
+    }
+
+    let users = db.collection::<User>("users");
+    let mut created = 0usize;
+    let mut skipped = 0usize;
+    let mut errors = Vec::new();
+    let mut new_ids: Vec<String> = Vec::new();
+    let now = now_iso();
+
+    for (idx, item) in req.students.into_iter().enumerate() {
+        let row = idx + 1;
+        let username = normalize_username(&item.username);
+        if username.len() < 3 {
+            skipped += 1;
+            errors.push(BulkUserError {
+                row,
+                username,
+                message: "Tên đăng nhập quá ngắn (< 3 ký tự).".to_string(),
+            });
+            continue;
+        }
+        let password = if item.password.trim().is_empty() {
+            "HocSinh@123".to_string()
+        } else {
+            item.password.trim().to_string()
+        };
+        if password.len() < 6 {
+            skipped += 1;
+            errors.push(BulkUserError {
+                row,
+                username,
+                message: "Mật khẩu phải ít nhất 6 ký tự.".to_string(),
+            });
+            continue;
+        }
+        let email = normalize_email(&item.email);
+        if users.find_one(doc! { "username": &username }).await?.is_some() {
+            skipped += 1;
+            errors.push(BulkUserError {
+                row,
+                username,
+                message: "Tên đăng nhập đã tồn tại.".to_string(),
+            });
+            continue;
+        }
+        if !email.is_empty() && users.find_one(doc! { "email": &email }).await?.is_some() {
+            skipped += 1;
+            errors.push(BulkUserError {
+                row,
+                username,
+                message: "Email đã tồn tại.".to_string(),
+            });
+            continue;
+        }
+
+        let student_id = Uuid::new_v4().to_string();
+        let student = User {
+            id: student_id.clone(),
+            username: username.clone(),
+            email,
+            full_name: if item.full_name.trim().is_empty() {
+                username.clone()
+            } else {
+                item.full_name.trim().to_string()
+            },
+            // Strictly STUDENT only!
+            role: Role::Student,
+            password_hash: hash_password(&password)?,
+            is_active: true,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        };
+        match users.insert_one(student).await {
+            Ok(_) => {
+                created += 1;
+                new_ids.push(student_id);
+            }
+            Err(e) => {
+                skipped += 1;
+                errors.push(BulkUserError {
+                    row,
+                    username,
+                    message: format!("Không thể lưu: {e}"),
+                });
+            }
+        }
+    }
+
+    if !new_ids.is_empty() {
+        classes_col
+            .update_one(
+                doc! { "id": &class_id },
+                doc! {
+                    "$addToSet": { "student_ids": { "$each": &new_ids } },
+                    "$set": { "updated_at": now }
+                },
+            )
+            .await?;
+    }
+
+    Ok(Json(BulkUsersResponse {
+        created,
+        skipped,
+        errors,
+    }))
+}
+
+pub async fn update_my_student(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(student_id): Path<String>,
+    Json(req): Json<TeacherUpdateStudentRequest>,
+) -> AppResult<Json<UserPublic>> {
+    auth.require_teacher_or_admin()?;
+    let db = state.db.get().await?;
+    let managed_classes = load_managed_classes(&db, &auth.user).await?;
+    let managed_student_ids: Vec<String> = managed_classes
+        .into_iter()
+        .flat_map(|c| c.student_ids)
+        .collect();
+
+    let users = db.collection::<User>("users");
+    let target = users
+        .find_one(doc! { "id": &student_id })
+        .await?
+        .ok_or_else(|| AppError::not_found("Không tìm thấy tài khoản học sinh."))?;
+
+    if !can_teacher_manage_student(&auth.user, &target, &managed_student_ids) {
+        return Err(AppError::forbidden(
+            "FORBIDDEN",
+            "Bạn chỉ có quyền quản lý tài khoản học sinh thuộc lớp học của mình.",
+        ));
+    }
+
+    let mut set_doc = doc! { "updated_at": now_iso() };
+    if let Some(full_name) = req.full_name {
+        let trimmed = full_name.trim();
+        if !trimmed.is_empty() {
+            set_doc.insert("full_name", trimmed);
+        }
+    }
+    if let Some(email_raw) = req.email {
+        let email = normalize_email(&email_raw);
+        if !email.is_empty() && email != target.email {
+            if !email.contains('@') || !email.contains('.') {
+                return Err(AppError::validation("INVALID_EMAIL", "Email không hợp lệ."));
+            }
+            if users
+                .find_one(doc! { "email": &email, "id": { "$ne": &student_id } })
+                .await?
+                .is_some()
+            {
+                return Err(AppError::conflict("Email đã được dùng bởi tài khoản khác."));
+            }
+        }
+        set_doc.insert("email", email);
+    }
+    if let Some(is_active) = req.is_active {
+        set_doc.insert("is_active", is_active);
+    }
+
+    users
+        .update_one(doc! { "id": &student_id }, doc! { "$set": set_doc })
+        .await?;
+    let updated = users
+        .find_one(doc! { "id": &student_id })
+        .await?
+        .ok_or_else(|| AppError::not_found("Không tìm thấy học sinh."))?;
+    Ok(Json(UserPublic::from(updated)))
+}
+
+pub async fn reset_my_student_password(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(student_id): Path<String>,
+    Json(req): Json<ResetStudentPasswordRequest>,
+) -> AppResult<Json<serde_json::Value>> {
+    auth.require_teacher_or_admin()?;
+    if req.new_password.len() < 6 {
+        return Err(AppError::bad_request("Mật khẩu mới phải từ 6 ký tự."));
+    }
+    let db = state.db.get().await?;
+    let managed_classes = load_managed_classes(&db, &auth.user).await?;
+    let managed_student_ids: Vec<String> = managed_classes
+        .into_iter()
+        .flat_map(|c| c.student_ids)
+        .collect();
+
+    let users = db.collection::<User>("users");
+    let target = users
+        .find_one(doc! { "id": &student_id })
+        .await?
+        .ok_or_else(|| AppError::not_found("Không tìm thấy tài khoản học sinh."))?;
+
+    if !can_teacher_manage_student(&auth.user, &target, &managed_student_ids) {
+        return Err(AppError::forbidden(
+            "FORBIDDEN",
+            "Bạn chỉ có quyền đặt lại mật khẩu cho học sinh thuộc lớp học của mình.",
+        ));
+    }
+
+    users
+        .update_one(
+            doc! { "id": &student_id },
+            doc! { "$set": { "password_hash": hash_password(&req.new_password)?, "updated_at": now_iso() } },
+        )
+        .await?;
+    Ok(Json(serde_json::json!({ "ok": true, "message": "Đã đặt lại mật khẩu học sinh." })))
 }

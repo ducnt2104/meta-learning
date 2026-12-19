@@ -6,10 +6,15 @@ import {
   Copy,
   Edit3,
   FilePlus2,
+  FileSpreadsheet,
   KeyRound,
+  Lock,
   Plus,
   QrCode,
+  Search,
   Trash2,
+  Unlock,
+  UserPlus,
   Users,
   X,
 } from 'lucide-react';
@@ -21,10 +26,25 @@ import { ConfirmModal } from '@/components/ConfirmModal';
 import { QrModal } from '@/components/QrModal';
 import { useToast } from '@/contexts/ToastContext';
 import { api } from '@/lib/api';
+import { readSpreadsheetAsCsv } from '@/lib/export';
 import { difficultyLabel, formatDateTime, optionLetter } from '@/lib/format';
 import type { ClassItem, Difficulty, Exam, Question, User } from '@/types';
 
-type Tab = 'exams' | 'classes' | 'bank';
+type Tab = 'exams' | 'classes' | 'students' | 'bank';
+
+interface TeacherStats {
+  total_classes: number;
+  total_students: number;
+  active_students: number;
+  total_exams: number;
+  total_submissions: number;
+  total_bank_questions: number;
+}
+
+interface TeacherStudentRow extends User {
+  class_ids: string[];
+  class_names: string[];
+}
 
 export function TeacherDashboardPage() {
   const toast = useToast();
@@ -34,6 +54,26 @@ export function TeacherDashboardPage() {
   const [exams, setExams] = useState<Exam[]>([]);
   const [classes, setClasses] = useState<ClassItem[]>([]);
   const [bank, setBank] = useState<Question[]>([]);
+  const [stats, setStats] = useState<TeacherStats | null>(null);
+  const [students, setStudents] = useState<TeacherStudentRow[]>([]);
+  const [studentClassFilter, setStudentClassFilter] = useState('');
+  const [studentStatusFilter, setStudentStatusFilter] = useState<'all' | 'active' | 'locked'>('all');
+  const [studentSearch, setStudentSearch] = useState('');
+
+  // Teacher-scoped student modals
+  const [showCreateStudent, setShowCreateStudent] = useState(false);
+  const [createStuClassId, setCreateStuClassId] = useState('');
+  const [createStuUsername, setCreateStuUsername] = useState('');
+  const [createStuFullName, setCreateStuFullName] = useState('');
+  const [createStuEmail, setCreateStuEmail] = useState('');
+  const [createStuPassword, setCreateStuPassword] = useState('HocSinh@123');
+  const [showBulkStudent, setShowBulkStudent] = useState(false);
+  const [bulkClassId, setBulkClassId] = useState('');
+  const [bulkCsvText, setBulkCsvText] = useState('');
+  const [bulkResult, setBulkResult] = useState<{ created: number; skipped: number; errors: Array<{ row: number; username: string; message: string }> } | null>(null);
+  const [editStudentTarget, setEditStudentTarget] = useState<TeacherStudentRow | null>(null);
+  const [editStuFullName, setEditStuFullName] = useState('');
+  const [editStuEmail, setEditStuEmail] = useState('');
 
   // Modals
   const [qrExam, setQrExam] = useState<Exam | null>(null);
@@ -91,17 +131,40 @@ export function TeacherDashboardPage() {
   const [bankDiff, setBankDiff] = useState<Difficulty>('medium');
   const [bankExp, setBankExp] = useState('');
 
+  const loadStudents = useCallback(async () => {
+    try {
+      const qs = new URLSearchParams();
+      if (studentClassFilter) qs.set('class_id', studentClassFilter);
+      if (studentStatusFilter === 'active') qs.set('is_active', 'true');
+      if (studentStatusFilter === 'locked') qs.set('is_active', 'false');
+      if (studentSearch.trim()) qs.set('search', studentSearch.trim());
+      const res = await api.get<TeacherStudentRow[]>(`/api/teacher/students?${qs.toString()}`);
+      setStudents(Array.isArray(res) ? res : []);
+    } catch {
+      setStudents([]);
+    }
+  }, [studentClassFilter, studentStatusFilter, studentSearch]);
+
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [eRes, cRes, bRes] = await Promise.allSettled([
+      const [eRes, cRes, bRes, sRes] = await Promise.allSettled([
         api.get<Exam[] | { exams?: Exam[] }>('/api/exams'),
         api.get<ClassItem[] | { classes?: ClassItem[] }>('/api/classes'),
         api.get<Question[] | { questions?: Question[] }>('/api/question-bank'),
+        api.get<TeacherStats>('/api/teacher/stats'),
       ]);
       if (eRes.status === 'fulfilled') setExams(Array.isArray(eRes.value) ? eRes.value : eRes.value?.exams || []);
-      if (cRes.status === 'fulfilled') setClasses(Array.isArray(cRes.value) ? cRes.value : cRes.value?.classes || []);
+      if (cRes.status === 'fulfilled') {
+        const list = Array.isArray(cRes.value) ? cRes.value : cRes.value?.classes || [];
+        setClasses(list);
+        if (list.length > 0) {
+          setCreateStuClassId((prev) => prev || list[0].id);
+          setBulkClassId((prev) => prev || list[0].id);
+        }
+      }
       if (bRes.status === 'fulfilled') setBank(Array.isArray(bRes.value) ? bRes.value : bRes.value?.questions || []);
+      if (sRes.status === 'fulfilled') setStats(sRes.value);
     } finally {
       setLoading(false);
     }
@@ -110,6 +173,13 @@ export function TeacherDashboardPage() {
   useEffect(() => {
     loadAll();
   }, [loadAll]);
+
+  useEffect(() => {
+    if (tab === 'students') {
+      const t = setTimeout(loadStudents, 150);
+      return () => clearTimeout(t);
+    }
+  }, [tab, loadStudents]);
 
   const copyText = async (val: string, label: string) => {
     try {
@@ -188,14 +258,120 @@ export function TeacherDashboardPage() {
     e.preventDefault();
     if (!resetStudentTarget) return;
     try {
-      await api.post(
-        `/api/classes/${resetStudentTarget.classId}/students/${resetStudentTarget.student.id}/reset-password`,
-        { new_password: newStudentPw, password: newStudentPw }
-      );
+      const endpoint = resetStudentTarget.classId
+        ? `/api/classes/${resetStudentTarget.classId}/students/${resetStudentTarget.student.id}/reset-password`
+        : `/api/teacher/students/${resetStudentTarget.student.id}/reset-password`;
+      await api.post(endpoint, { new_password: newStudentPw, password: newStudentPw });
       toast.success(`Đã đặt lại mật khẩu cho ${resetStudentTarget.student.full_name || resetStudentTarget.student.username}`);
       setResetStudentTarget(null);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Lỗi đặt lại mật khẩu');
+    }
+  };
+
+  const handleCreateStudentInClass = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!createStuClassId) {
+      toast.warning('Vui lòng chọn lớp học trước.');
+      return;
+    }
+    try {
+      await api.post(`/api/teacher/classes/${createStuClassId}/students`, {
+        username: createStuUsername.trim(),
+        full_name: createStuFullName.trim(),
+        email: createStuEmail.trim(),
+        password: createStuPassword,
+      });
+      toast.success('Đã tạo tài khoản học sinh và thêm vào lớp!');
+      setShowCreateStudent(false);
+      setCreateStuUsername('');
+      setCreateStuFullName('');
+      setCreateStuEmail('');
+      setCreateStuPassword('HocSinh@123');
+      await Promise.all([loadAll(), loadStudents()]);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Không thể tạo tài khoản học sinh.');
+    }
+  };
+
+  const handleBulkFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const csv = await readSpreadsheetAsCsv(file);
+      setBulkCsvText(csv);
+      toast.success(`Đã đọc tệp "${file.name}" — kiểm tra rồi bấm Nhập danh sách.`);
+    } catch {
+      toast.error('Không đọc được tệp CSV/Excel.');
+    } finally {
+      e.target.value = '';
+    }
+  };
+
+  const handleBulkImportStudents = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!bulkClassId) {
+      toast.warning('Vui lòng chọn lớp học nhận danh sách học sinh.');
+      return;
+    }
+    const lines = bulkCsvText
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const parsed = lines
+      .filter((line, idx) => !(idx === 0 && /username|tai.?khoan/i.test(line)))
+      .map((line) => {
+        const parts = line.split(/[,;\t]/).map((s) => s.trim().replace(/^"|"$/g, ''));
+        return {
+          username: parts[0] || '',
+          full_name: parts[1] || parts[0] || '',
+          email: parts[2] || '',
+          password: parts[3] || 'HocSinh@123',
+        };
+      })
+      .filter((item) => item.username);
+    if (parsed.length === 0) {
+      toast.warning('Chưa có dòng dữ liệu học sinh hợp lệ.');
+      return;
+    }
+    try {
+      const res = await api.post<{
+        created: number;
+        skipped: number;
+        errors: Array<{ row: number; username: string; message: string }>;
+      }>(`/api/teacher/classes/${bulkClassId}/students/bulk`, { students: parsed });
+      setBulkResult(res);
+      toast.success(`Đã tạo & thêm ${res.created} học sinh (bỏ qua ${res.skipped}).`);
+      await Promise.all([loadAll(), loadStudents()]);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Lỗi nhập hàng loạt học sinh.');
+    }
+  };
+
+  const handleToggleStudentActive = async (stu: TeacherStudentRow) => {
+    const nextActive = !stu.is_active;
+    try {
+      await api.patch(`/api/teacher/students/${stu.id}`, { is_active: nextActive });
+      toast.success(nextActive ? `Đã mở khóa tài khoản ${stu.username}` : `Đã khóa tài khoản ${stu.username}`);
+      await Promise.all([loadAll(), loadStudents()]);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Không cập nhật được trạng thái tài khoản.');
+    }
+  };
+
+  const handleSaveEditStudent = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editStudentTarget) return;
+    try {
+      await api.patch(`/api/teacher/students/${editStudentTarget.id}`, {
+        full_name: editStuFullName.trim(),
+        email: editStuEmail.trim(),
+      });
+      toast.success('Đã cập nhật thông tin học sinh!');
+      setEditStudentTarget(null);
+      await loadStudents();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Không cập nhật được thông tin.');
     }
   };
 
@@ -256,10 +432,24 @@ export function TeacherDashboardPage() {
           <div>
             <h1 className="text-2xl font-semibold text-zinc-900 dark:text-zinc-100">Không gian Giáo viên</h1>
             <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
-              Quản lý đề thi Azota-Plus, lớp học và ngân hàng câu hỏi KaTeX.
+              Quản lý đề thi, lớp học, học sinh thuộc lớp của bạn và ngân hàng câu hỏi (dưới quyền Admin).
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                if (classes.length === 0) {
+                  toast.warning('Hãy tạo ít nhất 1 lớp học trước khi tạo học sinh.');
+                  setShowCreateClass(true);
+                  return;
+                }
+                setShowCreateStudent(true);
+              }}
+              className="btn-secondary text-xs"
+            >
+              <UserPlus className="h-3.5 w-3.5" /> Tạo học sinh
+            </button>
             <button type="button" onClick={() => setShowCreateClass(true)} className="btn-secondary text-xs">
               <Users className="h-3.5 w-3.5" /> Tạo lớp mới
             </button>
@@ -269,11 +459,32 @@ export function TeacherDashboardPage() {
           </div>
         </div>
 
+        {/* Scoped KPI Summary (Teacher's own classes & exams only) */}
+        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+          {[
+            { label: 'Lớp phụ trách', value: stats?.total_classes ?? classes.length },
+            {
+              label: 'Học sinh trong lớp',
+              value: stats ? `${stats.active_students}/${stats.total_students}` : '—',
+            },
+            { label: 'Đề thi đã tạo', value: stats?.total_exams ?? exams.length },
+            { label: 'Lượt nộp bài', value: stats?.total_submissions ?? '—' },
+          ].map((kpi) => (
+            <div key={kpi.label} className="card p-4">
+              <p className="text-xs text-zinc-500">{kpi.label}</p>
+              <p className="mt-1 font-mono text-2xl font-bold tabular-nums text-zinc-900 dark:text-zinc-100">
+                {kpi.value}
+              </p>
+            </div>
+          ))}
+        </div>
+
         {/* Tabs */}
-        <div className="flex gap-1 border-b border-zinc-200 dark:border-zinc-800">
+        <div className="flex flex-wrap gap-1 border-b border-zinc-200 dark:border-zinc-800">
           {[
             { id: 'exams' as Tab, label: `Đề thi (${exams.length})`, icon: FilePlus2 },
             { id: 'classes' as Tab, label: `Lớp học (${classes.length})`, icon: Users },
+            { id: 'students' as Tab, label: `Học sinh lớp tôi (${stats?.total_students ?? students.length})`, icon: UserPlus },
             { id: 'bank' as Tab, label: `Ngân hàng câu hỏi (${bank.length})`, icon: BookMarked },
           ].map((item) => {
             const Icon = item.icon;
@@ -457,20 +668,178 @@ export function TeacherDashboardPage() {
                       </button>
                     </div>
                   </div>
-                  <div className="mt-4 flex items-center justify-between text-xs">
+                  <div className="mt-4 flex flex-wrap items-center justify-between gap-2 text-xs">
                     <span className="text-zinc-500">{cls.student_count ?? cls.students?.length ?? 0} học sinh</span>
-                    <button
-                      type="button"
-                      onClick={() => openClassDetail(cls)}
-                      className="font-semibold text-accent-600 hover:underline dark:text-accent-400"
-                    >
-                      Quản lý học sinh →
-                    </button>
+                    <div className="flex items-center gap-3">
+                      <Link to={`/classes/${cls.id}`} className="font-medium text-zinc-600 hover:underline dark:text-zinc-300">
+                        Bảng tin LMS
+                      </Link>
+                      <button
+                        type="button"
+                        onClick={() => openClassDetail(cls)}
+                        className="font-semibold text-accent-600 hover:underline dark:text-accent-400"
+                      >
+                        Quản lý HS →
+                      </button>
+                    </div>
                   </div>
                 </div>
               ))}
             </div>
           )
+        ) : tab === 'students' ? (
+          <div className="space-y-4">
+            <div className="card flex flex-wrap items-center justify-between gap-3 p-4">
+              <div className="flex flex-1 flex-wrap items-center gap-2">
+                <div className="relative min-w-[200px] flex-1">
+                  <Search className="absolute left-3 top-2.5 h-3.5 w-3.5 text-zinc-400" />
+                  <input
+                    className="input py-1.5 pl-8 text-xs"
+                    placeholder="Tìm tên, tài khoản hoặc email học sinh..."
+                    value={studentSearch}
+                    onChange={(e) => setStudentSearch(e.target.value)}
+                  />
+                </div>
+                <select
+                  className="input w-auto py-1.5 text-xs"
+                  value={studentClassFilter}
+                  onChange={(e) => setStudentClassFilter(e.target.value)}
+                >
+                  <option value="">Tất cả lớp của tôi</option>
+                  {classes.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  className="input w-auto py-1.5 text-xs"
+                  value={studentStatusFilter}
+                  onChange={(e) => setStudentStatusFilter(e.target.value as 'all' | 'active' | 'locked')}
+                >
+                  <option value="all">Mọi trạng thái</option>
+                  <option value="active">Đang hoạt động</option>
+                  <option value="locked">Đã khóa</option>
+                </select>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (classes.length === 0) {
+                      toast.warning('Tạo lớp học trước khi nhập học sinh.');
+                      setShowCreateClass(true);
+                      return;
+                    }
+                    setBulkResult(null);
+                    setShowBulkStudent(true);
+                  }}
+                  className="btn-secondary text-xs"
+                >
+                  <FileSpreadsheet className="h-3.5 w-3.5" /> Nhập CSV / Excel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (classes.length === 0) {
+                      toast.warning('Tạo lớp học trước khi tạo học sinh.');
+                      setShowCreateClass(true);
+                      return;
+                    }
+                    setShowCreateStudent(true);
+                  }}
+                  className="btn-accent text-xs"
+                >
+                  <UserPlus className="h-3.5 w-3.5" /> Tạo học sinh
+                </button>
+              </div>
+            </div>
+
+            {students.length === 0 ? (
+              <EmptyState
+                icon={Users}
+                title="Chưa có học sinh nào trong lớp"
+                description="Tạo tài khoản học sinh trực tiếp, nhập file CSV/Excel hoặc chia sẻ mã lớp 6 ký tự cho học sinh tự tham gia."
+              />
+            ) : (
+              <div className="card overflow-x-auto p-4">
+                <p className="mb-3 text-[11px] text-zinc-500">
+                  Phạm vi quản lý: chỉ hiển thị và cho phép thao tác với tài khoản <strong>Học sinh</strong> đang thuộc lớp do bạn phụ trách. Khóa tài khoản sẽ tạm dừng đăng nhập của học sinh trên hệ thống; nếu chỉ muốn loại khỏi 1 lớp hãy bấm <em>Gỡ</em> trong chi tiết lớp.
+                </p>
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-zinc-200 text-zinc-500 dark:border-zinc-800">
+                      <th className="pb-2 pr-3">Học sinh</th>
+                      <th className="pb-2 pr-3">Tài khoản / Email</th>
+                      <th className="pb-2 pr-3">Lớp của tôi</th>
+                      <th className="pb-2 pr-3">Trạng thái</th>
+                      <th className="pb-2 text-right">Thao tác</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/70">
+                    {students.map((stu) => (
+                      <tr key={stu.id}>
+                        <td className="py-2.5 pr-3 font-medium text-zinc-900 dark:text-zinc-100">
+                          {stu.full_name || stu.username}
+                        </td>
+                        <td className="py-2.5 pr-3">
+                          <div className="font-mono text-zinc-700 dark:text-zinc-300">{stu.username}</div>
+                          {stu.email && <div className="text-[11px] text-zinc-500">{stu.email}</div>}
+                        </td>
+                        <td className="py-2.5 pr-3">
+                          <div className="flex flex-wrap gap-1">
+                            {stu.class_names.map((cn, idx) => (
+                              <span key={idx} className="badge-neutral text-[10px]">{cn}</span>
+                            ))}
+                          </div>
+                        </td>
+                        <td className="py-2.5 pr-3">
+                          <span className={stu.is_active ? 'badge-success text-[10px]' : 'badge-danger text-[10px]'}>
+                            {stu.is_active ? 'Hoạt động' : 'Đã khóa'}
+                          </span>
+                        </td>
+                        <td className="py-2.5 text-right">
+                          <div className="inline-flex flex-wrap justify-end gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditStudentTarget(stu);
+                                setEditStuFullName(stu.full_name || '');
+                                setEditStuEmail(stu.email || '');
+                              }}
+                              className="btn-secondary px-2 py-1 text-[11px]"
+                            >
+                              <Edit3 className="h-3 w-3" /> Sửa
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setResetStudentTarget({ classId: stu.class_ids[0] || '', student: stu });
+                                setNewStudentPw('HocSinh@123');
+                              }}
+                              className="btn-secondary px-2 py-1 text-[11px]"
+                            >
+                              <KeyRound className="h-3 w-3" /> Reset MK
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleToggleStudentActive(stu)}
+                              className={`btn-ghost px-2 py-1 text-[11px] ${
+                                stu.is_active ? 'text-amber-600' : 'text-emerald-600'
+                              }`}
+                            >
+                              {stu.is_active ? <Lock className="h-3 w-3" /> : <Unlock className="h-3 w-3" />}
+                              {stu.is_active ? 'Khóa' : 'Mở'}
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
         ) : (
           <div className="space-y-4">
             <div className="flex justify-end">
@@ -617,6 +986,133 @@ export function TeacherDashboardPage() {
                 </tbody>
               </table>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Create Student in Teacher's Class Modal */}
+      {showCreateStudent && (
+        <div className="fixed inset-0 z-[88] flex items-center justify-center bg-zinc-950/50 p-4" onClick={() => setShowCreateStudent(false)}>
+          <div className="w-full max-w-md rounded-2xl border border-zinc-200 bg-white p-6 dark:border-zinc-800 dark:bg-zinc-900" onClick={(e) => e.stopPropagation()}>
+            <div className="mb-4 flex items-center justify-between">
+              <h3 className="text-base font-semibold">Tạo tài khoản học sinh mới</h3>
+              <button type="button" onClick={() => setShowCreateStudent(false)} className="rounded p-1 text-zinc-400">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <form onSubmit={handleCreateStudentInClass} className="space-y-3">
+              <div>
+                <label className="label">Thêm vào lớp</label>
+                <select className="input" value={createStuClassId} onChange={(e) => setCreateStuClassId(e.target.value)} required>
+                  {classes.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name} ({c.join_code})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="label">Họ và tên</label>
+                <input className="input" value={createStuFullName} onChange={(e) => setCreateStuFullName(e.target.value)} placeholder="Nguyễn Minh Khoa" required />
+              </div>
+              <div>
+                <label className="label">Tên đăng nhập</label>
+                <input className="input font-mono" value={createStuUsername} onChange={(e) => setCreateStuUsername(e.target.value)} placeholder="khoa11a1" minLength={3} required />
+              </div>
+              <div>
+                <label className="label">Email (tùy chọn)</label>
+                <input type="email" className="input" value={createStuEmail} onChange={(e) => setCreateStuEmail(e.target.value)} placeholder="khoa@truong.edu.vn" />
+              </div>
+              <div>
+                <label className="label">Mật khẩu khởi tạo</label>
+                <input className="input font-mono" value={createStuPassword} onChange={(e) => setCreateStuPassword(e.target.value)} minLength={6} required />
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button type="button" onClick={() => setShowCreateStudent(false)} className="btn-secondary">Hủy</button>
+                <button type="submit" className="btn-accent">Tạo & Thêm vào lớp</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Bulk Import Students Modal */}
+      {showBulkStudent && (
+        <div className="fixed inset-0 z-[88] flex items-center justify-center bg-zinc-950/50 p-4" onClick={() => setShowBulkStudent(false)}>
+          <div className="max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-2xl border border-zinc-200 bg-white p-6 dark:border-zinc-800 dark:bg-zinc-900" onClick={(e) => e.stopPropagation()}>
+            <div className="mb-3 flex items-center justify-between">
+              <h3 className="text-base font-semibold">Nhập danh sách học sinh hàng loạt (CSV / Excel)</h3>
+              <button type="button" onClick={() => setShowBulkStudent(false)} className="rounded p-1 text-zinc-400">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <form onSubmit={handleBulkImportStudents} className="space-y-3 text-xs">
+              <div>
+                <label className="label">Lớp học nhận học sinh</label>
+                <select className="input" value={bulkClassId} onChange={(e) => setBulkClassId(e.target.value)} required>
+                  {classes.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name} ({c.join_code})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-[11px] text-zinc-500">
+                  Định dạng mỗi dòng: <code>username, họ_tên, email, mật_khẩu</code> (mặc định mật khẩu <code>HocSinh@123</code>).
+                </p>
+                <label className="btn-secondary cursor-pointer px-2.5 py-1 text-[11px]">
+                  <FileSpreadsheet className="h-3.5 w-3.5" /> Chọn file CSV/XLSX
+                  <input type="file" accept=".csv,.xlsx,.xls,.txt" className="hidden" onChange={handleBulkFileUpload} />
+                </label>
+              </div>
+              <textarea
+                className="input min-h-[150px] font-mono text-xs"
+                value={bulkCsvText}
+                onChange={(e) => setBulkCsvText(e.target.value)}
+                placeholder={`hs_an01, Nguyễn Gia An, an01@truong.edu.vn, HocSinh@123\nhs_binh02, Trần Quốc Bình, binh02@truong.edu.vn,`}
+              />
+              {bulkResult && (
+                <div className="rounded-lg border border-zinc-200 bg-zinc-50 p-3 dark:border-zinc-800 dark:bg-zinc-950">
+                  <p className="font-semibold">
+                    Kết quả: tạo mới {bulkResult.created}, bỏ qua {bulkResult.skipped}.
+                  </p>
+                  {bulkResult.errors.slice(0, 8).map((er, i) => (
+                    <p key={i} className="text-rose-600 dark:text-rose-400">
+                      Dòng {er.row} ({er.username}): {er.message}
+                    </p>
+                  ))}
+                </div>
+              )}
+              <div className="flex justify-end gap-2 pt-2">
+                <button type="button" onClick={() => setShowBulkStudent(false)} className="btn-secondary">Đóng</button>
+                <button type="submit" className="btn-accent">Nhập danh sách</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Edit Student Info Modal */}
+      {editStudentTarget && (
+        <div className="fixed inset-0 z-[90] flex items-center justify-center bg-zinc-950/60 p-4" onClick={() => setEditStudentTarget(null)}>
+          <div className="w-full max-w-sm rounded-2xl border border-zinc-200 bg-white p-6 dark:border-zinc-800 dark:bg-zinc-900" onClick={(e) => e.stopPropagation()}>
+            <h3 className="text-base font-semibold">Cập nhật thông tin học sinh</h3>
+            <p className="mt-0.5 font-mono text-xs text-zinc-500">{editStudentTarget.username}</p>
+            <form onSubmit={handleSaveEditStudent} className="mt-4 space-y-3">
+              <div>
+                <label className="label">Họ và tên</label>
+                <input className="input" value={editStuFullName} onChange={(e) => setEditStuFullName(e.target.value)} required />
+              </div>
+              <div>
+                <label className="label">Email</label>
+                <input type="email" className="input" value={editStuEmail} onChange={(e) => setEditStuEmail(e.target.value)} />
+              </div>
+              <div className="flex justify-end gap-2">
+                <button type="button" onClick={() => setEditStudentTarget(null)} className="btn-secondary">Hủy</button>
+                <button type="submit" className="btn-primary">Lưu</button>
+              </div>
+            </form>
           </div>
         </div>
       )}

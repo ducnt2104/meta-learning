@@ -159,6 +159,10 @@ export function LoginPage() {
             <Link to="/register" className="font-semibold text-accent-600 hover:underline dark:text-accent-400">
               Đăng ký học sinh
             </Link>
+            <span className="mx-1.5 text-zinc-300 dark:text-zinc-700">·</span>
+            <Link to="/register?role=TEACHER" className="font-semibold text-accent-600 hover:underline dark:text-accent-400">
+              Đăng ký giáo viên
+            </Link>
           </div>
         </div>
       </div>

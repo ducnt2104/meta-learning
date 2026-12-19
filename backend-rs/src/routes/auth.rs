@@ -1,3 +1,4 @@
+use crate::access::parse_public_register_role;
 use crate::auth::{
     hash_password, normalize_email, normalize_username, sign_jwt, verify_password, AuthUser,
 };
@@ -19,6 +20,9 @@ pub struct RegisterRequest {
     pub email: String,
     pub password: String,
     pub full_name: String,
+    /// Allowed values: `STUDENT` (default) or `TEACHER`. `ADMIN` is strictly rejected with 403.
+    #[serde(default)]
+    pub role: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -139,6 +143,7 @@ pub async fn register(
             "Địa chỉ email không hợp lệ.",
         ));
     }
+    let role = parse_public_register_role(req.role.as_deref())?;
 
     let db = state.db.get().await?;
     let users = db.collection::<User>("users");
@@ -156,8 +161,8 @@ pub async fn register(
         username,
         email,
         full_name,
-        // Always force STUDENT on public self-registration
-        role: Role::Student,
+        // Strictly STUDENT or TEACHER only (ADMIN rejected above with 403)
+        role,
         password_hash: hash_password(&req.password)?,
         is_active: true,
         created_at: now.clone(),
