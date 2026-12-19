@@ -205,6 +205,15 @@ async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
             IndexModel::builder()
                 .keys(doc! { "exam_id": 1, "score": -1, "time_spent_seconds": 1 })
                 .build(),
+            IndexModel::builder()
+                .keys(doc! {
+                    "exam_id": 1,
+                    "status": 1,
+                    "total_score_centi": -1,
+                    "duration_ms": 1,
+                    "submitted_at_ms": 1
+                })
+                .build(),
         ])
         .await?;
 
@@ -221,7 +230,7 @@ async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
         ])
         .await?;
 
-    // question_bank
+    // question_bank (legacy & structured v2 items)
     let bank = db.collection::<mongodb::bson::Document>("question_bank");
     bank.create_indexes([
         IndexModel::builder()
@@ -229,8 +238,100 @@ async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
             .options(IndexOptions::builder().unique(true).build())
             .build(),
         IndexModel::builder().keys(doc! { "teacher_id": 1 }).build(),
+        IndexModel::builder()
+            .keys(doc! { "bank_id": 1, "question_type": 1, "cognitive_level": 1 })
+            .build(),
     ])
     .await?;
+
+    // question_banks (Exam Engine v2 containers for Teacher & Student)
+    let banks = db.collection::<mongodb::bson::Document>("question_banks");
+    banks
+        .create_indexes([
+            IndexModel::builder()
+                .keys(doc! { "id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder().keys(doc! { "owner_id": 1 }).build(),
+            IndexModel::builder().keys(doc! { "visibility": 1, "subject": 1 }).build(),
+        ])
+        .await?;
+
+    // attempt_snapshots (non-expiring immutable snapshots)
+    let snapshots = db.collection::<mongodb::bson::Document>("attempt_snapshots");
+    snapshots
+        .create_indexes([
+            IndexModel::builder()
+                .keys(doc! { "attempt_id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder().keys(doc! { "exam_id": 1 }).build(),
+        ])
+        .await?;
+
+    // exam_media (extracted DOCX images & student essay handwritten uploads)
+    let media = db.collection::<mongodb::bson::Document>("exam_media");
+    media
+        .create_indexes([
+            IndexModel::builder()
+                .keys(doc! { "id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder().keys(doc! { "owner_id": 1 }).build(),
+        ])
+        .await?;
+
+    // exam_matrices & sub_exams
+    let matrices = db.collection::<mongodb::bson::Document>("exam_matrices");
+    matrices
+        .create_indexes([
+            IndexModel::builder()
+                .keys(doc! { "id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder().keys(doc! { "owner_id": 1 }).build(),
+        ])
+        .await?;
+
+    let sub_exams = db.collection::<mongodb::bson::Document>("sub_exams");
+    sub_exams
+        .create_indexes([
+            IndexModel::builder()
+                .keys(doc! { "id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "parent_exam_id": 1, "sub_exam_code": 1 })
+                .build(),
+        ])
+        .await?;
+
+    // cheat_logs
+    let cheat_logs = db.collection::<mongodb::bson::Document>("cheat_logs");
+    cheat_logs
+        .create_indexes([
+            IndexModel::builder()
+                .keys(doc! { "attempt_id": 1, "timestamp_ms": 1 })
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "exam_id": 1, "timestamp_ms": -1 })
+                .build(),
+        ])
+        .await?;
+
+    // mistake_notebook
+    let mistakes = db.collection::<mongodb::bson::Document>("mistake_notebook");
+    mistakes
+        .create_indexes([
+            IndexModel::builder()
+                .keys(doc! { "user_id": 1, "question_id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "user_id": 1, "mastered": 1, "next_review_at_ms": 1 })
+                .build(),
+        ])
+        .await?;
 
     // exam_attempts (24h TTL on created_at)
     let attempts = db.collection::<mongodb::bson::Document>("exam_attempts");

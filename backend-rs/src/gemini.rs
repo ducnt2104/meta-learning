@@ -338,6 +338,20 @@ impl GeminiPool {
         image: Option<(&str, &str)>,
         json_mode: bool,
     ) -> Result<String, String> {
+        let images: Vec<(&str, &str)> = image.into_iter().collect();
+        self.generate_multimodal(system_prompt, user_prompt, &images, json_mode, None)
+            .await
+    }
+
+    /// Generates content with zero, one, or multiple inline images (Vision LLM Essay Grading).
+    pub async fn generate_multimodal(
+        &self,
+        system_prompt: &str,
+        user_prompt: &str,
+        images: &[(&str, &str)],
+        json_mode: bool,
+        max_output_tokens: Option<u32>,
+    ) -> Result<String, String> {
         let mut tried: Vec<String> = Vec::new();
         let mut last_err = "Không có Gemini API key khả dụng trong pool.".to_string();
 
@@ -355,7 +369,14 @@ impl GeminiPool {
 
             let start = Instant::now();
             match self
-                .call_gemini_once(&raw_key, system_prompt, user_prompt, image, json_mode, None)
+                .call_gemini_once_multi(
+                    &raw_key,
+                    system_prompt,
+                    user_prompt,
+                    images,
+                    json_mode,
+                    max_output_tokens,
+                )
                 .await
             {
                 Ok(text) => {
@@ -394,13 +415,34 @@ impl GeminiPool {
         json_mode: bool,
         max_output_tokens: Option<u32>,
     ) -> Result<String, (Option<u16>, String)> {
+        let images: Vec<(&str, &str)> = image.into_iter().collect();
+        self.call_gemini_once_multi(
+            api_key,
+            system_prompt,
+            user_prompt,
+            &images,
+            json_mode,
+            max_output_tokens,
+        )
+        .await
+    }
+
+    async fn call_gemini_once_multi(
+        &self,
+        api_key: &str,
+        system_prompt: &str,
+        user_prompt: &str,
+        images: &[(&str, &str)],
+        json_mode: bool,
+        max_output_tokens: Option<u32>,
+    ) -> Result<String, (Option<u16>, String)> {
         let url = format!(
             "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
             self.model, api_key
         );
 
         let mut user_parts = vec![json!({ "text": user_prompt })];
-        if let Some((mime_type, base64_data)) = image {
+        for (mime_type, base64_data) in images {
             if !base64_data.trim().is_empty() {
                 user_parts.push(json!({
                     "inline_data": {

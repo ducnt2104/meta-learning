@@ -524,16 +524,16 @@ pub fn parse_exam_text_regex(raw: &str) -> ParsedExamResult {
             }
         };
 
-        questions.push(Question {
-            id: Uuid::new_v4().to_string(),
-            content: d.content_lines.join("\n").trim().to_string(),
+        questions.push(Question::mcq_simple(
+            Uuid::new_v4().to_string(),
+            d.content_lines.join("\n").trim().to_string(),
             options,
             correct_index,
-            explanation: d.explanation.join("\n").trim().to_string(),
-            topic_tag: String::new(),
-            difficulty: "medium".to_string(),
-            image_url: None,
-        });
+            d.explanation.join("\n").trim().to_string(),
+            String::new(),
+            "medium".to_string(),
+            None,
+        ));
     }
 
     let confidence = if questions.is_empty() {

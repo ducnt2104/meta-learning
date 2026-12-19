@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fmt;
+
+pub use crate::models_v2::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
@@ -127,7 +130,9 @@ pub struct Classroom {
 pub struct Question {
     pub id: String,
     pub content: String,
+    #[serde(default)]
     pub options: Vec<String>,
+    #[serde(default)]
     pub correct_index: usize,
     #[serde(default)]
     pub explanation: String,
@@ -137,12 +142,109 @@ pub struct Question {
     pub difficulty: String,
     #[serde(default)]
     pub image_url: Option<String>,
+    // Exam Engine v2 (all defaulted for 100% backward compatibility)
+    #[serde(default)]
+    pub question_type: QuestionType,
+    #[serde(default)]
+    pub section: ExamSection,
+    #[serde(default)]
+    pub points_centi: Option<i64>,
+    #[serde(default)]
+    pub scoring_rule: Option<ScoringRule>,
+    #[serde(default)]
+    pub pinned_option_indices: Vec<usize>,
+    #[serde(default)]
+    pub true_false_items: Vec<TrueFalseSubItem>,
+    #[serde(default)]
+    pub accepted_answers: Vec<String>,
+    #[serde(default)]
+    pub numeric_tolerance: Option<f64>,
+    #[serde(default)]
+    pub unit: Option<String>,
+    #[serde(default)]
+    pub sample_answer: Option<String>,
+    #[serde(default)]
+    pub rubric_criteria: Vec<RubricCriterion>,
+    #[serde(default)]
+    pub rounding_step_centi: Option<i64>,
+    #[serde(default = "default_true")]
+    pub allow_essay_images: bool,
+    #[serde(default)]
+    pub cognitive_level: CognitiveLevel,
+    #[serde(default)]
+    pub chapter: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub hint: String,
+    #[serde(default)]
+    pub mermaid_diagram: Option<String>,
+    #[serde(default)]
+    pub interactive_graph: Option<InteractiveGraphSpec>,
+}
+
+impl Question {
+    pub fn effective_points_centi(&self) -> i64 {
+        self.points_centi
+            .filter(|&p| p > 0)
+            .unwrap_or_else(|| self.question_type.default_points_centi())
+    }
+
+    pub fn effective_section(&self) -> ExamSection {
+        match self.question_type {
+            QuestionType::McqSingle => self.section,
+            other => other.default_section(),
+        }
+    }
+
+    pub fn mcq_simple(
+        id: String,
+        content: String,
+        options: Vec<String>,
+        correct_index: usize,
+        explanation: String,
+        topic_tag: String,
+        difficulty: String,
+        image_url: Option<String>,
+    ) -> Self {
+        let cognitive_level = CognitiveLevel::from_difficulty(&difficulty);
+        Self {
+            id,
+            content,
+            options,
+            correct_index,
+            explanation,
+            topic_tag,
+            difficulty,
+            image_url,
+            question_type: QuestionType::McqSingle,
+            section: ExamSection::PartI,
+            points_centi: None,
+            scoring_rule: None,
+            pinned_option_indices: Vec::new(),
+            true_false_items: Vec::new(),
+            accepted_answers: Vec::new(),
+            numeric_tolerance: None,
+            unit: None,
+            sample_answer: None,
+            rubric_criteria: Vec::new(),
+            rounding_step_centi: None,
+            allow_essay_images: false,
+            cognitive_level,
+            chapter: String::new(),
+            tags: Vec::new(),
+            hint: String::new(),
+            mermaid_diagram: None,
+            interactive_graph: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PublicQuestion {
     pub id: String,
     pub content: String,
+    #[serde(default)]
     pub options: Vec<String>,
     #[serde(default)]
     pub topic_tag: String,
@@ -150,18 +252,48 @@ pub struct PublicQuestion {
     pub difficulty: String,
     #[serde(default)]
     pub image_url: Option<String>,
+    #[serde(default)]
+    pub question_type: QuestionType,
+    #[serde(default)]
+    pub section: ExamSection,
+    #[serde(default)]
+    pub points_centi: i64,
+    #[serde(default)]
+    pub true_false_items: Vec<PublicTrueFalseSubItem>,
+    #[serde(default)]
+    pub unit: Option<String>,
+    #[serde(default = "default_true")]
+    pub allow_essay_images: bool,
+    #[serde(default)]
+    pub cognitive_level: CognitiveLevel,
+    #[serde(default)]
+    pub chapter: String,
+    #[serde(default)]
+    pub mermaid_diagram: Option<String>,
+    #[serde(default)]
+    pub interactive_graph: Option<InteractiveGraphSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuestionBankItem {
     pub id: String,
+    #[serde(default)]
+    pub bank_id: Option<String>,
     pub teacher_id: String,
     #[serde(default)]
     pub subject: String,
     #[serde(default)]
     pub grade: String,
+    #[serde(default)]
+    pub chapter: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub visibility: Visibility,
     pub content: String,
+    #[serde(default)]
     pub options: Vec<String>,
+    #[serde(default)]
     pub correct_index: usize,
     #[serde(default)]
     pub explanation: String,
@@ -170,7 +302,41 @@ pub struct QuestionBankItem {
     #[serde(default = "default_medium")]
     pub difficulty: String,
     #[serde(default)]
+    pub cognitive_level: CognitiveLevel,
+    #[serde(default)]
     pub image_url: Option<String>,
+    #[serde(default)]
+    pub question_type: QuestionType,
+    #[serde(default)]
+    pub section: ExamSection,
+    #[serde(default)]
+    pub points_centi: Option<i64>,
+    #[serde(default)]
+    pub scoring_rule: Option<ScoringRule>,
+    #[serde(default)]
+    pub pinned_option_indices: Vec<usize>,
+    #[serde(default)]
+    pub true_false_items: Vec<TrueFalseSubItem>,
+    #[serde(default)]
+    pub accepted_answers: Vec<String>,
+    #[serde(default)]
+    pub numeric_tolerance: Option<f64>,
+    #[serde(default)]
+    pub unit: Option<String>,
+    #[serde(default)]
+    pub sample_answer: Option<String>,
+    #[serde(default)]
+    pub rubric_criteria: Vec<RubricCriterion>,
+    #[serde(default)]
+    pub rounding_step_centi: Option<i64>,
+    #[serde(default = "default_true")]
+    pub allow_essay_images: bool,
+    #[serde(default)]
+    pub hint: String,
+    #[serde(default)]
+    pub mermaid_diagram: Option<String>,
+    #[serde(default)]
+    pub interactive_graph: Option<InteractiveGraphSpec>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -203,12 +369,47 @@ pub struct Exam {
     pub show_result_immediately: bool,
     #[serde(default = "default_true")]
     pub ask_class_name: bool,
+    /// 0 means Unlimited attempts.
     #[serde(default = "default_max_attempts")]
     pub max_attempts: u32,
     #[serde(default = "default_true")]
     pub is_published: bool,
     #[serde(default)]
     pub questions: Vec<Question>,
+    // Exam Engine v2 fields
+    #[serde(default = "default_schema_v1")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub visibility: Visibility,
+    #[serde(default)]
+    pub exam_mode: ExamMode,
+    #[serde(default)]
+    pub review_policy: ReviewPolicy,
+    #[serde(default)]
+    pub leaderboard_mode: LeaderboardMode,
+    #[serde(default = "default_true")]
+    pub leaderboard_public: bool,
+    /// NEVER serialized into any JSON API response!
+    #[serde(default, skip_serializing)]
+    pub access_password_hash: Option<String>,
+    #[serde(default)]
+    pub available_from: Option<String>,
+    #[serde(default)]
+    pub available_to: Option<String>,
+    #[serde(default)]
+    pub anti_cheat_config: AntiCheatConfig,
+    #[serde(default)]
+    pub shuffle_true_false_items: bool,
+    #[serde(default)]
+    pub scoring_rule: ScoringRule,
+    #[serde(default)]
+    pub matrix_id: Option<String>,
+    #[serde(default)]
+    pub parent_exam_id: Option<String>,
+    #[serde(default)]
+    pub sub_exam_code: Option<String>,
+    #[serde(default)]
+    pub dynamic_matrix_enabled: bool,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -232,13 +433,49 @@ pub struct ExamAttempt {
     pub expires_at_ms: i64,
     #[serde(default)]
     pub submitted: bool,
+    #[serde(default)]
+    pub exam_mode: ExamMode,
+    #[serde(default)]
+    pub sub_exam_code: Option<String>,
+    #[serde(default)]
+    pub snapshot_id: Option<String>,
+    #[serde(default)]
+    pub draft_answers: Vec<AnswerEntry>,
+    #[serde(default)]
+    pub draft_timings: Vec<QuestionTiming>,
+    #[serde(default)]
+    pub draft_updated_at_ms: Option<i64>,
+    #[serde(default)]
+    pub cheat_violation_count: u32,
     pub created_at: mongodb::bson::DateTime,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnswerEntry {
     pub question_id: String,
+    #[serde(default)]
     pub selected_index: Option<usize>,
+    #[serde(default)]
+    pub tf_answers: Option<HashMap<String, bool>>,
+    #[serde(default)]
+    pub short_answer: Option<String>,
+    #[serde(default)]
+    pub essay_text: Option<String>,
+    #[serde(default)]
+    pub essay_media_ids: Vec<String>,
+}
+
+impl AnswerEntry {
+    pub fn mcq(question_id: String, selected_index: Option<usize>) -> Self {
+        Self {
+            question_id,
+            selected_index,
+            tf_answers: None,
+            short_answer: None,
+            essay_text: None,
+            essay_media_ids: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -250,10 +487,57 @@ pub struct QuestionTiming {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubmissionDetail {
     pub question_id: String,
+    #[serde(default)]
     pub selected_index: Option<usize>,
+    #[serde(default)]
     pub correct_index: usize,
+    #[serde(default)]
     pub is_correct: bool,
+    #[serde(default)]
     pub explanation: String,
+    // Exam Engine v2 rich details
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub question_type: QuestionType,
+    #[serde(default)]
+    pub section: ExamSection,
+    #[serde(default)]
+    pub cognitive_level: CognitiveLevel,
+    #[serde(default)]
+    pub topic_tag: String,
+    #[serde(default)]
+    pub awarded_points_centi: i64,
+    #[serde(default)]
+    pub max_points_centi: i64,
+    #[serde(default)]
+    pub tf_answers: Option<HashMap<String, bool>>,
+    #[serde(default)]
+    pub tf_correct_map: Option<HashMap<String, bool>>,
+    #[serde(default)]
+    pub tf_correct_count: Option<usize>,
+    #[serde(default)]
+    pub true_false_items: Vec<TrueFalseSubItem>,
+    #[serde(default)]
+    pub short_answer: Option<String>,
+    #[serde(default)]
+    pub accepted_answers: Vec<String>,
+    #[serde(default)]
+    pub essay_text: Option<String>,
+    #[serde(default)]
+    pub essay_media_ids: Vec<String>,
+    #[serde(default)]
+    pub sample_answer: Option<String>,
+    #[serde(default)]
+    pub essay_grading: Option<EssayGradingResult>,
+    #[serde(default)]
+    pub image_url: Option<String>,
+    #[serde(default)]
+    pub mermaid_diagram: Option<String>,
+    #[serde(default)]
+    pub interactive_graph: Option<InteractiveGraphSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -295,6 +579,58 @@ pub struct Submission {
     pub client_id: Option<String>,
     #[serde(default)]
     pub submitted_at: String,
+    // Exam Engine v2 fields
+    #[serde(default = "default_schema_v1")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub total_score_centi: Option<i64>,
+    #[serde(default)]
+    pub max_score_centi: Option<i64>,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub submitted_at_ms: i64,
+    #[serde(default)]
+    pub status: GradingStatus,
+    #[serde(default)]
+    pub graded_by: GradedBy,
+    #[serde(default)]
+    pub exam_mode: ExamMode,
+    #[serde(default)]
+    pub sub_exam_code: Option<String>,
+    #[serde(default)]
+    pub snapshot_id: Option<String>,
+    #[serde(default)]
+    pub section_scores: Vec<SectionScoreSummary>,
+    #[serde(default)]
+    pub question_results: Vec<SubmissionDetail>,
+    #[serde(default)]
+    pub cheat_logs: Vec<CheatLogEntry>,
+}
+
+impl Submission {
+    pub fn effective_score_centi(&self) -> i64 {
+        self.total_score_centi
+            .unwrap_or_else(|| (self.score * 100.0).round() as i64)
+    }
+
+    pub fn effective_duration_ms(&self) -> u64 {
+        if self.duration_ms > 0 {
+            self.duration_ms
+        } else {
+            self.time_spent_seconds.saturating_mul(1000)
+        }
+    }
+
+    pub fn effective_submitted_at_ms(&self) -> i64 {
+        if self.submitted_at_ms > 0 {
+            self.submitted_at_ms
+        } else {
+            chrono::DateTime::parse_from_rfc3339(&self.submitted_at)
+                .map(|dt| dt.timestamp_millis())
+                .unwrap_or(0)
+        }
+    }
 }
 
 // =========================================================================

@@ -77,6 +77,27 @@ pub fn grade_answers(
             correct_index: q.correct_index,
             is_correct,
             explanation: q.explanation.clone(),
+            content: q.content.clone(),
+            options: q.options.clone(),
+            question_type: q.question_type,
+            section: q.effective_section(),
+            cognitive_level: q.cognitive_level,
+            topic_tag: q.topic_tag.clone(),
+            awarded_points_centi: if is_correct { q.effective_points_centi() } else { 0 },
+            max_points_centi: q.effective_points_centi(),
+            tf_answers: None,
+            tf_correct_map: None,
+            tf_correct_count: None,
+            true_false_items: Vec::new(),
+            short_answer: None,
+            accepted_answers: Vec::new(),
+            essay_text: None,
+            essay_media_ids: Vec::new(),
+            sample_answer: None,
+            essay_grading: None,
+            image_url: q.image_url.clone(),
+            mermaid_diagram: q.mermaid_diagram.clone(),
+            interactive_graph: q.interactive_graph.clone(),
         });
     }
 
@@ -358,6 +379,27 @@ pub fn build_diagnostic_report(
             correct_index: q.correct_index,
             is_correct,
             explanation: q.explanation.clone(),
+            content: q.content.clone(),
+            options: q.options.clone(),
+            question_type: crate::models::QuestionType::McqSingle,
+            section: crate::models::ExamSection::PartI,
+            cognitive_level: crate::models::CognitiveLevel::from_difficulty(&q.difficulty),
+            topic_tag: q.concept_tag.clone(),
+            awarded_points_centi: if is_correct { 100 } else { 0 },
+            max_points_centi: 100,
+            tf_answers: None,
+            tf_correct_map: None,
+            tf_correct_count: None,
+            true_false_items: Vec::new(),
+            short_answer: None,
+            accepted_answers: Vec::new(),
+            essay_text: None,
+            essay_media_ids: Vec::new(),
+            sample_answer: None,
+            essay_grading: None,
+            image_url: None,
+            mermaid_diagram: None,
+            interactive_graph: None,
         });
     }
 
@@ -440,26 +482,26 @@ mod tests {
 
     fn sample_questions() -> Vec<Question> {
         vec![
-            Question {
-                id: "q1".into(),
-                content: "1+1=?".into(),
-                options: vec!["1".into(), "2".into(), "3".into(), "4".into()],
-                correct_index: 1,
-                explanation: "2".into(),
-                topic_tag: "math".into(),
-                difficulty: "easy".into(),
-                image_url: None,
-            },
-            Question {
-                id: "q2".into(),
-                content: "2*3=?".into(),
-                options: vec!["5".into(), "6".into(), "7".into(), "8".into()],
-                correct_index: 1,
-                explanation: "6".into(),
-                topic_tag: "math".into(),
-                difficulty: "medium".into(),
-                image_url: None,
-            },
+            Question::mcq_simple(
+                "q1".into(),
+                "1+1=?".into(),
+                vec!["1".into(), "2".into(), "3".into(), "4".into()],
+                1,
+                "2".into(),
+                "math".into(),
+                "easy".into(),
+                None,
+            ),
+            Question::mcq_simple(
+                "q2".into(),
+                "2*3=?".into(),
+                vec!["5".into(), "6".into(), "7".into(), "8".into()],
+                1,
+                "6".into(),
+                "math".into(),
+                "medium".into(),
+                None,
+            ),
         ]
     }
 
@@ -476,8 +518,8 @@ mod tests {
             student_name: name.into(),
             class_name: "10A".into(),
             answers: vec![
-                AnswerEntry { question_id: "q1".into(), selected_index: a1 },
-                AnswerEntry { question_id: "q2".into(), selected_index: a2 },
+                AnswerEntry::mcq("q1".into(), a1),
+                AnswerEntry::mcq("q2".into(), a2),
             ],
             question_timings: vec![],
             score,
@@ -488,6 +530,19 @@ mod tests {
             is_late: false,
             client_id: None,
             submitted_at: "2026-01-01T00:00:00Z".into(),
+            schema_version: 1,
+            total_score_centi: Some((score * 100.0).round() as i64),
+            max_score_centi: Some(1000),
+            duration_ms: secs * 1000,
+            submitted_at_ms: 0,
+            status: crate::models::GradingStatus::Graded,
+            graded_by: crate::models::GradedBy::Auto,
+            exam_mode: crate::models::ExamMode::Exam,
+            sub_exam_code: None,
+            snapshot_id: None,
+            section_scores: Vec::new(),
+            question_results: Vec::new(),
+            cheat_logs: Vec::new(),
         }
     }
 
@@ -570,10 +625,10 @@ mod tests {
             },
         ];
         let ans = vec![
-            AnswerEntry { question_id: "d1".into(), selected_index: Some(0) }, // slow correct -> foundation
-            AnswerEntry { question_id: "d2".into(), selected_index: Some(1) }, // <3s medium -> guess
-            AnswerEntry { question_id: "d3".into(), selected_index: Some(0) }, // misconception
-            AnswerEntry { question_id: "d4".into(), selected_index: None },    // gap
+            AnswerEntry::mcq("d1".into(), Some(0)), // slow correct -> foundation
+            AnswerEntry::mcq("d2".into(), Some(1)), // <3s medium -> guess
+            AnswerEntry::mcq("d3".into(), Some(0)), // misconception
+            AnswerEntry::mcq("d4".into(), None),    // gap
         ];
         let timings = vec![
             QuestionTiming { question_id: "d1".into(), time_ms: 8500 },
