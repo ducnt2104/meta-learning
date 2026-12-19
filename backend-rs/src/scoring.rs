@@ -638,6 +638,10 @@ mod tests {
             review_policy: ReviewPolicy::ImmediateFull,
             available_to_ms: None,
             scoring_rule: rule.clone(),
+            section_order: Vec::new(),
+            hide_group_titles: false,
+            restart_numbering_per_part: false,
+            total_score_centi: None,
             created_at_ms: 1000,
             questions: vec![
                 QuestionSnapshot {

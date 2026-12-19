@@ -129,6 +129,187 @@ pub enum LeaderboardMode {
     LatestAttempt,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeaderboardCriterion {
+    Highest,
+    First,
+    Latest,
+}
+
+impl LeaderboardCriterion {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LeaderboardCriterion::Highest => "highest",
+            LeaderboardCriterion::First => "first",
+            LeaderboardCriterion::Latest => "latest",
+        }
+    }
+
+    pub fn from_legacy_mode(mode: LeaderboardMode) -> Self {
+        match mode {
+            LeaderboardMode::BestAttempt => LeaderboardCriterion::Highest,
+            LeaderboardMode::FirstAttempt => LeaderboardCriterion::First,
+            LeaderboardMode::LatestAttempt => LeaderboardCriterion::Latest,
+        }
+    }
+
+    pub fn to_legacy_mode(self) -> LeaderboardMode {
+        match self {
+            LeaderboardCriterion::Highest => LeaderboardMode::BestAttempt,
+            LeaderboardCriterion::First => LeaderboardMode::FirstAttempt,
+            LeaderboardCriterion::Latest => LeaderboardMode::LatestAttempt,
+        }
+    }
+}
+
+pub fn default_priority_order() -> Vec<LeaderboardCriterion> {
+    vec![
+        LeaderboardCriterion::Highest,
+        LeaderboardCriterion::First,
+        LeaderboardCriterion::Latest,
+    ]
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LeaderboardTieBreaker {
+    #[default]
+    DurationAsc,
+    SubmittedAsc,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LeaderboardConfig {
+    #[serde(default = "default_true_v2")]
+    pub enabled: bool,
+    #[serde(default = "default_priority_order")]
+    pub priority_order: Vec<LeaderboardCriterion>,
+    #[serde(default)]
+    pub tie_breaker: LeaderboardTieBreaker,
+}
+
+impl Default for LeaderboardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            priority_order: default_priority_order(),
+            tie_breaker: LeaderboardTieBreaker::DurationAsc,
+        }
+    }
+}
+
+impl LeaderboardConfig {
+    /// Ensures `priority_order` is always a duplicate-free permutation of all 3 metrics.
+    pub fn normalized(mut self) -> Self {
+        let mut out: Vec<LeaderboardCriterion> = Vec::with_capacity(3);
+        for c in self.priority_order {
+            if !out.contains(&c) {
+                out.push(c);
+            }
+        }
+        for c in default_priority_order() {
+            if !out.contains(&c) {
+                out.push(c);
+            }
+        }
+        self.priority_order = out;
+        self
+    }
+
+    pub fn from_legacy(mode: LeaderboardMode, public: bool) -> Self {
+        let primary = LeaderboardCriterion::from_legacy_mode(mode);
+        let mut order = vec![primary];
+        for c in default_priority_order() {
+            if c != primary {
+                order.push(c);
+            }
+        }
+        Self {
+            enabled: public,
+            priority_order: order,
+            tie_breaker: LeaderboardTieBreaker::DurationAsc,
+        }
+    }
+
+    pub fn primary_as_legacy_mode(&self) -> LeaderboardMode {
+        self.priority_order
+            .first()
+            .copied()
+            .map(LeaderboardCriterion::to_legacy_mode)
+            .unwrap_or(LeaderboardMode::BestAttempt)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SubExamMode {
+    #[default]
+    Total,
+    ByGroup,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ShuffleGroupsMode {
+    #[default]
+    None,
+    All,
+    BySet,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GroupCountRule {
+    pub group_id: String,
+    #[serde(default)]
+    pub count: usize,
+}
+
+fn default_sub_exam_total_score() -> f64 {
+    10.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SubExamConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub mode: SubExamMode,
+    #[serde(default)]
+    pub question_count: usize,
+    #[serde(default)]
+    pub group_counts: Vec<GroupCountRule>,
+    #[serde(default = "default_sub_exam_total_score")]
+    pub total_score: f64,
+    #[serde(default)]
+    pub fixed_questions: bool,
+    #[serde(default)]
+    pub fixed_question_ids: Vec<String>,
+    #[serde(default)]
+    pub shuffle_groups: ShuffleGroupsMode,
+    #[serde(default)]
+    pub hide_group_titles: bool,
+    #[serde(default)]
+    pub restart_numbering_per_part: bool,
+}
+
+impl Default for SubExamConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: SubExamMode::Total,
+            question_count: 0,
+            group_counts: Vec::new(),
+            total_score: 10.0,
+            fixed_questions: false,
+            fixed_question_ids: Vec::new(),
+            shuffle_groups: ShuffleGroupsMode::None,
+            hide_group_titles: false,
+            restart_numbering_per_part: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ExamMode {
@@ -397,6 +578,14 @@ pub struct AttemptSnapshot {
     pub available_to_ms: Option<i64>,
     #[serde(default)]
     pub scoring_rule: ScoringRule,
+    #[serde(default)]
+    pub section_order: Vec<ExamSection>,
+    #[serde(default)]
+    pub hide_group_titles: bool,
+    #[serde(default)]
+    pub restart_numbering_per_part: bool,
+    #[serde(default)]
+    pub total_score_centi: Option<i64>,
     pub questions: Vec<QuestionSnapshot>,
     pub created_at_ms: i64,
 }

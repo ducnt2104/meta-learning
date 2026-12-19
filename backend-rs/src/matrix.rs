@@ -2,7 +2,8 @@ use crate::error::{AppError, AppResult};
 use crate::matching::normalize_vn;
 use crate::models::{
     now_iso, AttemptSnapshot, Exam, ExamMatrix, ExamSection, MatrixRule, Question,
-    QuestionSnapshot, QuestionType, ScoringRule, SubExam,
+    QuestionSnapshot, QuestionType, ScoringRule, ShuffleGroupsMode, SubExam, SubExamConfig,
+    SubExamMode,
 };
 use argon2::password_hash::rand_core::{OsRng, RngCore};
 use std::collections::{HashMap, HashSet};
@@ -75,8 +76,249 @@ pub fn build_option_permutation(
     order
 }
 
+pub fn parse_group_id(group_id: &str) -> Option<ExamSection> {
+    match group_id.trim().to_ascii_uppercase().as_str() {
+        "PART_I" | "PART_1" | "1" | "I" => Some(ExamSection::PartI),
+        "PART_II" | "PART_2" | "2" | "II" => Some(ExamSection::PartIi),
+        "PART_III" | "PART_3" | "3" | "III" => Some(ExamSection::PartIii),
+        "PART_IV" | "PART_4" | "4" | "IV" => Some(ExamSection::PartIv),
+        _ => None,
+    }
+}
+
+/// Validates a `SubExamConfig` against the parent exam's question pool.
+pub fn validate_sub_exam_config(pool: &[Question], cfg: &SubExamConfig) -> AppResult<()> {
+    if !cfg.enabled {
+        return Ok(());
+    }
+    if !cfg.total_score.is_finite() || cfg.total_score <= 0.0 || cfg.total_score > 1000.0 {
+        return Err(AppError::validation(
+            "INVALID_SUB_EXAM_SCORE",
+            "Tổng điểm đề con phải lớn hơn 0 và không vượt quá 1000.",
+        ));
+    }
+    if pool.is_empty() {
+        return Err(AppError::validation(
+            "EMPTY_EXAM_POOL",
+            "Đề gốc chưa có câu hỏi nào để tạo đề con.",
+        ));
+    }
+
+    match cfg.mode {
+        SubExamMode::Total => {
+            if cfg.question_count == 0 || cfg.question_count > pool.len() {
+                return Err(AppError::validation(
+                    "INVALID_SUB_EXAM_COUNT",
+                    format!(
+                        "Số lượng câu đề con phải lớn hơn 0 và nhỏ hơn hoặc bằng tổng số câu hiện có ({} câu).",
+                        pool.len()
+                    ),
+                ));
+            }
+        }
+        SubExamMode::ByGroup => {
+            let mut by_sec: HashMap<ExamSection, usize> = HashMap::new();
+            for q in pool {
+                *by_sec.entry(q.effective_section()).or_insert(0) += 1;
+            }
+            let mut total_requested = 0usize;
+            for rule in &cfg.group_counts {
+                if rule.count == 0 {
+                    continue;
+                }
+                let sec = parse_group_id(&rule.group_id).ok_or_else(|| {
+                    AppError::validation(
+                        "INVALID_GROUP_ID",
+                        format!("Nhóm câu hỏi '{}' không hợp lệ.", rule.group_id),
+                    )
+                })?;
+                let available = by_sec.get(&sec).copied().unwrap_or(0);
+                if rule.count > available {
+                    return Err(AppError::validation(
+                        "SUB_EXAM_GROUP_OVERFLOW",
+                        format!(
+                            "{} chỉ có {} câu, không thể rút {} câu.",
+                            sec.label_vi(),
+                            available,
+                            rule.count
+                        ),
+                    ));
+                }
+                total_requested += rule.count;
+            }
+            if total_requested == 0 {
+                return Err(AppError::validation(
+                    "INVALID_SUB_EXAM_COUNT",
+                    "Vui lòng nhập ít nhất 1 câu hỏi cho một Phần khi chọn chế độ Lấy theo nhóm.",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Largest-remainder (Hamilton) integer centi-point redistribution.
+/// Guarantees `sum(q.points_centi) == target_total_centi` with ZERO floating-point drift.
+pub fn redistribute_points_exact(questions: &mut [Question], target_total_centi: i64) {
+    let n = questions.len();
+    if n == 0 || target_total_centi <= 0 {
+        return;
+    }
+
+    let mut weights: Vec<i128> = questions
+        .iter()
+        .map(|q| q.effective_points_centi().max(0) as i128)
+        .collect();
+    let mut total_weight: i128 = weights.iter().sum();
+    if total_weight <= 0 {
+        weights.fill(1);
+        total_weight = n as i128;
+    }
+
+    let target = target_total_centi as i128;
+    let mut base_sum: i128 = 0;
+    let mut remainders: Vec<(usize, i128)> = Vec::with_capacity(n);
+
+    for (i, &w) in weights.iter().enumerate() {
+        let numerator = target * w;
+        let base = numerator / total_weight;
+        let rem = numerator % total_weight;
+        questions[i].points_centi = Some(base as i64);
+        base_sum += base;
+        remainders.push((i, rem));
+    }
+
+    let leftover = (target - base_sum).max(0) as usize;
+    remainders.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    for &(idx, _) in remainders.iter().take(leftover) {
+        let cur = questions[idx].points_centi.unwrap_or(0);
+        questions[idx].points_centi = Some(cur + 1);
+    }
+}
+
+/// Draws a fresh subset of questions matching `cfg` without duplicates (ignoring `fixed_question_ids`).
+pub fn draw_fresh_sub_exam_questions(pool: &[Question], cfg: &SubExamConfig) -> AppResult<Vec<Question>> {
+    validate_sub_exam_config(pool, cfg)?;
+    if !cfg.enabled {
+        return Ok(pool.to_vec());
+    }
+
+    let mut drawn: Vec<Question> = Vec::new();
+    match cfg.mode {
+        SubExamMode::Total => {
+            let mut indices: Vec<usize> = (0..pool.len()).collect();
+            shuffle_slice(&mut indices);
+            for i in indices.into_iter().take(cfg.question_count) {
+                drawn.push(pool[i].clone());
+            }
+        }
+        SubExamMode::ByGroup => {
+            let mut used: HashSet<String> = HashSet::new();
+            for rule in &cfg.group_counts {
+                if rule.count == 0 {
+                    continue;
+                }
+                let Some(sec) = parse_group_id(&rule.group_id) else {
+                    continue;
+                };
+                let mut candidates: Vec<&Question> = pool
+                    .iter()
+                    .filter(|q| q.effective_section() == sec && !used.contains(&q.id))
+                    .collect();
+                if candidates.len() < rule.count {
+                    return Err(AppError::validation(
+                        "SUB_EXAM_GROUP_OVERFLOW",
+                        format!(
+                            "{} chỉ có {} câu khả dụng, không thể rút {} câu.",
+                            sec.label_vi(),
+                            candidates.len(),
+                            rule.count
+                        ),
+                    ));
+                }
+                shuffle_slice(&mut candidates);
+                for q in candidates.into_iter().take(rule.count) {
+                    used.insert(q.id.clone());
+                    drawn.push(q.clone());
+                }
+            }
+        }
+    }
+
+    let target_centi = (cfg.total_score * 100.0).round() as i64;
+    redistribute_points_exact(&mut drawn, target_centi);
+    Ok(drawn)
+}
+
+/// Resolves sub-exam questions for a student attempt:
+/// - If `fixed_questions` and `fixed_question_ids` contains valid pool entries, reuses those exact IDs.
+/// - Otherwise draws a fresh random subset without duplicates.
+/// Returns `(drawn_questions, newly_fixed_ids_if_drawn)`.
+pub fn draw_sub_exam_questions(
+    pool: &[Question],
+    cfg: &SubExamConfig,
+) -> AppResult<(Vec<Question>, Option<Vec<String>>)> {
+    if !cfg.enabled {
+        return Ok((pool.to_vec(), None));
+    }
+
+    if cfg.fixed_questions && !cfg.fixed_question_ids.is_empty() {
+        let by_id: HashMap<&str, &Question> = pool.iter().map(|q| (q.id.as_str(), q)).collect();
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut fixed_list: Vec<Question> = Vec::new();
+        for id in &cfg.fixed_question_ids {
+            if seen.insert(id.as_str()) {
+                if let Some(q) = by_id.get(id.as_str()) {
+                    fixed_list.push((*q).clone());
+                }
+            }
+        }
+        if !fixed_list.is_empty() {
+            let target_centi = (cfg.total_score * 100.0).round() as i64;
+            redistribute_points_exact(&mut fixed_list, target_centi);
+            return Ok((fixed_list, None));
+        }
+    }
+
+    let drawn = draw_fresh_sub_exam_questions(pool, cfg)?;
+    let new_fixed = if cfg.fixed_questions {
+        Some(drawn.iter().map(|q| q.id.clone()).collect())
+    } else {
+        None
+    };
+    Ok((drawn, new_fixed))
+}
+
+fn compute_section_order(
+    present: &[ExamSection],
+    shuffle_groups: ShuffleGroupsMode,
+) -> Vec<ExamSection> {
+    let mut order = present.to_vec();
+    match shuffle_groups {
+        ShuffleGroupsMode::None => order,
+        ShuffleGroupsMode::All => {
+            shuffle_slice(&mut order);
+            order
+        }
+        ShuffleGroupsMode::BySet => {
+            // Objective sections (Part I, II, III) shuffle together; Essay (Part IV) stays last.
+            let mut objective: Vec<ExamSection> = order
+                .iter()
+                .copied()
+                .filter(|&s| s != ExamSection::PartIv)
+                .collect();
+            let has_essay = order.contains(&ExamSection::PartIv);
+            shuffle_slice(&mut objective);
+            if has_essay {
+                objective.push(ExamSection::PartIv);
+            }
+            objective
+        }
+    }
+}
+
 /// Builds an immutable `AttemptSnapshot`, shuffling questions *within each section*
-/// so `PART_I -> PART_II -> PART_III -> PART_IV` order is strictly preserved.
+/// and optionally permuting section order according to `sub_exam_config.shuffle_groups`.
 pub fn build_attempt_snapshot(
     attempt_id: &str,
     exam: &Exam,
@@ -85,20 +327,27 @@ pub fn build_attempt_snapshot(
     available_to_ms: Option<i64>,
     now_ms: i64,
 ) -> AttemptSnapshot {
+    let sub_cfg = exam.effective_sub_exam_config();
     let mut grouped: HashMap<ExamSection, Vec<&Question>> = HashMap::new();
     for q in questions_pool {
         grouped.entry(q.effective_section()).or_default().push(q);
     }
 
-    let section_order = [
+    let canonical = [
         ExamSection::PartI,
         ExamSection::PartIi,
         ExamSection::PartIii,
         ExamSection::PartIv,
     ];
+    let present_sections: Vec<ExamSection> = canonical
+        .into_iter()
+        .filter(|s| grouped.contains_key(s))
+        .collect();
+    let chosen_order = compute_section_order(&present_sections, sub_cfg.shuffle_groups);
 
     let mut snapshots = Vec::with_capacity(questions_pool.len());
-    for section in section_order {
+    let mut total_score_centi: i64 = 0;
+    for &section in &chosen_order {
         let Some(mut qs) = grouped.remove(&section) else {
             continue;
         };
@@ -119,6 +368,8 @@ pub fn build_attempt_snapshot(
                 .scoring_rule
                 .clone()
                 .unwrap_or_else(|| exam.scoring_rule.clone());
+            let pts = q.effective_points_centi();
+            total_score_centi += pts;
             snapshots.push(QuestionSnapshot {
                 id: q.id.clone(),
                 section: q.effective_section(),
@@ -137,7 +388,7 @@ pub fn build_attempt_snapshot(
                 rubric_criteria: q.rubric_criteria.clone(),
                 rounding_step_centi: q.rounding_step_centi,
                 allow_essay_images: q.allow_essay_images,
-                points_centi: q.effective_points_centi(),
+                points_centi: pts,
                 scoring_rule: rule,
                 explanation: q.explanation.clone(),
                 hint: q.hint.clone(),
@@ -161,6 +412,10 @@ pub fn build_attempt_snapshot(
         review_policy: exam.review_policy,
         available_to_ms,
         scoring_rule: exam.scoring_rule.clone(),
+        section_order: chosen_order,
+        hide_group_titles: sub_cfg.hide_group_titles,
+        restart_numbering_per_part: sub_cfg.restart_numbering_per_part,
+        total_score_centi: Some(total_score_centi),
         questions: snapshots,
         created_at_ms: now_ms,
     }
@@ -367,6 +622,8 @@ mod tests {
             review_policy: ReviewPolicy::ImmediateFull,
             leaderboard_mode: LeaderboardMode::BestAttempt,
             leaderboard_public: true,
+            leaderboard_config: None,
+            sub_exam_config: None,
             access_password_hash: None,
             available_from: None,
             available_to: None,
@@ -421,5 +678,146 @@ mod tests {
             points_centi: Some(25),
         }];
         assert!(sample_questions_by_matrix(&pool, &too_many).is_err());
+    }
+
+    #[test]
+    fn sub_exam_total_and_by_group_validation_and_exact_points() {
+        let mut pool = Vec::new();
+        for i in 0..10 {
+            let mut q = Question::mcq_simple(format!("p1-{i}"), format!("Q{i}"), vec!["A".into(), "B".into()], 0, "".into(), "T".into(), "easy".into(), None);
+            q.section = ExamSection::PartI;
+            q.points_centi = Some(25);
+            pool.push(q);
+        }
+        for i in 0..4 {
+            let mut q = Question::mcq_simple(format!("p2-{i}"), format!("TF{i}"), vec![], 0, "".into(), "T".into(), "medium".into(), None);
+            q.question_type = QuestionType::TrueFalseGroup;
+            q.section = ExamSection::PartIi;
+            q.points_centi = Some(100);
+            pool.push(q);
+        }
+
+        // Exceeds total pool -> validation error
+        let bad_total = SubExamConfig {
+            enabled: true,
+            mode: SubExamMode::Total,
+            question_count: 50,
+            total_score: 10.0,
+            ..Default::default()
+        };
+        assert!(draw_sub_exam_questions(&pool, &bad_total).is_err());
+
+        // Exact redistribution for awkward counts (3, 7, 14) -> ALWAYS equals 1000 centi-pts
+        for count in [3usize, 7, 14] {
+            let cfg = SubExamConfig {
+                enabled: true,
+                mode: SubExamMode::Total,
+                question_count: count,
+                total_score: 10.0,
+                ..Default::default()
+            };
+            let (drawn, _) = draw_sub_exam_questions(&pool, &cfg).expect("draw total");
+            assert_eq!(drawn.len(), count);
+            let sum: i64 = drawn.iter().map(|q| q.effective_points_centi()).sum();
+            assert_eq!(sum, 1000, "exact sum mismatch for count={count}");
+        }
+
+        // ByGroup draw across Part I and Part II
+        let by_group_cfg = SubExamConfig {
+            enabled: true,
+            mode: SubExamMode::ByGroup,
+            group_counts: vec![
+                crate::models::GroupCountRule { group_id: "PART_I".into(), count: 4 },
+                crate::models::GroupCountRule { group_id: "PART_II".into(), count: 2 },
+            ],
+            total_score: 10.0,
+            fixed_questions: true,
+            ..Default::default()
+        };
+        let (drawn_g, fixed_ids) = draw_sub_exam_questions(&pool, &by_group_cfg).expect("draw group");
+        assert_eq!(drawn_g.len(), 6);
+        assert_eq!(drawn_g.iter().filter(|q| q.effective_section() == ExamSection::PartI).count(), 4);
+        assert_eq!(drawn_g.iter().filter(|q| q.effective_section() == ExamSection::PartIi).count(), 2);
+        let sum_g: i64 = drawn_g.iter().map(|q| q.effective_points_centi()).sum();
+        assert_eq!(sum_g, 1000);
+        let ids = fixed_ids.expect("should return newly drawn fixed ids");
+
+        // Reusing fixed_question_ids yields identical set every time
+        let cfg_reuse = SubExamConfig { fixed_question_ids: ids.clone(), ..by_group_cfg };
+        let (drawn_2, none_new) = draw_sub_exam_questions(&pool, &cfg_reuse).expect("reuse fixed");
+        assert!(none_new.is_none());
+        let mut ids_a = ids;
+        let mut ids_b: Vec<String> = drawn_2.into_iter().map(|q| q.id).collect();
+        ids_a.sort();
+        ids_b.sort();
+        assert_eq!(ids_a, ids_b);
+    }
+
+    #[test]
+    fn shuffle_groups_by_set_keeps_essay_last() {
+        let mut qs = vec![];
+        for (id, sec, qt) in [
+            ("q1", ExamSection::PartI, QuestionType::McqSingle),
+            ("q2", ExamSection::PartIi, QuestionType::TrueFalseGroup),
+            ("q3", ExamSection::PartIii, QuestionType::ShortAnswer),
+            ("q4", ExamSection::PartIv, QuestionType::Essay),
+        ] {
+            let mut q = Question::mcq_simple(id.into(), id.into(), vec!["a".into(), "b".into()], 0, "".into(), "".into(), "easy".into(), None);
+            q.section = sec;
+            q.question_type = qt;
+            qs.push(q);
+        }
+        let exam = Exam {
+            id: "ex-set".into(),
+            title: "Set".into(),
+            description: String::new(),
+            subject: "Toán".into(),
+            grade: "12".into(),
+            creator_id: "u1".into(),
+            creator_name: "GV".into(),
+            class_id: None,
+            share_code: "SET123".into(),
+            duration_minutes: 45,
+            shuffle_questions: true,
+            shuffle_options: false,
+            require_login: false,
+            show_result_immediately: true,
+            ask_class_name: false,
+            max_attempts: 0,
+            is_published: true,
+            questions: qs.clone(),
+            schema_version: 2,
+            visibility: Visibility::LinkOnly,
+            exam_mode: ExamMode::Exam,
+            review_policy: ReviewPolicy::ImmediateFull,
+            leaderboard_mode: LeaderboardMode::BestAttempt,
+            leaderboard_public: true,
+            leaderboard_config: None,
+            sub_exam_config: Some(SubExamConfig {
+                shuffle_groups: ShuffleGroupsMode::BySet,
+                hide_group_titles: true,
+                restart_numbering_per_part: true,
+                ..Default::default()
+            }),
+            access_password_hash: None,
+            available_from: None,
+            available_to: None,
+            anti_cheat_config: AntiCheatConfig::default(),
+            shuffle_true_false_items: false,
+            scoring_rule: ScoringRule::default(),
+            matrix_id: None,
+            parent_exam_id: None,
+            sub_exam_code: None,
+            dynamic_matrix_enabled: false,
+            created_at: now_iso(),
+            updated_at: now_iso(),
+        };
+        for _ in 0..20 {
+            let snap = build_attempt_snapshot("att", &exam, &qs, None, None, 100);
+            assert_eq!(snap.section_order.last(), Some(&ExamSection::PartIv));
+            assert!(snap.hide_group_titles);
+            assert!(snap.restart_numbering_per_part);
+            assert_eq!(snap.total_score_centi, Some(snap.questions.iter().map(|q| q.points_centi).sum()));
+        }
     }
 }

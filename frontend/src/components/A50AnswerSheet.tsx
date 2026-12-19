@@ -8,6 +8,9 @@ interface A50AnswerSheetProps {
   answerState: AttemptAnswerState;
   flaggedMap: Record<string, boolean>;
   focusedIdx: number;
+  sectionOrder?: ExamSection[];
+  hideGroupTitles?: boolean;
+  restartNumberingPerPart?: boolean;
   onJump: (globalIdx: number) => void;
   onSubmit: () => void;
   submitting: boolean;
@@ -34,12 +37,19 @@ export function A50AnswerSheet({
   answerState,
   flaggedMap,
   focusedIdx,
+  sectionOrder,
+  hideGroupTitles = false,
+  restartNumberingPerPart = false,
   onJump,
   onSubmit,
   submitting,
 }: A50AnswerSheetProps) {
-  const sections: ExamSection[] = ['PART_I', 'PART_II', 'PART_III', 'PART_IV'];
-  const grouped = sections
+  const defaultSections: ExamSection[] = ['PART_I', 'PART_II', 'PART_III', 'PART_IV'];
+  const orderedSections: ExamSection[] = [...(sectionOrder && sectionOrder.length > 0 ? sectionOrder : defaultSections)];
+  for (const s of defaultSections) {
+    if (!orderedSections.includes(s)) orderedSections.push(s);
+  }
+  const grouped = orderedSections
     .map((sec) => ({
       section: sec,
       items: questions
@@ -49,6 +59,8 @@ export function A50AnswerSheet({
     .filter((g) => g.items.length > 0);
 
   const answeredCount = questions.filter((q) => isQuestionAnswered(q, answerState)).length;
+  const displayNumber = (localIdx: number, globalIdx: number) =>
+    restartNumberingPerPart ? localIdx + 1 : globalIdx + 1;
 
   return (
     <div className="space-y-4">
@@ -80,9 +92,11 @@ export function A50AnswerSheet({
       <div className="max-h-[55vh] space-y-4 overflow-y-auto pr-1">
         {grouped.map(({ section, items }) => (
           <div key={section} className="space-y-2 border-t border-zinc-200 pt-2.5 first:border-t-0 first:pt-0 dark:border-zinc-800">
-            <p className="text-[11px] font-semibold uppercase tracking-wide text-accent-700 dark:text-accent-300">
-              {SECTION_SHORT_LABELS[section]} ({items.length})
-            </p>
+            {!hideGroupTitles && (
+              <p className="text-[11px] font-semibold uppercase tracking-wide text-accent-700 dark:text-accent-300">
+                {SECTION_SHORT_LABELS[section]} ({items.length})
+              </p>
+            )}
 
             {section === 'PART_I' && (
               <div className="grid grid-cols-5 gap-1.5">
@@ -105,7 +119,7 @@ export function A50AnswerSheet({
                           : 'border-zinc-200 bg-white text-zinc-600 hover:border-zinc-400 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-400'
                       } ${idx === focusedIdx ? 'ring-2 ring-accent-500/70' : ''}`}
                     >
-                      <span>{localIdx + 1}{letter ? `:${letter}` : ''}</span>
+                      <span>{displayNumber(localIdx, idx)}{letter ? `:${letter}` : ''}</span>
                       {flagged && <Bookmark className="absolute -right-0.5 -top-0.5 h-2.5 w-2.5 fill-amber-500 text-amber-500" />}
                     </button>
                   );
@@ -133,7 +147,7 @@ export function A50AnswerSheet({
                       }`}
                     >
                       <div className="mb-1 flex items-center justify-between font-mono font-semibold">
-                        <span>Câu {localIdx + 1}</span>
+                        <span>Câu {displayNumber(localIdx, idx)}</span>
                         {flagged && <Bookmark className="h-3 w-3 fill-amber-500 text-amber-500" />}
                       </div>
                       <div className="grid grid-cols-4 gap-1 text-center font-mono text-[10px]">
@@ -180,7 +194,7 @@ export function A50AnswerSheet({
                           : 'border-zinc-200 bg-white text-zinc-600 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-400'
                       } ${idx === focusedIdx ? 'ring-2 ring-accent-500/70' : ''}`}
                     >
-                      {localIdx + 1}
+                      {displayNumber(localIdx, idx)}
                       {done && !flagged && <CheckCircle2 className="h-3 w-3" />}
                     </button>
                   );

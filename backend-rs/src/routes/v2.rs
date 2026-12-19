@@ -9,7 +9,7 @@ use crate::docx_parser::{
 };
 use crate::error::{AppError, AppResult};
 use crate::extract::{detect_magic_type, extract_document, DetectedFileType, MAX_UPLOAD_BYTES};
-use crate::leaderboard::{build_azota_leaderboard, AzotaLeaderboardResponse};
+use crate::leaderboard::{build_azota_leaderboard_v2, AzotaLeaderboardResponse};
 use crate::models::{
     now_iso, AnswerEntry, AttemptSnapshot, CheatLogEntry, CognitiveLevel, Exam, ExamAttempt,
     ExamMatrix, ExamMedia, ExamMode, ExamSection, GradedBy, GradingStatus, LeaderboardMode,
@@ -209,6 +209,17 @@ pub async fn resume_attempt(
         .ok_or_else(|| AppError::not_found("Không tìm thấy snapshot đề thi."))?;
 
     let started_questions: Vec<_> = snap.questions.iter().map(snapshot_q_to_started).collect();
+    let mut section_order = snap.section_order.clone();
+    if section_order.is_empty() {
+        for q in &snap.questions {
+            if !section_order.contains(&q.section) {
+                section_order.push(q.section);
+            }
+        }
+    }
+    let total_score_centi = snap
+        .total_score_centi
+        .unwrap_or_else(|| snap.questions.iter().map(|q| q.points_centi).sum());
     let now_ms = chrono::Utc::now().timestamp_millis();
     Ok(Json(json!({
         "attempt_id": attempt.attempt_id,
@@ -221,10 +232,15 @@ pub async fn resume_attempt(
         "exam_mode": snap.exam_mode,
         "review_policy": snap.review_policy,
         "sub_exam_code": snap.sub_exam_code,
+        "section_order": section_order,
+        "hide_group_titles": snap.hide_group_titles,
+        "restart_numbering_per_part": snap.restart_numbering_per_part,
+        "total_score_centi": total_score_centi,
         "anti_cheat_config": exam.anti_cheat_config,
         "questions": started_questions,
         "draft_answers": attempt.draft_answers,
         "draft_timings": attempt.draft_timings,
+        "draft_updated_at_ms": attempt.draft_updated_at_ms,
         "cheat_violation_count": attempt.cheat_violation_count,
     })))
 }
@@ -574,7 +590,8 @@ pub async fn get_public_leaderboard(
         .as_ref()
         .map(|u| can_manage_exam(&exam, u))
         .unwrap_or(false);
-    if !exam.leaderboard_public && !is_owner {
+    let mut lb_cfg = exam.effective_leaderboard_config();
+    if !lb_cfg.enabled && !is_owner {
         return Err(AppError::forbidden(
             "LEADERBOARD_PRIVATE",
             "Bảng xếp hạng của đề thi này đang được đặt ở chế độ riêng tư.",
@@ -589,11 +606,20 @@ pub async fn get_public_leaderboard(
         .try_collect::<Vec<_>>()
         .await?;
 
-    let mode = query.mode.unwrap_or(exam.leaderboard_mode);
+    if let Some(override_mode) = query.mode {
+        let primary = crate::models::LeaderboardCriterion::from_legacy_mode(override_mode);
+        let mut order = vec![primary];
+        for c in lb_cfg.priority_order {
+            if c != primary {
+                order.push(c);
+            }
+        }
+        lb_cfg.priority_order = order;
+    }
     let viewer_id = opt_auth.0.as_ref().map(|u| u.id.as_str());
-    Ok(Json(build_azota_leaderboard(
+    Ok(Json(build_azota_leaderboard_v2(
         &subs,
-        mode,
+        &lb_cfg,
         query.class.as_deref(),
         query.q.as_deref(),
         viewer_id,
@@ -1423,6 +1449,8 @@ pub async fn create_mistake_review_exam(
         review_policy: ReviewPolicy::ImmediateFull,
         leaderboard_mode: LeaderboardMode::BestAttempt,
         leaderboard_public: false,
+        leaderboard_config: None,
+        sub_exam_config: None,
         access_password_hash: None,
         available_from: None,
         available_to: None,

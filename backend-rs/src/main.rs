@@ -162,6 +162,7 @@ async fn main() {
                 .delete(routes::exams::delete_exam),
         )
         .route("/api/exams/{id}/duplicate", post(routes::exams::duplicate_exam))
+        .route("/api/exams/{id}/redraw-fixed-subexam", post(routes::exams::redraw_fixed_sub_exam))
         .route("/api/exams/{id}/leaderboard", get(routes::exams::get_leaderboard))
         .route("/api/exams/{id}/analytics", get(routes::exams::get_analytics))
         .route("/api/exams/{id}/export-csv", get(routes::exams::export_csv))

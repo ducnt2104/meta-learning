@@ -116,6 +116,10 @@ export function ExamRoomPage() {
   // Active attempt state
   const [attemptId, setAttemptId] = useState('');
   const [subExamCode, setSubExamCode] = useState<string | null>(null);
+  const [sectionOrder, setSectionOrder] = useState<ExamSection[]>(['PART_I', 'PART_II', 'PART_III', 'PART_IV']);
+  const [hideGroupTitles, setHideGroupTitles] = useState(false);
+  const [restartNumberingPerPart, setRestartNumberingPerPart] = useState(false);
+  const [totalScoreCenti, setTotalScoreCenti] = useState<number | null>(null);
   const [examMode, setExamMode] = useState<'EXAM' | 'PRACTICE'>('EXAM');
   const [questions, setQuestions] = useState<Question[]>([]);
   const [answerState, setAnswerState] = useState<AttemptAnswerState>(EMPTY_ANSWERS);
@@ -181,6 +185,14 @@ export function ExamRoomPage() {
             if (deltaMs > 0) {
               setAttemptId(resumed.attempt_id);
               setSubExamCode(resumed.sub_exam_code || null);
+              setSectionOrder(
+                resumed.section_order && resumed.section_order.length > 0
+                  ? resumed.section_order
+                  : ['PART_I', 'PART_II', 'PART_III', 'PART_IV']
+              );
+              setHideGroupTitles(Boolean(resumed.hide_group_titles));
+              setRestartNumberingPerPart(Boolean(resumed.restart_numbering_per_part));
+              setTotalScoreCenti(resumed.total_score_centi ?? null);
               setExamMode(resumed.exam_mode || 'EXAM');
               setQuestions(resumed.questions || []);
               setExpiresAtClientMs(Date.now() + deltaMs);
@@ -468,6 +480,14 @@ export function ExamRoomPage() {
       setAttemptId(res.attempt_id);
       sessionStorage.setItem(`ml_active_attempt_${normalizedCode}`, res.attempt_id);
       setSubExamCode(res.sub_exam_code || null);
+      setSectionOrder(
+        res.section_order && res.section_order.length > 0
+          ? res.section_order
+          : ['PART_I', 'PART_II', 'PART_III', 'PART_IV']
+      );
+      setHideGroupTitles(Boolean(res.hide_group_titles));
+      setRestartNumberingPerPart(Boolean(res.restart_numbering_per_part));
+      setTotalScoreCenti(res.total_score_centi ?? null);
       setExamMode(res.exam_mode || exam.exam_mode || 'EXAM');
       setQuestions(res.questions || []);
       setExpiresAtClientMs(Date.now() + Math.max(1000, serverDeltaMs));
@@ -609,6 +629,11 @@ export function ExamRoomPage() {
               </span>
               {exam.subject && <span className="badge-neutral">{exam.subject}</span>}
               <span className="badge-neutral">{exam.question_count} câu hỏi</span>
+              {exam.sub_exam_enabled && (
+                <span className="badge-accent">
+                  Đề con ngẫu nhiên · {exam.sub_exam_total_score ?? 10} điểm
+                </span>
+              )}
               <span className="badge-neutral">{exam.duration_minutes ?? 45} phút</span>
               <span className="badge-neutral">
                 {(exam.max_attempts ?? 0) === 0 ? 'Không giới hạn lượt' : `Tối đa ${exam.max_attempts} lượt`}
@@ -852,7 +877,13 @@ export function ExamRoomPage() {
   // ==================== TAKING EXAM (A50) ====================
   const answeredCount = questions.filter((q) => isQuestionAnswered(q, answerState)).length;
   const urgent = remainingSec <= 120;
-  const sections: ExamSection[] = ['PART_I', 'PART_II', 'PART_III', 'PART_IV'];
+  const defaultSections: ExamSection[] = ['PART_I', 'PART_II', 'PART_III', 'PART_IV'];
+  const sections: ExamSection[] = [...(sectionOrder.length > 0 ? sectionOrder : defaultSections)];
+  for (const s of defaultSections) {
+    if (!sections.includes(s)) sections.push(s);
+  }
+  const getDisplayNum = (localIdx: number, globalIdx: number) =>
+    restartNumberingPerPart ? localIdx + 1 : globalIdx + 1;
 
   const jumpToQuestion = (idx: number) => {
     setFocusedIdx(idx);
@@ -874,6 +905,11 @@ export function ExamRoomPage() {
               <span className="tabular-nums">
                 Đã làm: <strong>{answeredCount}/{questions.length}</strong>
               </span>
+              {totalScoreCenti !== null && totalScoreCenti > 0 && (
+                <span className="font-mono text-zinc-500">
+                  Tổng: <strong>{formatCenti(totalScoreCenti)}đ</strong>
+                </span>
+              )}
               {lastSavedAt && (
                 <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
                   <Save className="h-3 w-3" /> Đã lưu nháp
@@ -938,9 +974,11 @@ export function ExamRoomPage() {
               if (items.length === 0) return null;
               return (
                 <section key={sec} className="space-y-4">
-                  <div className="rounded-xl border border-accent-200 bg-accent-50/70 px-4 py-2.5 text-sm font-semibold text-accent-900 dark:border-accent-900/60 dark:bg-accent-950/35 dark:text-accent-200">
-                    {SECTION_LABELS[sec]} ({items.length} câu)
-                  </div>
+                  {!hideGroupTitles && (
+                    <div className="rounded-xl border border-accent-200 bg-accent-50/70 px-4 py-2.5 text-sm font-semibold text-accent-900 dark:border-accent-900/60 dark:bg-accent-950/35 dark:text-accent-200">
+                      {SECTION_LABELS[sec]} ({items.length} câu)
+                    </div>
+                  )}
 
                   {items.map(({ q, idx }, localIdx) => {
                     const qt = q.question_type || 'MCQ_SINGLE';
@@ -955,7 +993,7 @@ export function ExamRoomPage() {
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex items-center gap-2">
                             <span className="inline-flex h-6 items-center rounded-md bg-zinc-900 px-2 font-mono text-xs font-semibold text-white dark:bg-zinc-100 dark:text-zinc-900">
-                              Câu {localIdx + 1}
+                              Câu {getDisplayNum(localIdx, idx)}
                             </span>
                             {q.points_centi && (
                               <span className="font-mono text-[11px] text-zinc-500">
@@ -1233,6 +1271,9 @@ export function ExamRoomPage() {
                 answerState={answerState}
                 flaggedMap={flaggedMap}
                 focusedIdx={focusedIdx}
+                sectionOrder={sections}
+                hideGroupTitles={hideGroupTitles}
+                restartNumberingPerPart={restartNumberingPerPart}
                 onJump={jumpToQuestion}
                 onSubmit={() => setConfirmSubmitOpen(true)}
                 submitting={submitting}
@@ -1256,6 +1297,9 @@ export function ExamRoomPage() {
                 answerState={answerState}
                 flaggedMap={flaggedMap}
                 focusedIdx={focusedIdx}
+                sectionOrder={sections}
+                hideGroupTitles={hideGroupTitles}
+                restartNumberingPerPart={restartNumberingPerPart}
                 onJump={jumpToQuestion}
                 onSubmit={() => {
                   setSheetOpen(false);

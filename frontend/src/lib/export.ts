@@ -19,12 +19,26 @@ function escapeCsvCell(value: unknown): string {
 }
 
 export function exportAnalyticsToCsv(analytics: ExamAnalytics, filenameBase = 'ket-qua-thi'): void {
-  const header = ['Hạng', 'Họ tên', 'Lớp', 'Điểm', 'Thời gian (giây)', 'Số lần chuyển tab', 'Thời gian nộp'];
+  const header = [
+    'Hạng',
+    'Họ tên',
+    'Lớp',
+    'Điểm ưu tiên',
+    'Cao nhất',
+    'Đầu tiên',
+    'Gần nhất',
+    'Thời gian (giây)',
+    'Số lần chuyển tab',
+    'Thời gian nộp',
+  ];
   const rows = analytics.leaderboard.map((row) => [
     row.rank,
     row.name,
     row.class_name || '',
     row.score,
+    row.highest_score ?? row.score,
+    row.first_score ?? row.score,
+    row.latest_score ?? row.score,
     row.time_spent_seconds,
     row.tab_switch_count,
     row.submitted_at || '',
@@ -41,7 +55,10 @@ export function exportAnalyticsToXlsx(analytics: ExamAnalytics, filenameBase = '
     Hạng: row.rank,
     'Họ tên': sanitizeSpreadsheetCell(row.name),
     Lớp: sanitizeSpreadsheetCell(row.class_name || ''),
-    Điểm: row.score,
+    'Điểm ưu tiên': row.score,
+    'Cao nhất': row.highest_score ?? row.score,
+    'Đầu tiên': row.first_score ?? row.score,
+    'Gần nhất': row.latest_score ?? row.score,
     'Thời gian (giây)': row.time_spent_seconds,
     'Chuyển tab': row.tab_switch_count,
     'Nộp lúc': sanitizeSpreadsheetCell(row.submitted_at || ''),

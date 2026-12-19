@@ -7,16 +7,19 @@ use crate::auth::{extract_guest_header, generate_short_code, AuthUser, OptionalA
 use crate::error::{AppError, AppResult};
 use crate::extract::{extract_document, parse_exam_text_regex, MAX_UPLOAD_BYTES};
 use crate::gemini::{strip_json_fences, wrap_untrusted_input, SYS_PROMPT_EXAM_GEN, SYS_PROMPT_EXPLAIN};
-use crate::leaderboard::build_azota_leaderboard;
-use crate::matrix::{build_attempt_snapshot, sample_questions_by_matrix};
+use crate::leaderboard::build_azota_leaderboard_v2;
+use crate::matrix::{
+    build_attempt_snapshot, draw_fresh_sub_exam_questions, draw_sub_exam_questions,
+    parse_group_id, sample_questions_by_matrix, validate_sub_exam_config,
+};
 use crate::models::{
     default_duration, default_max_attempts, default_true, now_iso, AnswerEntry, AntiCheatConfig,
     AttemptSnapshot, Exam, ExamAttempt, ExamMatrix, ExamMode, ExamSection, InteractiveGraphSpec,
-    LeaderboardMode, PublicQuestion, PublicTrueFalseSubItem, Question, QuestionBankItem,
-    QuestionTiming, QuestionType, ReviewPolicy, Role, ScoringRule, SectionScoreSummary,
-    Submission, SubmissionDetail, Visibility,
+    LeaderboardConfig, LeaderboardMode, PublicQuestion, PublicTrueFalseSubItem, Question,
+    QuestionBankItem, QuestionTiming, QuestionType, ReviewPolicy, Role, ScoringRule,
+    SectionScoreSummary, SubExamConfig, SubExamMode, Submission, SubmissionDetail, Visibility,
 };
-use crate::scoring::{build_cognitive_and_topic_breakdown, grade_snapshot};
+use crate::scoring::{build_cognitive_and_topic_breakdown, centi_to_points, grade_snapshot};
 use crate::state::AppState;
 use crate::worker::BgJob;
 use axum::body::to_bytes;
@@ -80,6 +83,10 @@ pub struct CreateExamRequest {
     #[serde(default)]
     pub leaderboard_public: Option<bool>,
     #[serde(default)]
+    pub leaderboard_config: Option<LeaderboardConfig>,
+    #[serde(default)]
+    pub sub_exam_config: Option<SubExamConfig>,
+    #[serde(default)]
     pub access_password: Option<String>,
     #[serde(default)]
     pub available_from: Option<String>,
@@ -118,6 +125,8 @@ pub struct UpdateExamRequest {
     pub review_policy: Option<ReviewPolicy>,
     pub leaderboard_mode: Option<LeaderboardMode>,
     pub leaderboard_public: Option<bool>,
+    pub leaderboard_config: Option<LeaderboardConfig>,
+    pub sub_exam_config: Option<SubExamConfig>,
     /// Pass empty string `""` to clear password; non-empty string updates hash; None leaves unchanged.
     pub access_password: Option<String>,
     pub available_from: Option<String>,
@@ -186,6 +195,10 @@ pub struct PublicExamMeta {
     pub review_policy: ReviewPolicy,
     pub leaderboard_mode: LeaderboardMode,
     pub leaderboard_public: bool,
+    pub leaderboard_config: LeaderboardConfig,
+    pub sub_exam_enabled: bool,
+    pub sub_exam_question_count: usize,
+    pub sub_exam_total_score: Option<f64>,
     pub has_password: bool,
     pub available_from: Option<String>,
     pub available_to: Option<String>,
@@ -245,6 +258,10 @@ pub struct StartExamResponse {
     pub exam_mode: ExamMode,
     pub review_policy: ReviewPolicy,
     pub sub_exam_code: Option<String>,
+    pub section_order: Vec<ExamSection>,
+    pub hide_group_titles: bool,
+    pub restart_numbering_per_part: bool,
+    pub total_score_centi: Option<i64>,
     pub anti_cheat_config: AntiCheatConfig,
     pub questions: Vec<StartedQuestion>,
 }
@@ -345,6 +362,37 @@ pub async fn create_exam(
     }
     let questions = sanitize_questions(req.questions)?;
 
+    // Resolve leaderboard_config cleanly (supports both legacy fields & v2.6 priority order)
+    let lb_cfg = match req.leaderboard_config {
+        Some(cfg) => cfg.normalized(),
+        None => LeaderboardConfig::from_legacy(
+            req.leaderboard_mode.unwrap_or(LeaderboardMode::BestAttempt),
+            req.leaderboard_public.unwrap_or(true),
+        ),
+    };
+    let legacy_lb_mode = lb_cfg.primary_as_legacy_mode();
+    let legacy_lb_public = lb_cfg.enabled;
+
+    // Validate & optionally initialize fixed sub-exam IDs
+    let mut sub_cfg = req.sub_exam_config.unwrap_or_default();
+    if sub_cfg.enabled {
+        validate_sub_exam_config(&questions, &sub_cfg)?;
+        if sub_cfg.fixed_questions {
+            let valid_existing: Vec<String> = sub_cfg
+                .fixed_question_ids
+                .iter()
+                .filter(|id| questions.iter().any(|q| &q.id == *id))
+                .cloned()
+                .collect();
+            if valid_existing.is_empty() {
+                let drawn = draw_fresh_sub_exam_questions(&questions, &sub_cfg)?;
+                sub_cfg.fixed_question_ids = drawn.into_iter().map(|q| q.id).collect();
+            } else {
+                sub_cfg.fixed_question_ids = valid_existing;
+            }
+        }
+    }
+
     let access_password_hash = match req.access_password.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(pw) => Some(hash_exam_password(pw)?),
         None => None,
@@ -383,8 +431,10 @@ pub async fn create_exam(
         visibility: req.visibility.unwrap_or(Visibility::LinkOnly),
         exam_mode: req.exam_mode.unwrap_or(ExamMode::Exam),
         review_policy,
-        leaderboard_mode: req.leaderboard_mode.unwrap_or(LeaderboardMode::BestAttempt),
-        leaderboard_public: req.leaderboard_public.unwrap_or(true),
+        leaderboard_mode: legacy_lb_mode,
+        leaderboard_public: legacy_lb_public,
+        leaderboard_config: Some(lb_cfg),
+        sub_exam_config: Some(sub_cfg),
         access_password_hash,
         available_from: req.available_from.filter(|s| !s.trim().is_empty()),
         available_to: req.available_to.filter(|s| !s.trim().is_empty()),
@@ -610,7 +660,7 @@ pub async fn update_exam(
     Json(req): Json<UpdateExamRequest>,
 ) -> AppResult<Json<Exam>> {
     let db = state.db.get().await?;
-    let _existing = find_owned_exam(&db, &id, &auth).await?;
+    let existing = find_owned_exam(&db, &id, &auth).await?;
     let col = db.collection::<Exam>("exams");
 
     let mut set_doc = doc! { "updated_at": now_iso() };
@@ -675,13 +725,37 @@ pub async fn update_exam(
             set_doc.insert("review_policy", b);
         }
     }
-    if let Some(v) = req.leaderboard_mode {
-        if let Ok(b) = mongodb::bson::to_bson(&v) {
+    if let Some(cfg) = req.leaderboard_config {
+        let norm = cfg.normalized();
+        if let Ok(b) = mongodb::bson::to_bson(&norm) {
+            set_doc.insert("leaderboard_config", b);
+        }
+        if let Ok(b) = mongodb::bson::to_bson(&norm.primary_as_legacy_mode()) {
             set_doc.insert("leaderboard_mode", b);
         }
-    }
-    if let Some(v) = req.leaderboard_public {
-        set_doc.insert("leaderboard_public", v);
+        set_doc.insert("leaderboard_public", norm.enabled);
+    } else if req.leaderboard_mode.is_some() || req.leaderboard_public.is_some() {
+        let next_mode = req.leaderboard_mode.unwrap_or(existing.leaderboard_mode);
+        let next_public = req.leaderboard_public.unwrap_or(existing.leaderboard_public);
+        if let Ok(b) = mongodb::bson::to_bson(&next_mode) {
+            set_doc.insert("leaderboard_mode", b);
+        }
+        set_doc.insert("leaderboard_public", next_public);
+        let mut synced = existing.effective_leaderboard_config();
+        synced.enabled = next_public;
+        if req.leaderboard_mode.is_some() {
+            let primary = crate::models::LeaderboardCriterion::from_legacy_mode(next_mode);
+            let mut order = vec![primary];
+            for c in synced.priority_order {
+                if c != primary {
+                    order.push(c);
+                }
+            }
+            synced.priority_order = order;
+        }
+        if let Ok(b) = mongodb::bson::to_bson(&synced.normalized()) {
+            set_doc.insert("leaderboard_config", b);
+        }
     }
     if let Some(pw) = req.access_password {
         if pw.trim().is_empty() {
@@ -727,8 +801,46 @@ pub async fn update_exam(
     if let Some(v) = req.dynamic_matrix_enabled {
         set_doc.insert("dynamic_matrix_enabled", v);
     }
-    if let Some(qs) = req.questions {
-        let sanitized = sanitize_questions(qs)?;
+    let sanitized_questions_opt = if let Some(qs) = req.questions {
+        Some(sanitize_questions(qs)?)
+    } else {
+        None
+    };
+
+    if req.sub_exam_config.is_some() || sanitized_questions_opt.is_some() {
+        let effective_qs = sanitized_questions_opt
+            .as_deref()
+            .unwrap_or(&existing.questions);
+        let mut sub_cfg = req
+            .sub_exam_config
+            .unwrap_or_else(|| existing.effective_sub_exam_config());
+        if sub_cfg.enabled {
+            validate_sub_exam_config(effective_qs, &sub_cfg)?;
+            if sub_cfg.fixed_questions {
+                let valid_existing: Vec<String> = sub_cfg
+                    .fixed_question_ids
+                    .iter()
+                    .filter(|qid| effective_qs.iter().any(|q| &q.id == *qid))
+                    .cloned()
+                    .collect();
+                let target_len = match sub_cfg.mode {
+                    SubExamMode::Total => sub_cfg.question_count,
+                    SubExamMode::ByGroup => sub_cfg.group_counts.iter().map(|g| g.count).sum(),
+                };
+                if valid_existing.is_empty() || valid_existing.len() != target_len {
+                    let drawn = draw_fresh_sub_exam_questions(effective_qs, &sub_cfg)?;
+                    sub_cfg.fixed_question_ids = drawn.into_iter().map(|q| q.id).collect();
+                } else {
+                    sub_cfg.fixed_question_ids = valid_existing;
+                }
+            }
+        }
+        if let Ok(b) = mongodb::bson::to_bson(&sub_cfg) {
+            set_doc.insert("sub_exam_config", b);
+        }
+    }
+
+    if let Some(sanitized) = sanitized_questions_opt {
         let bson_qs = mongodb::bson::to_bson(&sanitized)
             .map_err(|_| AppError::internal("Không thể mã hóa danh sách câu hỏi."))?;
         set_doc.insert("questions", bson_qs);
@@ -741,6 +853,54 @@ pub async fn update_exam(
         .ok_or_else(|| AppError::not_found("Không tìm thấy đề thi."))?;
     state.cache.invalidate_exam(&updated.share_code, &updated.id).await;
     Ok(Json(updated))
+}
+
+/// Owner/Admin action: draw a brand-new fixed question subset for `sub_exam_config`.
+pub async fn redraw_fixed_sub_exam(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> AppResult<Json<serde_json::Value>> {
+    let db = state.db.get().await?;
+    let exam = find_owned_exam(&db, &id, &auth).await?;
+    let mut sub_cfg = exam.effective_sub_exam_config();
+    if !sub_cfg.enabled {
+        return Err(AppError::bad_request(
+            "Vui lòng bật Tạo đề con trước khi rút lại bộ câu cố định.",
+        ));
+    }
+    let drawn = draw_fresh_sub_exam_questions(&exam.questions, &sub_cfg)?;
+    let mut section_breakdown: HashMap<String, usize> = HashMap::new();
+    for q in &drawn {
+        let key = match q.effective_section() {
+            ExamSection::PartI => "PART_I",
+            ExamSection::PartIi => "PART_II",
+            ExamSection::PartIii => "PART_III",
+            ExamSection::PartIv => "PART_IV",
+        };
+        *section_breakdown.entry(key.to_string()).or_insert(0) += 1;
+    }
+    let fixed_ids: Vec<String> = drawn.iter().map(|q| q.id.clone()).collect();
+    sub_cfg.fixed_questions = true;
+    sub_cfg.fixed_question_ids = fixed_ids.clone();
+
+    let bson_cfg = mongodb::bson::to_bson(&sub_cfg)
+        .map_err(|_| AppError::internal("Không thể mã hóa cấu hình đề con."))?;
+    db.collection::<Exam>("exams")
+        .update_one(
+            doc! { "id": &exam.id },
+            doc! { "$set": { "sub_exam_config": bson_cfg, "updated_at": now_iso() } },
+        )
+        .await?;
+    state.cache.invalidate_exam(&exam.share_code, &exam.id).await;
+
+    Ok(Json(json!({
+        "ok": true,
+        "fixed_question_ids": fixed_ids,
+        "count": drawn.len(),
+        "total_score": sub_cfg.total_score,
+        "section_breakdown": section_breakdown,
+    })))
 }
 
 pub async fn delete_exam(
@@ -865,6 +1025,23 @@ pub fn exam_to_public_meta(exam: Exam) -> PublicExamMeta {
             .collect()
     };
 
+    let lb_cfg = exam.effective_leaderboard_config();
+    let sub_cfg = exam.effective_sub_exam_config();
+    let effective_q_count = if sub_cfg.enabled {
+        match sub_cfg.mode {
+            SubExamMode::Total => sub_cfg.question_count.min(exam.questions.len()),
+            SubExamMode::ByGroup => sub_cfg
+                .group_counts
+                .iter()
+                .filter(|g| parse_group_id(&g.group_id).is_some())
+                .map(|g| g.count)
+                .sum::<usize>()
+                .min(exam.questions.len()),
+        }
+    } else {
+        exam.questions.len()
+    };
+
     PublicExamMeta {
         id: exam.id,
         title: exam.title,
@@ -881,14 +1058,18 @@ pub fn exam_to_public_meta(exam: Exam) -> PublicExamMeta {
         ask_class_name: exam.ask_class_name,
         max_attempts: exam.max_attempts,
         is_published: exam.is_published,
-        question_count: exam.questions.len(),
+        question_count: effective_q_count,
         questions,
         schema_version: exam.schema_version,
         visibility: exam.visibility,
         exam_mode: exam.exam_mode,
         review_policy: exam.review_policy,
-        leaderboard_mode: exam.leaderboard_mode,
-        leaderboard_public: exam.leaderboard_public,
+        leaderboard_mode: lb_cfg.primary_as_legacy_mode(),
+        leaderboard_public: lb_cfg.enabled,
+        leaderboard_config: lb_cfg,
+        sub_exam_enabled: sub_cfg.enabled,
+        sub_exam_question_count: effective_q_count,
+        sub_exam_total_score: if sub_cfg.enabled { Some(sub_cfg.total_score) } else { None },
         has_password,
         available_from: exam.available_from,
         available_to: exam.available_to,
@@ -1075,8 +1256,9 @@ pub async fn start_exam_inner(
     };
     check_max_attempts(exam.max_attempts, prior_attempts)?;
 
-    // Resolve question pool: Dynamic Matrix OR static sub-exam OR exam.questions
+    // Resolve question pool: Dynamic Matrix OR Azota Sub-Exam OR full parent exam
     let mut sub_exam_code = exam.sub_exam_code.clone();
+    let sub_cfg = exam.effective_sub_exam_config();
     let pool_questions: Vec<Question> = if exam.dynamic_matrix_enabled {
         if let Some(ref matrix_id) = exam.matrix_id {
             if let Some(matrix) = db
@@ -1102,6 +1284,23 @@ pub async fn start_exam_inner(
         } else {
             exam.questions.clone()
         }
+    } else if sub_cfg.enabled {
+        let (drawn, newly_fixed_ids) = draw_sub_exam_questions(&exam.questions, &sub_cfg)?;
+        if let Some(new_ids) = newly_fixed_ids {
+            // Atomically persist newly drawn fixed IDs only if still empty
+            let _ = db
+                .collection::<Exam>("exams")
+                .update_one(
+                    doc! { "id": &exam.id, "sub_exam_config.fixed_question_ids": [] },
+                    doc! { "$set": { "sub_exam_config.fixed_question_ids": &new_ids, "updated_at": now_iso() } },
+                )
+                .await;
+            state.cache.invalidate_exam(&exam.share_code, &exam.id).await;
+        }
+        if sub_exam_code.is_none() {
+            sub_exam_code = Some(format!("SUB-{}", generate_short_code(4)));
+        }
+        drawn
     } else {
         exam.questions.clone()
     };
@@ -1174,6 +1373,10 @@ pub async fn start_exam_inner(
         exam_mode: exam.exam_mode,
         review_policy: exam.review_policy,
         sub_exam_code,
+        section_order: snapshot.section_order,
+        hide_group_titles: snapshot.hide_group_titles,
+        restart_numbering_per_part: snapshot.restart_numbering_per_part,
+        total_score_centi: snapshot.total_score_centi,
         anti_cheat_config: exam.anti_cheat_config,
         questions: started_questions,
     }))
@@ -1388,6 +1591,8 @@ pub async fn submit_public_exam(
         exam_mode: snapshot.exam_mode,
         sub_exam_code: snapshot.sub_exam_code.clone(),
         snapshot_id: Some(attempt.attempt_id.clone()),
+        question_ids: snapshot.questions.iter().map(|q| q.id.clone()).collect(),
+        total_score_snapshot: Some(centi_to_points(graded.max_score_centi)),
         section_scores: graded.section_scores.clone(),
         question_results: graded.details.clone(),
         cheat_logs,
@@ -1540,7 +1745,13 @@ pub async fn get_leaderboard(
         .await?
         .try_collect::<Vec<_>>()
         .await?;
-    let lb = build_azota_leaderboard(&subs, exam.leaderboard_mode, None, None, Some(&auth.user.id));
+    let lb = build_azota_leaderboard_v2(
+        &subs,
+        &exam.effective_leaderboard_config(),
+        None,
+        None,
+        Some(&auth.user.id),
+    );
 
     Ok((
         StatusCode::OK,
@@ -1565,7 +1776,8 @@ pub async fn get_analytics(
         .try_collect::<Vec<_>>()
         .await?;
     let analytics = compute_analytics(&exam.questions, &subs);
-    let azota_lb = build_azota_leaderboard(&subs, exam.leaderboard_mode, None, None, Some(&auth.user.id));
+    let lb_cfg = exam.effective_leaderboard_config();
+    let azota_lb = build_azota_leaderboard_v2(&subs, &lb_cfg, None, None, Some(&auth.user.id));
     let all_details: Vec<SubmissionDetail> = subs.iter().flat_map(|s| s.question_results.clone()).collect();
     let (cognitive_breakdown, topic_breakdown) = build_cognitive_and_topic_breakdown(&all_details);
     let cheat_logs = db
@@ -1582,7 +1794,9 @@ pub async fn get_analytics(
         "exam_id": exam.id,
         "title": exam.title,
         "share_code": exam.share_code,
-        "leaderboard_mode": exam.leaderboard_mode,
+        "leaderboard_mode": lb_cfg.primary_as_legacy_mode(),
+        "leaderboard_config": lb_cfg,
+        "sub_exam_config": exam.sub_exam_config,
         "total_submissions": analytics.total_submissions,
         "mean": analytics.mean,
         "median": analytics.median,
@@ -1612,7 +1826,13 @@ pub async fn export_csv(
         .await?
         .try_collect::<Vec<_>>()
         .await?;
-    let azota_lb = build_azota_leaderboard(&subs, exam.leaderboard_mode, None, None, Some(&auth.user.id));
+    let azota_lb = build_azota_leaderboard_v2(
+        &subs,
+        &exam.effective_leaderboard_config(),
+        None,
+        None,
+        Some(&auth.user.id),
+    );
     let leaderboard: Vec<crate::analytics::LeaderboardEntry> = azota_lb
         .entries
         .into_iter()
@@ -2117,6 +2337,8 @@ mod tests {
             review_policy: ReviewPolicy::ImmediateFull,
             leaderboard_mode: LeaderboardMode::BestAttempt,
             leaderboard_public: true,
+            leaderboard_config: None,
+            sub_exam_config: None,
             access_password_hash: Some("$argon2id$v=19$m=19456,t=2,p=1$SUPER_SECRET_HASH".into()),
             available_from: None,
             available_to: None,
@@ -2202,11 +2424,37 @@ mod tests {
             exam_mode: exam.exam_mode,
             review_policy: exam.review_policy,
             sub_exam_code: Some("101".into()),
+            section_order: snap.section_order,
+            hide_group_titles: snap.hide_group_titles,
+            restart_numbering_per_part: snap.restart_numbering_per_part,
+            total_score_centi: snap.total_score_centi,
             anti_cheat_config: exam.anti_cheat_config,
             questions: started_qs,
         };
         let json_str = serde_json::to_string(&resp).expect("serialize start resp");
         assert_no_secret_keys_or_values(&json_str);
+    }
+
+    #[test]
+    fn public_exam_meta_never_leaks_fixed_question_ids() {
+        let mut exam = rich_exam_with_secrets();
+        exam.access_password_hash = None;
+        exam.sub_exam_config = Some(SubExamConfig {
+            enabled: true,
+            mode: SubExamMode::Total,
+            question_count: 2,
+            total_score: 10.0,
+            fixed_questions: true,
+            fixed_question_ids: vec!["SECRET_FIXED_QID_XYZ".into()],
+            ..Default::default()
+        });
+        let meta = exam_to_public_meta(exam);
+        assert!(meta.sub_exam_enabled);
+        assert_eq!(meta.sub_exam_question_count, 2);
+        assert_eq!(meta.sub_exam_total_score, Some(10.0));
+        let json_str = serde_json::to_string(&meta).expect("serialize");
+        assert!(!json_str.contains("fixed_question_ids"));
+        assert!(!json_str.contains("SECRET_FIXED_QID_XYZ"));
     }
 
     #[test]

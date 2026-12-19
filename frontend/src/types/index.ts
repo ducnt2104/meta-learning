@@ -10,12 +10,14 @@ import type {
   GradingStatus,
   GradedBy,
   InteractiveGraphSpec,
+  LeaderboardConfig,
   LeaderboardMode,
   QuestionType,
   ReviewPolicy,
   RubricCriterion,
   ScoringRule,
   SectionScoreSummary,
+  SubExamConfig,
   TrueFalseSubItem,
   Visibility,
 } from './v2';
@@ -201,6 +203,8 @@ export interface Exam {
   review_policy?: ReviewPolicy;
   leaderboard_mode?: LeaderboardMode;
   leaderboard_public?: boolean;
+  leaderboard_config?: LeaderboardConfig | null;
+  sub_exam_config?: SubExamConfig | null;
   available_from?: string | null;
   available_to?: string | null;
   anti_cheat_config?: AntiCheatConfig;
@@ -238,6 +242,10 @@ export interface PublicExamResponse {
   review_policy?: ReviewPolicy;
   leaderboard_mode?: LeaderboardMode;
   leaderboard_public?: boolean;
+  leaderboard_config?: LeaderboardConfig;
+  sub_exam_enabled?: boolean;
+  sub_exam_question_count?: number;
+  sub_exam_total_score?: number | null;
   has_password?: boolean;
   available_from?: string | null;
   available_to?: string | null;
@@ -261,6 +269,10 @@ export interface ExamStartResponse {
   exam_mode?: ExamMode;
   review_policy?: ReviewPolicy;
   sub_exam_code?: string | null;
+  section_order?: ExamSection[];
+  hide_group_titles?: boolean;
+  restart_numbering_per_part?: boolean;
+  total_score_centi?: number | null;
   anti_cheat_config?: AntiCheatConfig;
   questions: Question[];
   question_order?: string[];
@@ -347,6 +359,10 @@ export interface LeaderboardEntry {
   tab_switch_count: number;
   rank: number;
   submitted_at?: string;
+  highest_score?: number;
+  first_score?: number;
+  latest_score?: number;
+  attempt_count?: number;
 }
 
 export interface HistogramBin {
@@ -370,6 +386,8 @@ export interface ExamAnalytics {
   exam_title?: string;
   share_code?: string;
   leaderboard_mode?: LeaderboardMode;
+  leaderboard_config?: LeaderboardConfig;
+  sub_exam_config?: SubExamConfig | null;
   total_submissions: number;
   mean: number;
   median: number;

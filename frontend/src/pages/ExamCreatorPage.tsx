@@ -1,15 +1,20 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
+  ArrowDown,
   ArrowLeft,
+  ArrowUp,
   Cpu,
   Edit3,
   FileUp,
+  Layers,
   Lock,
   Plus,
+  RefreshCw,
   Save,
   ShieldAlert,
   Sparkles,
+  Trophy,
   Upload,
 } from 'lucide-react';
 import { Layout } from '@/components/Layout';
@@ -26,18 +31,31 @@ import type { Difficulty, Exam, Question, QuestionType } from '@/types';
 import type {
   AntiCheatConfig,
   ExamMode,
+  ExamSection,
   ImportPreviewResult,
-  LeaderboardMode,
+  LeaderboardConfig,
+  LeaderboardCriterion,
+  LeaderboardTieBreaker,
   QuestionBank,
   ReviewPolicy,
   ScoringRule,
+  ShuffleGroupsMode,
+  SubExamConfig,
   Visibility,
 } from '@/types/v2';
 import {
+  criterionToLegacyMode,
   DEFAULT_ANTI_CHEAT,
+  DEFAULT_LEADERBOARD_CONFIG,
   DEFAULT_SCORING_RULE,
-  LEADERBOARD_MODE_LABELS,
+  DEFAULT_SUB_EXAM_CONFIG,
+  LEADERBOARD_CRITERION_LABELS,
+  LEADERBOARD_TIE_BREAKER_LABELS,
+  legacyModeToLeaderboardConfig,
+  normalizePriorityOrder,
   REVIEW_POLICY_LABELS,
+  SECTION_SHORT_LABELS,
+  SHUFFLE_GROUPS_LABELS,
   VISIBILITY_LABELS,
 } from '@/types/v2';
 
@@ -69,8 +87,9 @@ export function ExamCreatorPage() {
   const [visibility, setVisibility] = useState<Visibility>('LINK_ONLY');
   const [examMode, setExamMode] = useState<ExamMode>('EXAM');
   const [reviewPolicy, setReviewPolicy] = useState<ReviewPolicy>('IMMEDIATE_FULL');
-  const [leaderboardMode, setLeaderboardMode] = useState<LeaderboardMode>('BEST_ATTEMPT');
-  const [leaderboardPublic, setLeaderboardPublic] = useState(true);
+  const [leaderboardConfig, setLeaderboardConfig] = useState<LeaderboardConfig>(DEFAULT_LEADERBOARD_CONFIG);
+  const [subExamConfig, setSubExamConfig] = useState<SubExamConfig>(DEFAULT_SUB_EXAM_CONFIG);
+  const [redrawingFixed, setRedrawingFixed] = useState(false);
   const [accessPassword, setAccessPassword] = useState('');
   const [availableFrom, setAvailableFrom] = useState('');
   const [availableTo, setAvailableTo] = useState('');
@@ -120,8 +139,25 @@ export function ExamCreatorPage() {
         setVisibility(res.visibility || 'LINK_ONLY');
         setExamMode(res.exam_mode || 'EXAM');
         setReviewPolicy(res.review_policy || (res.show_result_immediately === false ? 'SCORE_ONLY' : 'IMMEDIATE_FULL'));
-        setLeaderboardMode(res.leaderboard_mode || 'BEST_ATTEMPT');
-        setLeaderboardPublic(res.leaderboard_public ?? true);
+        if (res.leaderboard_config?.priority_order?.length) {
+          setLeaderboardConfig({
+            enabled: res.leaderboard_config.enabled ?? res.leaderboard_public ?? true,
+            priority_order: normalizePriorityOrder(res.leaderboard_config.priority_order),
+            tie_breaker: res.leaderboard_config.tie_breaker || 'duration_asc',
+          });
+        } else {
+          setLeaderboardConfig(
+            legacyModeToLeaderboardConfig(res.leaderboard_mode, res.leaderboard_public ?? true)
+          );
+        }
+        if (res.sub_exam_config) {
+          setSubExamConfig({
+            ...DEFAULT_SUB_EXAM_CONFIG,
+            ...res.sub_exam_config,
+            group_counts: res.sub_exam_config.group_counts || [],
+            fixed_question_ids: res.sub_exam_config.fixed_question_ids || [],
+          });
+        }
         setAvailableFrom(res.available_from ? res.available_from.slice(0, 16) : '');
         setAvailableTo(res.available_to ? res.available_to.slice(0, 16) : '');
         if (res.anti_cheat_config) setAntiCheat(res.anti_cheat_config);
@@ -292,6 +328,62 @@ export function ExamCreatorPage() {
     toast.success(`Đã lưu ${edited.length} câu hỏi vào Ngân hàng!`);
   };
 
+  const movePriority = (idx: number, delta: -1 | 1) => {
+    setLeaderboardConfig((prev) => {
+      const nextOrder = [...normalizePriorityOrder(prev.priority_order)];
+      const target = idx + delta;
+      if (target < 0 || target >= nextOrder.length) return prev;
+      [nextOrder[idx], nextOrder[target]] = [nextOrder[target], nextOrder[idx]];
+      return { ...prev, priority_order: nextOrder };
+    });
+  };
+
+  const sectionCounts: Record<ExamSection, number> = {
+    PART_I: questions.filter((q) => (q.section || 'PART_I') === 'PART_I').length,
+    PART_II: questions.filter((q) => q.section === 'PART_II').length,
+    PART_III: questions.filter((q) => q.section === 'PART_III').length,
+    PART_IV: questions.filter((q) => q.section === 'PART_IV').length,
+  };
+
+  const getGroupCount = (sec: ExamSection) =>
+    subExamConfig.group_counts.find((g) => g.group_id === sec)?.count ?? 0;
+
+  const setGroupCount = (sec: ExamSection, count: number) => {
+    const clean = Math.max(0, Math.floor(count || 0));
+    setSubExamConfig((prev) => {
+      const rest = prev.group_counts.filter((g) => g.group_id !== sec);
+      return {
+        ...prev,
+        group_counts: [...rest, { group_id: sec, count: clean }],
+      };
+    });
+  };
+
+  const handleRedrawFixed = async () => {
+    if (!isEditing || !id) {
+      setSubExamConfig((prev) => ({ ...prev, fixed_questions: true, fixed_question_ids: [] }));
+      toast.info('Bộ câu hỏi cố định mới sẽ được rút tự động ngay khi bạn bấm Xuất bản.');
+      return;
+    }
+    setRedrawingFixed(true);
+    try {
+      const res = await api.post<{ fixed_question_ids: string[]; count: number }>(
+        `/api/exams/${id}/redraw-fixed-subexam`,
+        {}
+      );
+      setSubExamConfig((prev) => ({
+        ...prev,
+        fixed_questions: true,
+        fixed_question_ids: res.fixed_question_ids || [],
+      }));
+      toast.success(`Đã rút lại bộ đề con cố định mới (${res.count} câu)!`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Không rút lại được bộ câu cố định.');
+    } finally {
+      setRedrawingFixed(false);
+    }
+  };
+
   const handleSaveExam = async () => {
     if (!title.trim()) {
       toast.warning('Vui lòng nhập tiêu đề đề thi.');
@@ -301,8 +393,38 @@ export function ExamCreatorPage() {
       toast.warning('Đề thi cần ít nhất 1 câu hỏi.');
       return;
     }
+    if (subExamConfig.enabled) {
+      if (!Number.isFinite(subExamConfig.total_score) || subExamConfig.total_score <= 0) {
+        toast.warning('Tổng điểm đề con phải lớn hơn 0.');
+        return;
+      }
+      if (subExamConfig.mode === 'total') {
+        if (subExamConfig.question_count <= 0 || subExamConfig.question_count > questions.length) {
+          toast.warning(`Số lượng câu đề con phải từ 1 đến ${questions.length}.`);
+          return;
+        }
+      } else {
+        let sum = 0;
+        for (const sec of ['PART_I', 'PART_II', 'PART_III', 'PART_IV'] as ExamSection[]) {
+          const reqCount = getGroupCount(sec);
+          if (reqCount > sectionCounts[sec]) {
+            toast.warning(`${SECTION_SHORT_LABELS[sec]} chỉ có ${sectionCounts[sec]} câu, không thể rút ${reqCount} câu.`);
+            return;
+          }
+          sum += reqCount;
+        }
+        if (sum <= 0) {
+          toast.warning('Vui lòng nhập ít nhất 1 câu hỏi cho một Phần trong chế độ Lấy theo nhóm.');
+          return;
+        }
+      }
+    }
     setSaving(true);
     try {
+      const normalizedLb: LeaderboardConfig = {
+        ...leaderboardConfig,
+        priority_order: normalizePriorityOrder(leaderboardConfig.priority_order),
+      };
       const payload: Record<string, unknown> = {
         title: title.trim(),
         subject: subject.trim(),
@@ -319,8 +441,10 @@ export function ExamCreatorPage() {
         visibility,
         exam_mode: examMode,
         review_policy: reviewPolicy,
-        leaderboard_mode: leaderboardMode,
-        leaderboard_public: leaderboardPublic,
+        leaderboard_mode: criterionToLegacyMode(normalizedLb.priority_order[0]),
+        leaderboard_public: normalizedLb.enabled,
+        leaderboard_config: normalizedLb,
+        sub_exam_config: subExamConfig,
         available_from: availableFrom ? new Date(availableFrom).toISOString() : '',
         available_to: availableTo ? new Date(availableTo).toISOString() : '',
         anti_cheat_config: antiCheat,
@@ -407,7 +531,7 @@ export function ExamCreatorPage() {
             </div>
           </div>
 
-          <div className="grid gap-3 md:grid-cols-4 text-xs">
+          <div className="grid gap-3 md:grid-cols-3 text-xs">
             <div>
               <label className="label">Chế độ phòng</label>
               <select className="input text-xs" value={examMode} onChange={(e) => setExamMode(e.target.value as ExamMode)}>
@@ -435,15 +559,105 @@ export function ExamCreatorPage() {
                 ))}
               </select>
             </div>
-            <div>
-              <label className="label">Chế độ BXH Azota</label>
-              <select className="input text-xs" value={leaderboardMode} onChange={(e) => setLeaderboardMode(e.target.value as LeaderboardMode)}>
-                {(Object.keys(LEADERBOARD_MODE_LABELS) as LeaderboardMode[]).map((m) => (
-                  <option key={m} value={m}>
-                    {LEADERBOARD_MODE_LABELS[m]}
-                  </option>
+          </div>
+
+          {/* v2.6 Feature 1: 3-Metric Priority Leaderboard Config */}
+          <div className="rounded-xl border border-zinc-200 bg-zinc-50/70 p-4 text-xs dark:border-zinc-800 dark:bg-zinc-950/60">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+              <div className="flex items-center gap-2">
+                <Trophy className="h-4 w-4 text-amber-500" />
+                <div>
+                  <p className="font-semibold text-zinc-900 dark:text-zinc-100">
+                    Cấu hình BXH Azota (Gộp 3 chỉ số · Thứ tự ưu tiên 1 → 2 → 3)
+                  </p>
+                  <p className="text-[11px] text-zinc-500">
+                    Bảng xếp hạng hiển thị đủ 3 cột (Cao nhất, Đầu tiên, Gần nhất) và sắp xếp theo thứ tự ưu tiên bên dưới.
+                  </p>
+                </div>
+              </div>
+              <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-zinc-200 bg-white px-2.5 py-1 dark:border-zinc-700 dark:bg-zinc-900">
+                <input
+                  type="checkbox"
+                  checked={leaderboardConfig.enabled}
+                  onChange={(e) => setLeaderboardConfig((p) => ({ ...p, enabled: e.target.checked }))}
+                />
+                <span>Công khai BXH</span>
+              </label>
+            </div>
+
+            <div className="grid gap-3 md:grid-cols-[1.6fr_1fr] items-start">
+              <div className="space-y-1.5">
+                {normalizePriorityOrder(leaderboardConfig.priority_order).map((crit: LeaderboardCriterion, idx: number) => (
+                  <div
+                    key={crit}
+                    className={`flex items-center justify-between rounded-lg border px-3 py-2 ${
+                      idx === 0
+                        ? 'border-accent-400 bg-accent-50/80 dark:border-accent-700 dark:bg-accent-950/40'
+                        : 'border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-900'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`inline-flex h-5 w-5 items-center justify-center rounded-full font-mono text-[11px] font-bold ${
+                          idx === 0
+                            ? 'bg-accent-600 text-white'
+                            : 'bg-zinc-200 text-zinc-700 dark:bg-zinc-700 dark:text-zinc-200'
+                        }`}
+                      >
+                        {idx + 1}
+                      </span>
+                      <span className="font-semibold">
+                        Ưu tiên #{idx + 1}: {LEADERBOARD_CRITERION_LABELS[crit]}
+                      </span>
+                      {idx === 0 && (
+                        <span className="badge-accent text-[10px] py-0">Cột nổi bật</span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => movePriority(idx, -1)}
+                        disabled={idx === 0}
+                        className="rounded border border-zinc-200 p-1 hover:bg-zinc-100 disabled:opacity-30 dark:border-zinc-700 dark:hover:bg-zinc-800"
+                        title="Tăng mức ưu tiên"
+                      >
+                        <ArrowUp className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => movePriority(idx, 1)}
+                        disabled={idx === 2}
+                        className="rounded border border-zinc-200 p-1 hover:bg-zinc-100 disabled:opacity-30 dark:border-zinc-700 dark:hover:bg-zinc-800"
+                        title="Giảm mức ưu tiên"
+                      >
+                        <ArrowDown className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
                 ))}
-              </select>
+              </div>
+              <div className="space-y-1.5">
+                <label className="label text-[11px]">Khi cả 3 điểm đều bằng nhau (Tie-breaker)</label>
+                <select
+                  className="input text-xs"
+                  value={leaderboardConfig.tie_breaker}
+                  onChange={(e) =>
+                    setLeaderboardConfig((p) => ({
+                      ...p,
+                      tie_breaker: e.target.value as LeaderboardTieBreaker,
+                    }))
+                  }
+                >
+                  {(Object.keys(LEADERBOARD_TIE_BREAKER_LABELS) as LeaderboardTieBreaker[]).map((tb) => (
+                    <option key={tb} value={tb}>
+                      {LEADERBOARD_TIE_BREAKER_LABELS[tb]}
+                    </option>
+                  ))}
+                </select>
+                <p className="text-[11px] text-zinc-500">
+                  Đồng hạng 1-2-2-4 khi bằng cả 3 điểm, thời gian (giây nguyên) và mốc nộp bài (giây nguyên).
+                </p>
+              </div>
             </div>
           </div>
 
@@ -498,13 +712,230 @@ export function ExamCreatorPage() {
               { label: 'Trộn 4 ý a/b/c/d Đ-S', checked: shuffleTfItems, set: setShuffleTfItems },
               { label: 'Bắt buộc đăng nhập', checked: requireLogin, set: setRequireLogin },
               { label: 'Bắt buộc nhập lớp', checked: askClassName, set: setAskClassName },
-              { label: 'Công khai BXH', checked: leaderboardPublic, set: setLeaderboardPublic },
             ].map((item) => (
               <label key={item.label} className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-zinc-200 px-3 py-1.5 dark:border-zinc-800">
                 <input type="checkbox" checked={item.checked} onChange={(e) => item.set(e.target.checked)} />
                 <span>{item.label}</span>
               </label>
             ))}
+          </div>
+
+          {/* v2.6 Feature 2: Azota Sub-Exam & Group Shuffling */}
+          <div className="rounded-xl border border-zinc-200 bg-zinc-50/70 p-4 text-xs dark:border-zinc-800 dark:bg-zinc-950/60 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="flex items-start gap-2">
+                <Layers className="mt-0.5 h-4 w-4 text-accent-600 dark:text-accent-400" />
+                <div>
+                  <p className="font-semibold text-zinc-900 dark:text-zinc-100">
+                    Đề con & Trộn nhóm (Chuẩn Azota)
+                  </p>
+                  <p className="text-[11px] text-zinc-500">
+                    Tạo đề con ngẫu nhiên từ đề gốc (VD: đề gốc 100 câu → mỗi học sinh rút ngẫu nhiên 40 câu). Tự động quy đổi điểm chính xác theo centi-point.
+                  </p>
+                </div>
+              </div>
+              <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 font-semibold dark:border-zinc-700 dark:bg-zinc-900">
+                <input
+                  type="checkbox"
+                  checked={subExamConfig.enabled}
+                  onChange={(e) => {
+                    const enabled = e.target.checked;
+                    setSubExamConfig((prev) => ({
+                      ...prev,
+                      enabled,
+                      question_count:
+                        enabled && prev.question_count <= 0 ? questions.length : prev.question_count,
+                    }));
+                  }}
+                />
+                <span>Tạo đề con</span>
+              </label>
+            </div>
+
+            {subExamConfig.enabled && (
+              <div className="space-y-4 border-t border-zinc-200 pt-3 dark:border-zinc-800">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setSubExamConfig((p) => ({ ...p, mode: 'total' }))}
+                    className={`rounded-lg border px-3 py-1.5 font-medium transition-colors ${
+                      subExamConfig.mode === 'total'
+                        ? 'border-accent-500 bg-accent-600 text-white'
+                        : 'border-zinc-200 bg-white text-zinc-700 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300'
+                    }`}
+                  >
+                    Nhập số lượng câu
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSubExamConfig((p) => ({ ...p, mode: 'by_group' }))}
+                    className={`rounded-lg border px-3 py-1.5 font-medium transition-colors ${
+                      subExamConfig.mode === 'by_group'
+                        ? 'border-accent-500 bg-accent-600 text-white'
+                        : 'border-zinc-200 bg-white text-zinc-700 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300'
+                    }`}
+                  >
+                    Lấy theo nhóm / Phần
+                  </button>
+                </div>
+
+                {subExamConfig.mode === 'total' ? (
+                  <div className="space-y-1">
+                    <label className="label">Nhập số lượng câu</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={Math.max(1, questions.length)}
+                      className="input max-w-xs font-mono text-xs"
+                      value={subExamConfig.question_count}
+                      onChange={(e) =>
+                        setSubExamConfig((p) => ({
+                          ...p,
+                          question_count: Math.max(0, Number(e.target.value) || 0),
+                        }))
+                      }
+                    />
+                    <p className="text-[11px] text-zinc-500">
+                      Giá trị nhập phải lớn hơn 0 và nhỏ hơn hoặc bằng tổng số câu hiện có ({questions.length} câu).
+                    </p>
+                  </div>
+                ) : (
+                  <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+                    {(['PART_I', 'PART_II', 'PART_III', 'PART_IV'] as ExamSection[]).map((sec) => {
+                      const avail = sectionCounts[sec];
+                      const val = getGroupCount(sec);
+                      const over = val > avail;
+                      return (
+                        <div key={sec} className="rounded-lg border border-zinc-200 bg-white p-2.5 dark:border-zinc-800 dark:bg-zinc-900">
+                          <label className="flex items-center justify-between text-[11px] font-medium mb-1">
+                            <span>{SECTION_SHORT_LABELS[sec]}</span>
+                            <span className="font-mono text-zinc-400">/{avail}</span>
+                          </label>
+                          <input
+                            type="number"
+                            min={0}
+                            max={avail}
+                            className={`input py-1 font-mono text-xs ${over ? 'border-rose-500' : ''}`}
+                            value={val}
+                            onChange={(e) => setGroupCount(sec, Number(e.target.value) || 0)}
+                          />
+                          {over && (
+                            <p className="mt-1 text-[10px] text-rose-600">Vượt quá {avail} câu hiện có</p>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <div className="grid gap-4 md:grid-cols-2">
+                  <div className="space-y-1">
+                    <label className="label">Nhập tổng điểm đề con</label>
+                    <input
+                      type="number"
+                      step="0.5"
+                      min="0.5"
+                      max="1000"
+                      className="input max-w-xs font-mono text-xs"
+                      value={subExamConfig.total_score}
+                      onChange={(e) =>
+                        setSubExamConfig((p) => ({
+                          ...p,
+                          total_score: Number(e.target.value) || 10,
+                        }))
+                      }
+                    />
+                    <p className="text-[11px] text-zinc-500">
+                      Lưu ý: Thay đổi điểm đề con chỉ áp dụng cho lượt thi mới, không ảnh hưởng bài đã nộp hoặc mã đề cũ.
+                    </p>
+                  </div>
+
+                  <div className="space-y-2 rounded-lg border border-zinc-200 bg-white p-3 dark:border-zinc-800 dark:bg-zinc-900">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label className="inline-flex cursor-pointer items-center gap-2 font-semibold">
+                        <input
+                          type="checkbox"
+                          checked={subExamConfig.fixed_questions}
+                          onChange={(e) =>
+                            setSubExamConfig((p) => ({ ...p, fixed_questions: e.target.checked }))
+                          }
+                        />
+                        <span>Cố định câu hỏi trong đề con</span>
+                      </label>
+                      {subExamConfig.fixed_questions && (
+                        <button
+                          type="button"
+                          onClick={handleRedrawFixed}
+                          disabled={redrawingFixed}
+                          className="btn-secondary px-2.5 py-1 text-[11px]"
+                        >
+                          <RefreshCw className={`h-3 w-3 ${redrawingFixed ? 'animate-spin' : ''}`} />
+                          Rút lại bộ câu cố định
+                        </button>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-zinc-500">
+                      {subExamConfig.fixed_questions
+                        ? subExamConfig.fixed_question_ids.length > 0
+                          ? `Đang cố định ${subExamConfig.fixed_question_ids.length} câu — mọi học sinh làm chung tập câu này (chỉ đảo thứ tự).`
+                          : 'Tập câu cố định sẽ được rút tự động khi lưu đề thi.'
+                        : 'Mỗi thí sinh nhận một tập câu hỏi ngẫu nhiên khác nhau.'}
+                    </p>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            <div className="grid gap-3 md:grid-cols-2 border-t border-zinc-200 pt-3 dark:border-zinc-800">
+              <div className="space-y-1.5">
+                <p className="font-semibold text-zinc-700 dark:text-zinc-300">Đảo vị trí nhóm</p>
+                <div className="flex flex-wrap gap-3">
+                  {(['none', 'all', 'by_set'] as ShuffleGroupsMode[]).map((mode) => (
+                    <label key={mode} className="inline-flex cursor-pointer items-center gap-1.5">
+                      <input
+                        type="radio"
+                        name="shuffle_groups"
+                        checked={subExamConfig.shuffle_groups === mode}
+                        onChange={() => setSubExamConfig((p) => ({ ...p, shuffle_groups: mode }))}
+                      />
+                      <span>{SHUFFLE_GROUPS_LABELS[mode]}</span>
+                    </label>
+                  ))}
+                </div>
+                <p className="text-[11px] text-zinc-500">
+                  {subExamConfig.shuffle_groups === 'none'
+                    ? 'Giữ nguyên thứ tự Phần I → II → III → IV như đề gốc.'
+                    : subExamConfig.shuffle_groups === 'all'
+                    ? 'Đảo ngẫu nhiên vị trí tất cả các nhóm câu hỏi có trong đề.'
+                    : 'Đảo các Phần trắc nghiệm (I/II/III), giữ Phần IV (Tự luận) ở cuối đề.'}
+                </p>
+              </div>
+              <div className="flex flex-col gap-2 justify-center">
+                <label className="inline-flex cursor-pointer items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={subExamConfig.hide_group_titles}
+                    onChange={(e) =>
+                      setSubExamConfig((p) => ({ ...p, hide_group_titles: e.target.checked }))
+                    }
+                  />
+                  <span>Ẩn tiêu đề nhóm (khi học sinh làm bài)</span>
+                </label>
+                <label className="inline-flex cursor-pointer items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={subExamConfig.restart_numbering_per_part}
+                    onChange={(e) =>
+                      setSubExamConfig((p) => ({
+                        ...p,
+                        restart_numbering_per_part: e.target.checked,
+                      }))
+                    }
+                  />
+                  <span>Các phần bắt đầu từ câu 1</span>
+                </label>
+              </div>
+            </div>
           </div>
 
           <details className="rounded-xl border border-zinc-200 px-4 py-3 text-xs dark:border-zinc-800">

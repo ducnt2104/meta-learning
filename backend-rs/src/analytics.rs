@@ -540,6 +540,8 @@ mod tests {
             exam_mode: crate::models::ExamMode::Exam,
             sub_exam_code: None,
             snapshot_id: None,
+            question_ids: Vec::new(),
+            total_score_snapshot: None,
             section_scores: Vec::new(),
             question_results: Vec::new(),
             cheat_logs: Vec::new(),
