@@ -163,6 +163,11 @@ async fn seed_internal(db: &Database, _config: &AppConfig, reset: bool) -> AppRe
             teacher_name: "Thầy Trần Minh Tuấn".to_string(),
             join_code: "11A1PRO".to_string(),
             student_ids: student_ids.clone(),
+            school_year: "2026-2027".to_string(),
+            join_mode: crate::models::ClassJoinMode::AutoJoin,
+            co_teacher_ids: vec![],
+            pending_student_ids: vec![],
+            banned_student_ids: vec![],
             created_at: now.clone(),
             updated_at: now.clone(),
         };
@@ -182,6 +187,11 @@ async fn seed_internal(db: &Database, _config: &AppConfig, reset: bool) -> AppRe
             teacher_name: "Cô Nguyễn Lan Hương".to_string(),
             join_code: "11A9VIP".to_string(),
             student_ids: student_ids.clone(),
+            school_year: "2026-2027".to_string(),
+            join_mode: crate::models::ClassJoinMode::AutoJoin,
+            co_teacher_ids: vec![],
+            pending_student_ids: vec![],
+            banned_student_ids: vec![],
             created_at: now.clone(),
             updated_at: now.clone(),
         };

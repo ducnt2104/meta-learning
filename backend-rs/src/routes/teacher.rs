@@ -54,7 +54,7 @@ pub async fn list_classes(
     let col = db.collection::<Classroom>("classes");
     let filter = match auth.user.role {
         Role::Admin => doc! {},
-        Role::Teacher => doc! { "teacher_id": &auth.user.id },
+        Role::Teacher => doc! { "$or": [{ "teacher_id": &auth.user.id }, { "co_teacher_ids": &auth.user.id }] },
         Role::Student => doc! { "student_ids": &auth.user.id },
     };
     let list = col
@@ -92,6 +92,11 @@ pub async fn create_class(
         teacher_name: auth.user.full_name.clone(),
         join_code,
         student_ids: vec![],
+        school_year: String::new(),
+        join_mode: crate::models::ClassJoinMode::AutoJoin,
+        co_teacher_ids: vec![],
+        pending_student_ids: vec![],
+        banned_student_ids: vec![],
         created_at: now.clone(),
         updated_at: now,
     };
@@ -226,6 +231,41 @@ pub async fn join_class(
         .find_one(doc! { "join_code": &code })
         .await?
         .ok_or_else(|| AppError::not_found("Không tìm thấy lớp học với mã này."))?;
+
+    if existing.banned_student_ids.iter().any(|id| id == &auth.user.id) {
+        return Err(AppError::forbidden(
+            "CLASS_BANNED",
+            "Bạn đã bị khóa quyền tham gia lớp học này.",
+        ));
+    }
+
+    if existing.join_mode == crate::models::ClassJoinMode::ApprovalRequired
+        && !existing.student_ids.iter().any(|id| id == &auth.user.id)
+        && existing.teacher_id != auth.user.id
+    {
+        col.update_one(
+            doc! { "id": &existing.id },
+            doc! {
+                "$addToSet": { "pending_student_ids": &auth.user.id },
+                "$set": { "updated_at": now_iso() }
+            },
+        )
+        .await?;
+        crate::routes::classroom::push_notifications(
+            &db,
+            &[existing.teacher_id.clone()],
+            crate::models::NotificationKind::ClassJoinRequest,
+            &format!("Yêu cầu tham gia lớp {}", existing.name),
+            &format!("{} đã gửi yêu cầu tham gia lớp bằng mã {}.", auth.user.full_name, code),
+            Some(format!("/classes/{}", existing.id)),
+        )
+        .await;
+        let updated = col
+            .find_one(doc! { "id": &existing.id })
+            .await?
+            .ok_or_else(|| AppError::not_found("Không tìm thấy lớp học."))?;
+        return Ok(Json(updated));
+    }
 
     col.update_one(
         doc! { "id": &existing.id },
