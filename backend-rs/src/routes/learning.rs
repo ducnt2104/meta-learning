@@ -320,10 +320,7 @@ pub async fn submit_diagnostic(
     let answers: Vec<AnswerEntry> = req
         .answers
         .iter()
-        .map(|a| AnswerEntry {
-            question_id: a.question_id.clone(),
-            selected_index: a.selected_index,
-        })
+        .map(|a| AnswerEntry::mcq(a.question_id.clone(), a.selected_index))
         .collect();
     let timings: Vec<QuestionTiming> = req
         .answers

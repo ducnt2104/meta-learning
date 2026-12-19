@@ -363,7 +363,7 @@ pub async fn list_question_bank(
     auth: AuthUser,
     Query(q): Query<QuestionBankQuery>,
 ) -> AppResult<Json<Vec<QuestionBankItem>>> {
-    auth.require_teacher_or_admin()?;
+    // Both TEACHER & STUDENT can list their own question bank items; ADMIN sees all.
     let db = state.db.get().await?;
     let mut filter = if auth.user.role == Role::Admin {
         doc! {}
@@ -400,7 +400,7 @@ pub async fn create_question_bank_item(
     auth: AuthUser,
     Json(req): Json<CreateBankItemRequest>,
 ) -> AppResult<Json<QuestionBankItem>> {
-    auth.require_teacher_or_admin()?;
+    // Both TEACHER & STUDENT can add questions to their own bank.
     if req.content.trim().is_empty() {
         return Err(AppError::bad_request("Nội dung câu hỏi không được để trống."));
     }
@@ -408,18 +408,40 @@ pub async fn create_question_bank_item(
         return Err(AppError::bad_request("Câu hỏi cần ít nhất 2 phương án và chỉ số đáp án đúng hợp lệ."));
     }
     let now = now_iso();
+    let diff = normalize_difficulty(&req.difficulty);
     let item = QuestionBankItem {
         id: Uuid::new_v4().to_string(),
+        bank_id: None,
         teacher_id: auth.user.id.clone(),
         subject: req.subject.trim().to_string(),
         grade: req.grade.trim().to_string(),
+        chapter: String::new(),
+        tags: Vec::new(),
+        visibility: crate::models::Visibility::Private,
         content: req.content.trim().to_string(),
         options: req.options,
         correct_index: req.correct_index,
         explanation: req.explanation.trim().to_string(),
         topic_tag: req.topic_tag.trim().to_string(),
-        difficulty: normalize_difficulty(&req.difficulty),
+        cognitive_level: crate::models::CognitiveLevel::from_difficulty(&diff),
+        difficulty: diff,
         image_url: req.image_url,
+        question_type: crate::models::QuestionType::McqSingle,
+        section: crate::models::ExamSection::PartI,
+        points_centi: Some(25),
+        scoring_rule: None,
+        pinned_option_indices: Vec::new(),
+        true_false_items: Vec::new(),
+        accepted_answers: Vec::new(),
+        numeric_tolerance: None,
+        unit: None,
+        sample_answer: None,
+        rubric_criteria: Vec::new(),
+        rounding_step_centi: None,
+        allow_essay_images: false,
+        hint: String::new(),
+        mermaid_diagram: None,
+        interactive_graph: None,
         created_at: now.clone(),
         updated_at: now,
     };
@@ -436,7 +458,7 @@ pub async fn update_question_bank_item(
     Path(id): Path<String>,
     Json(req): Json<UpdateBankItemRequest>,
 ) -> AppResult<Json<QuestionBankItem>> {
-    auth.require_teacher_or_admin()?;
+    // Ownership checked below (TEACHER/STUDENT can only edit their own items; ADMIN can edit all).
     let db = state.db.get().await?;
     let col = db.collection::<QuestionBankItem>("question_bank");
     let existing = col
@@ -503,7 +525,7 @@ pub async fn delete_question_bank_item(
     auth: AuthUser,
     Path(id): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
-    auth.require_teacher_or_admin()?;
+    // Ownership checked below.
     let db = state.db.get().await?;
     let col = db.collection::<QuestionBankItem>("question_bank");
     let existing = col

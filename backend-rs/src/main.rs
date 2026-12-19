@@ -1,16 +1,23 @@
+mod access;
+mod ai_grading;
 mod analytics;
 mod auth;
 mod cache;
 mod config;
 mod db;
+mod docx_parser;
 mod error;
 mod extract;
 mod gemini;
 mod labs;
+mod leaderboard;
 mod matching;
+mod matrix;
 mod models;
+mod models_v2;
 mod rate_limit;
 mod routes;
+mod scoring;
 mod seed;
 mod seed_labs;
 mod singleflight;
@@ -75,7 +82,7 @@ async fn main() {
     let cache = Arc::new(AppCache::new());
     let singleflight_text = Arc::new(Singleflight::<String>::new());
     let singleflight_lab = Arc::new(Singleflight::<(String, String)>::new());
-    let (worker, worker_join) = BgWorkerHandle::spawn(db.clone(), cache.clone());
+    let (worker, worker_join) = BgWorkerHandle::spawn(db.clone(), cache.clone(), gemini.clone());
 
     let state = AppState {
         config: cfg.clone(),
@@ -159,6 +166,42 @@ async fn main() {
         .route("/api/public/exams/{share_code}", get(routes::exams::get_public_exam))
         .route("/api/public/exams/{share_code}/start", post(routes::exams::start_public_exam))
         .route("/api/public/exams/{share_code}/submit", post(routes::exams::submit_public_exam))
+        .route("/api/public/exams/{share_code}/verify-password", post(routes::v2::verify_exam_password_endpoint))
+        .route("/api/public/exams/{share_code}/leaderboard", get(routes::v2::get_public_leaderboard))
+        // Exam Engine v2 routes
+        .route("/api/exams/{id}/take", get(routes::v2::get_exam_take))
+        .route("/api/exams/{id}/start", post(routes::v2::start_exam_by_id))
+        .route("/api/exams/{id}/sub-exams", get(routes::v2::list_sub_exams))
+        .route("/api/exams/parse-file-v2", post(routes::v2::parse_exam_file_v2))
+        .route("/api/attempts/{attempt_id}/autosave", post(routes::v2::autosave_attempt))
+        .route("/api/attempts/{attempt_id}/resume", get(routes::v2::resume_attempt))
+        .route("/api/attempts/{attempt_id}/cheat-log", post(routes::v2::log_cheat_event))
+        .route("/api/attempts/{attempt_id}/check-question", post(routes::v2::check_practice_question))
+        .route("/api/submissions/{id}/review", get(routes::v2::get_submission_review))
+        .route(
+            "/api/submissions/{id}/questions/{qid}/override",
+            post(routes::v2::override_essay_grade),
+        )
+        .route("/api/media/upload", post(routes::v2::upload_media))
+        .route("/api/media/{id}", get(routes::v2::get_media))
+        // Structured Question Banks (Teacher & Student)
+        .route("/api/banks", get(routes::v2::list_banks).post(routes::v2::create_bank))
+        .route(
+            "/api/banks/{id}",
+            get(routes::v2::get_bank)
+                .patch(routes::v2::update_bank)
+                .delete(routes::v2::delete_bank),
+        )
+        .route("/api/banks/{id}/questions", get(routes::v2::list_bank_questions))
+        .route("/api/banks/{id}/import-questions", post(routes::v2::import_questions_to_bank))
+        // Exam Matrices & Sub-Exams
+        .route("/api/matrices", get(routes::v2::list_matrices).post(routes::v2::create_matrix))
+        .route("/api/matrices/{id}", delete(routes::v2::delete_matrix))
+        .route("/api/matrices/{id}/generate-sub-exams", post(routes::v2::generate_sub_exams_endpoint))
+        // Mistake Notebook
+        .route("/api/mistakes", get(routes::v2::list_mistakes))
+        .route("/api/mistakes/{id}/toggle-mastered", post(routes::v2::toggle_mistake_mastered))
+        .route("/api/mistakes/create-review-exam", post(routes::v2::create_mistake_review_exam))
         .route("/api/submissions/mine", get(routes::exams::my_submissions))
         .route("/api/ai/explain-question", post(routes::exams::explain_question))
         // Shared Virtual Lab Library (Upgrade Module 2)
@@ -286,6 +329,7 @@ fn build_cors(origin_cfg: &str) -> CorsLayer {
             header::CONTENT_TYPE,
             header::ACCEPT,
             header::HeaderName::from_static("x-guest-session-id"),
+            header::HeaderName::from_static("x-exam-room-token"),
         ]);
 
     if origin_cfg.trim() == "*" {

@@ -354,6 +354,19 @@ pub async fn sync_guest(
             } else {
                 raw.submitted_at
             },
+            schema_version: 1,
+            total_score_centi: raw.score.map(|sc| (sc * 100.0).round() as i64),
+            max_score_centi: Some(1000),
+            duration_ms: raw.time_spent_seconds.unwrap_or(0).saturating_mul(1000),
+            submitted_at_ms: chrono::Utc::now().timestamp_millis(),
+            status: crate::models::GradingStatus::Graded,
+            graded_by: crate::models::GradedBy::Auto,
+            exam_mode: crate::models::ExamMode::Exam,
+            sub_exam_code: None,
+            snapshot_id: None,
+            section_scores: Vec::new(),
+            question_results: Vec::new(),
+            cheat_logs: Vec::new(),
         };
         if subs_col.insert_one(s).await.is_ok() {
             synced_submissions += 1;
