@@ -54,7 +54,7 @@ pub async fn list_classes(
     let col = db.collection::<Classroom>("classes");
     let filter = match auth.user.role {
         Role::Admin => doc! {},
-        Role::Teacher => doc! { "teacher_id": &auth.user.id },
+        Role::Teacher => doc! { "$or": [{ "teacher_id": &auth.user.id }, { "co_teacher_ids": &auth.user.id }] },
         Role::Student => doc! { "student_ids": &auth.user.id },
     };
     let list = col
@@ -92,6 +92,11 @@ pub async fn create_class(
         teacher_name: auth.user.full_name.clone(),
         join_code,
         student_ids: vec![],
+        school_year: String::new(),
+        join_mode: crate::models::ClassJoinMode::AutoJoin,
+        co_teacher_ids: vec![],
+        pending_student_ids: vec![],
+        banned_student_ids: vec![],
         created_at: now.clone(),
         updated_at: now,
     };
@@ -226,6 +231,41 @@ pub async fn join_class(
         .find_one(doc! { "join_code": &code })
         .await?
         .ok_or_else(|| AppError::not_found("Không tìm thấy lớp học với mã này."))?;
+
+    if existing.banned_student_ids.iter().any(|id| id == &auth.user.id) {
+        return Err(AppError::forbidden(
+            "CLASS_BANNED",
+            "Bạn đã bị khóa quyền tham gia lớp học này.",
+        ));
+    }
+
+    if existing.join_mode == crate::models::ClassJoinMode::ApprovalRequired
+        && !existing.student_ids.iter().any(|id| id == &auth.user.id)
+        && existing.teacher_id != auth.user.id
+    {
+        col.update_one(
+            doc! { "id": &existing.id },
+            doc! {
+                "$addToSet": { "pending_student_ids": &auth.user.id },
+                "$set": { "updated_at": now_iso() }
+            },
+        )
+        .await?;
+        crate::routes::classroom::push_notifications(
+            &db,
+            &[existing.teacher_id.clone()],
+            crate::models::NotificationKind::ClassJoinRequest,
+            &format!("Yêu cầu tham gia lớp {}", existing.name),
+            &format!("{} đã gửi yêu cầu tham gia lớp bằng mã {}.", auth.user.full_name, code),
+            Some(format!("/classes/{}", existing.id)),
+        )
+        .await;
+        let updated = col
+            .find_one(doc! { "id": &existing.id })
+            .await?
+            .ok_or_else(|| AppError::not_found("Không tìm thấy lớp học."))?;
+        return Ok(Json(updated));
+    }
 
     col.update_one(
         doc! { "id": &existing.id },
@@ -363,7 +403,7 @@ pub async fn list_question_bank(
     auth: AuthUser,
     Query(q): Query<QuestionBankQuery>,
 ) -> AppResult<Json<Vec<QuestionBankItem>>> {
-    auth.require_teacher_or_admin()?;
+    // Both TEACHER & STUDENT can list their own question bank items; ADMIN sees all.
     let db = state.db.get().await?;
     let mut filter = if auth.user.role == Role::Admin {
         doc! {}
@@ -400,7 +440,7 @@ pub async fn create_question_bank_item(
     auth: AuthUser,
     Json(req): Json<CreateBankItemRequest>,
 ) -> AppResult<Json<QuestionBankItem>> {
-    auth.require_teacher_or_admin()?;
+    // Both TEACHER & STUDENT can add questions to their own bank.
     if req.content.trim().is_empty() {
         return Err(AppError::bad_request("Nội dung câu hỏi không được để trống."));
     }
@@ -408,18 +448,40 @@ pub async fn create_question_bank_item(
         return Err(AppError::bad_request("Câu hỏi cần ít nhất 2 phương án và chỉ số đáp án đúng hợp lệ."));
     }
     let now = now_iso();
+    let diff = normalize_difficulty(&req.difficulty);
     let item = QuestionBankItem {
         id: Uuid::new_v4().to_string(),
+        bank_id: None,
         teacher_id: auth.user.id.clone(),
         subject: req.subject.trim().to_string(),
         grade: req.grade.trim().to_string(),
+        chapter: String::new(),
+        tags: Vec::new(),
+        visibility: crate::models::Visibility::Private,
         content: req.content.trim().to_string(),
         options: req.options,
         correct_index: req.correct_index,
         explanation: req.explanation.trim().to_string(),
         topic_tag: req.topic_tag.trim().to_string(),
-        difficulty: normalize_difficulty(&req.difficulty),
+        cognitive_level: crate::models::CognitiveLevel::from_difficulty(&diff),
+        difficulty: diff,
         image_url: req.image_url,
+        question_type: crate::models::QuestionType::McqSingle,
+        section: crate::models::ExamSection::PartI,
+        points_centi: Some(25),
+        scoring_rule: None,
+        pinned_option_indices: Vec::new(),
+        true_false_items: Vec::new(),
+        accepted_answers: Vec::new(),
+        numeric_tolerance: None,
+        unit: None,
+        sample_answer: None,
+        rubric_criteria: Vec::new(),
+        rounding_step_centi: None,
+        allow_essay_images: false,
+        hint: String::new(),
+        mermaid_diagram: None,
+        interactive_graph: None,
         created_at: now.clone(),
         updated_at: now,
     };
@@ -436,7 +498,7 @@ pub async fn update_question_bank_item(
     Path(id): Path<String>,
     Json(req): Json<UpdateBankItemRequest>,
 ) -> AppResult<Json<QuestionBankItem>> {
-    auth.require_teacher_or_admin()?;
+    // Ownership checked below (TEACHER/STUDENT can only edit their own items; ADMIN can edit all).
     let db = state.db.get().await?;
     let col = db.collection::<QuestionBankItem>("question_bank");
     let existing = col
@@ -503,7 +565,7 @@ pub async fn delete_question_bank_item(
     auth: AuthUser,
     Path(id): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
-    auth.require_teacher_or_admin()?;
+    // Ownership checked below.
     let db = state.db.get().await?;
     let col = db.collection::<QuestionBankItem>("question_bank");
     let existing = col

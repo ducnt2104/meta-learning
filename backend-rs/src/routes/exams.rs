@@ -1,15 +1,24 @@
-use crate::analytics::{compute_analytics, export_submissions_csv, grade_answers, LeaderboardEntry};
+use crate::access::{
+    check_exam_schedule, check_max_attempts, evaluate_review_access, extract_room_token,
+    hash_exam_password, parse_iso_ms, verify_exam_room_token, ReviewAccessLevel,
+};
+use crate::analytics::compute_analytics;
 use crate::auth::{extract_guest_header, generate_short_code, AuthUser, OptionalAuthUser};
 use crate::error::{AppError, AppResult};
 use crate::extract::{extract_document, parse_exam_text_regex, MAX_UPLOAD_BYTES};
 use crate::gemini::{strip_json_fences, wrap_untrusted_input, SYS_PROMPT_EXAM_GEN, SYS_PROMPT_EXPLAIN};
+use crate::leaderboard::build_azota_leaderboard;
+use crate::matrix::{build_attempt_snapshot, sample_questions_by_matrix};
 use crate::models::{
-    default_duration, default_max_attempts, default_true, now_iso, AnswerEntry, Exam,
-    ExamAttempt, PublicQuestion, Question, QuestionTiming, Role, Submission, SubmissionDetail,
+    default_duration, default_max_attempts, default_true, now_iso, AnswerEntry, AntiCheatConfig,
+    AttemptSnapshot, Exam, ExamAttempt, ExamMatrix, ExamMode, ExamSection, InteractiveGraphSpec,
+    LeaderboardMode, PublicQuestion, PublicTrueFalseSubItem, Question, QuestionBankItem,
+    QuestionTiming, QuestionType, ReviewPolicy, Role, ScoringRule, SectionScoreSummary,
+    Submission, SubmissionDetail, Visibility,
 };
+use crate::scoring::{build_cognitive_and_topic_breakdown, grade_snapshot};
 use crate::state::AppState;
 use crate::worker::BgJob;
-use argon2::password_hash::rand_core::{OsRng, RngCore};
 use axum::body::to_bytes;
 use axum::extract::{Multipart, Path, Request, State};
 use axum::http::{header, StatusCode};
@@ -19,6 +28,7 @@ use futures_util::TryStreamExt;
 use mongodb::bson::{doc, DateTime as BsonDateTime};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::HashMap;
 use uuid::Uuid;
 
 #[derive(Serialize)]
@@ -58,6 +68,33 @@ pub struct CreateExamRequest {
     pub is_published: bool,
     #[serde(default)]
     pub questions: Vec<Question>,
+    // Exam Engine v2 optional configuration
+    #[serde(default)]
+    pub visibility: Option<Visibility>,
+    #[serde(default)]
+    pub exam_mode: Option<ExamMode>,
+    #[serde(default)]
+    pub review_policy: Option<ReviewPolicy>,
+    #[serde(default)]
+    pub leaderboard_mode: Option<LeaderboardMode>,
+    #[serde(default)]
+    pub leaderboard_public: Option<bool>,
+    #[serde(default)]
+    pub access_password: Option<String>,
+    #[serde(default)]
+    pub available_from: Option<String>,
+    #[serde(default)]
+    pub available_to: Option<String>,
+    #[serde(default)]
+    pub anti_cheat_config: Option<AntiCheatConfig>,
+    #[serde(default)]
+    pub shuffle_true_false_items: Option<bool>,
+    #[serde(default)]
+    pub scoring_rule: Option<ScoringRule>,
+    #[serde(default)]
+    pub matrix_id: Option<String>,
+    #[serde(default)]
+    pub dynamic_matrix_enabled: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -76,6 +113,20 @@ pub struct UpdateExamRequest {
     pub max_attempts: Option<u32>,
     pub is_published: Option<bool>,
     pub questions: Option<Vec<Question>>,
+    pub visibility: Option<Visibility>,
+    pub exam_mode: Option<ExamMode>,
+    pub review_policy: Option<ReviewPolicy>,
+    pub leaderboard_mode: Option<LeaderboardMode>,
+    pub leaderboard_public: Option<bool>,
+    /// Pass empty string `""` to clear password; non-empty string updates hash; None leaves unchanged.
+    pub access_password: Option<String>,
+    pub available_from: Option<String>,
+    pub available_to: Option<String>,
+    pub anti_cheat_config: Option<AntiCheatConfig>,
+    pub shuffle_true_false_items: Option<bool>,
+    pub scoring_rule: Option<ScoringRule>,
+    pub matrix_id: Option<String>,
+    pub dynamic_matrix_enabled: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -121,6 +172,7 @@ pub struct PublicExamMeta {
     pub duration_minutes: u32,
     pub shuffle_questions: bool,
     pub shuffle_options: bool,
+    pub shuffle_true_false_items: bool,
     pub require_login: bool,
     pub show_result_immediately: bool,
     pub ask_class_name: bool,
@@ -128,6 +180,20 @@ pub struct PublicExamMeta {
     pub is_published: bool,
     pub question_count: usize,
     pub questions: Vec<PublicQuestion>,
+    pub schema_version: u32,
+    pub visibility: Visibility,
+    pub exam_mode: ExamMode,
+    pub review_policy: ReviewPolicy,
+    pub leaderboard_mode: LeaderboardMode,
+    pub leaderboard_public: bool,
+    pub has_password: bool,
+    pub available_from: Option<String>,
+    pub available_to: Option<String>,
+    pub server_time_ms: i64,
+    pub anti_cheat_config: AntiCheatConfig,
+    pub scoring_rule: ScoringRule,
+    pub dynamic_matrix_enabled: bool,
+    pub creator_name: String,
 }
 
 #[derive(Deserialize)]
@@ -138,18 +204,32 @@ pub struct StartExamRequest {
     pub class_name: String,
     #[serde(default)]
     pub guest_session_id: Option<String>,
+    #[serde(default)]
+    pub room_token: Option<String>,
 }
 
+/// Strictly sanitized student-facing question DTO.
+/// NEVER includes correct_index, tf is_true, accepted_answers, numeric_tolerance, explanation, sample_answer, or rubric_criteria!
 #[derive(Serialize)]
 pub struct StartedQuestion {
     pub id: String,
+    pub section: ExamSection,
+    pub question_type: QuestionType,
     pub content: String,
     pub options: Vec<String>,
-    /// Maps display option index -> original option index in the stored exam question.
+    /// Maps display option index -> original option index in the stored snapshot question.
     pub option_order: Vec<usize>,
+    pub true_false_items: Vec<PublicTrueFalseSubItem>,
+    pub sub_item_order: Vec<usize>,
+    pub unit: Option<String>,
+    pub allow_essay_images: bool,
+    pub points_centi: i64,
     pub topic_tag: String,
+    pub chapter: String,
     pub difficulty: String,
     pub image_url: Option<String>,
+    pub mermaid_diagram: Option<String>,
+    pub interactive_graph: Option<InteractiveGraphSpec>,
 }
 
 #[derive(Serialize)]
@@ -162,6 +242,10 @@ pub struct StartExamResponse {
     pub expires_at_ms: i64,
     pub server_time_ms: i64,
     pub show_result_immediately: bool,
+    pub exam_mode: ExamMode,
+    pub review_policy: ReviewPolicy,
+    pub sub_exam_code: Option<String>,
+    pub anti_cheat_config: AntiCheatConfig,
     pub questions: Vec<StartedQuestion>,
 }
 
@@ -186,13 +270,21 @@ pub struct SubmitExamRequest {
 pub struct SubmitExamResponse {
     pub submission_id: String,
     pub show_result_immediately: bool,
+    pub review_policy: ReviewPolicy,
+    pub review_access: String,
+    pub review_available_at: Option<String>,
+    pub status: crate::models::GradingStatus,
     pub score: Option<f64>,
+    pub total_score_centi: Option<i64>,
+    pub max_score_centi: Option<i64>,
     pub correct_count: Option<usize>,
     pub total_questions: usize,
     pub time_spent_seconds: u64,
+    pub duration_ms: u64,
     pub tab_switch_count: u32,
     pub is_late: bool,
     pub message: String,
+    pub section_scores: Option<Vec<SectionScoreSummary>>,
     pub details: Option<Vec<SubmissionDetail>>,
 }
 
@@ -212,7 +304,7 @@ pub async fn list_exams(
     State(state): State<AppState>,
     auth: AuthUser,
 ) -> AppResult<Json<Vec<ExamSummary>>> {
-    auth.require_teacher_or_admin()?;
+    // Both TEACHER & STUDENT can list exams they created; ADMIN sees all.
     let db = state.db.get().await?;
     let filter = if auth.user.role == Role::Admin {
         doc! {}
@@ -246,12 +338,22 @@ pub async fn create_exam(
     auth: AuthUser,
     Json(req): Json<CreateExamRequest>,
 ) -> AppResult<Json<Exam>> {
-    auth.require_teacher_or_admin()?;
+    // Both TEACHER & STUDENT can create their own exams!
     let title = req.title.trim().to_string();
     if title.is_empty() {
         return Err(AppError::bad_request("Vui lòng nhập tiêu đề đề thi."));
     }
     let questions = sanitize_questions(req.questions)?;
+
+    let access_password_hash = match req.access_password.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(pw) => Some(hash_exam_password(pw)?),
+        None => None,
+    };
+    let review_policy = req.review_policy.unwrap_or(if req.show_result_immediately {
+        ReviewPolicy::ImmediateFull
+    } else {
+        ReviewPolicy::ScoreOnly
+    });
 
     let db = state.db.get().await?;
     let col = db.collection::<Exam>("exams");
@@ -274,9 +376,25 @@ pub async fn create_exam(
         require_login: req.require_login,
         show_result_immediately: req.show_result_immediately,
         ask_class_name: req.ask_class_name,
-        max_attempts: req.max_attempts.clamp(1, 100),
+        max_attempts: req.max_attempts.min(100), // 0 = Unlimited!
         is_published: req.is_published,
         questions,
+        schema_version: 2,
+        visibility: req.visibility.unwrap_or(Visibility::LinkOnly),
+        exam_mode: req.exam_mode.unwrap_or(ExamMode::Exam),
+        review_policy,
+        leaderboard_mode: req.leaderboard_mode.unwrap_or(LeaderboardMode::BestAttempt),
+        leaderboard_public: req.leaderboard_public.unwrap_or(true),
+        access_password_hash,
+        available_from: req.available_from.filter(|s| !s.trim().is_empty()),
+        available_to: req.available_to.filter(|s| !s.trim().is_empty()),
+        anti_cheat_config: req.anti_cheat_config.unwrap_or_default(),
+        shuffle_true_false_items: req.shuffle_true_false_items.unwrap_or(false),
+        scoring_rule: req.scoring_rule.unwrap_or_default(),
+        matrix_id: req.matrix_id.filter(|s| !s.trim().is_empty()),
+        parent_exam_id: None,
+        sub_exam_code: None,
+        dynamic_matrix_enabled: req.dynamic_matrix_enabled.unwrap_or(false),
         created_at: now.clone(),
         updated_at: now,
     };
@@ -287,10 +405,9 @@ pub async fn create_exam(
 
 pub async fn parse_exam_file(
     State(state): State<AppState>,
-    auth: AuthUser,
+    _auth: AuthUser,
     req: Request,
 ) -> AppResult<Json<crate::extract::ParsedExamResult>> {
-    auth.require_teacher_or_admin()?;
     let content_type = req
         .headers()
         .get(header::CONTENT_TYPE)
@@ -381,10 +498,9 @@ pub async fn parse_exam_file(
 
 pub async fn generate_exam_ai(
     State(state): State<AppState>,
-    auth: AuthUser,
+    _auth: AuthUser,
     Json(req): Json<GenerateExamAiRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
-    auth.require_teacher_or_admin()?;
     let topic = req.topic.trim().to_string();
     if topic.is_empty() && req.source_text.trim().is_empty() {
         return Err(AppError::bad_request("Vui lòng nhập chủ đề hoặc tài liệu nguồn."));
@@ -482,7 +598,6 @@ pub async fn get_exam(
     auth: AuthUser,
     Path(id): Path<String>,
 ) -> AppResult<Json<Exam>> {
-    auth.require_teacher_or_admin()?;
     let db = state.db.get().await?;
     let exam = find_owned_exam(&db, &id, &auth).await?;
     Ok(Json(exam))
@@ -494,7 +609,6 @@ pub async fn update_exam(
     Path(id): Path<String>,
     Json(req): Json<UpdateExamRequest>,
 ) -> AppResult<Json<Exam>> {
-    auth.require_teacher_or_admin()?;
     let db = state.db.get().await?;
     let _existing = find_owned_exam(&db, &id, &auth).await?;
     let col = db.collection::<Exam>("exams");
@@ -541,10 +655,77 @@ pub async fn update_exam(
         set_doc.insert("ask_class_name", v);
     }
     if let Some(v) = req.max_attempts {
-        set_doc.insert("max_attempts", v.clamp(1, 100) as i64);
+        set_doc.insert("max_attempts", v.min(100) as i64); // 0 = Unlimited
     }
     if let Some(v) = req.is_published {
         set_doc.insert("is_published", v);
+    }
+    if let Some(v) = req.visibility {
+        if let Ok(b) = mongodb::bson::to_bson(&v) {
+            set_doc.insert("visibility", b);
+        }
+    }
+    if let Some(v) = req.exam_mode {
+        if let Ok(b) = mongodb::bson::to_bson(&v) {
+            set_doc.insert("exam_mode", b);
+        }
+    }
+    if let Some(v) = req.review_policy {
+        if let Ok(b) = mongodb::bson::to_bson(&v) {
+            set_doc.insert("review_policy", b);
+        }
+    }
+    if let Some(v) = req.leaderboard_mode {
+        if let Ok(b) = mongodb::bson::to_bson(&v) {
+            set_doc.insert("leaderboard_mode", b);
+        }
+    }
+    if let Some(v) = req.leaderboard_public {
+        set_doc.insert("leaderboard_public", v);
+    }
+    if let Some(pw) = req.access_password {
+        if pw.trim().is_empty() {
+            set_doc.insert("access_password_hash", mongodb::bson::Bson::Null);
+        } else {
+            set_doc.insert("access_password_hash", hash_exam_password(&pw)?);
+        }
+    }
+    if let Some(v) = req.available_from {
+        if v.trim().is_empty() {
+            set_doc.insert("available_from", mongodb::bson::Bson::Null);
+        } else {
+            set_doc.insert("available_from", v.trim());
+        }
+    }
+    if let Some(v) = req.available_to {
+        if v.trim().is_empty() {
+            set_doc.insert("available_to", mongodb::bson::Bson::Null);
+        } else {
+            set_doc.insert("available_to", v.trim());
+        }
+    }
+    if let Some(ac) = req.anti_cheat_config {
+        if let Ok(b) = mongodb::bson::to_bson(&ac) {
+            set_doc.insert("anti_cheat_config", b);
+        }
+    }
+    if let Some(v) = req.shuffle_true_false_items {
+        set_doc.insert("shuffle_true_false_items", v);
+    }
+    if let Some(sr) = req.scoring_rule {
+        if let Ok(b) = mongodb::bson::to_bson(&sr) {
+            set_doc.insert("scoring_rule", b);
+        }
+    }
+    if let Some(v) = req.matrix_id {
+        if v.trim().is_empty() {
+            set_doc.insert("matrix_id", mongodb::bson::Bson::Null);
+        } else {
+            set_doc.insert("matrix_id", v.trim());
+        }
+    }
+    if let Some(v) = req.dynamic_matrix_enabled {
+        set_doc.insert("dynamic_matrix_enabled", v);
     }
     if let Some(qs) = req.questions {
         let sanitized = sanitize_questions(qs)?;
@@ -567,7 +748,6 @@ pub async fn delete_exam(
     auth: AuthUser,
     Path(id): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
-    auth.require_teacher_or_admin()?;
     let db = state.db.get().await?;
     let existing = find_owned_exam(&db, &id, &auth).await?;
     db.collection::<Exam>("exams").delete_one(doc! { "id": &id }).await?;
@@ -582,7 +762,6 @@ pub async fn duplicate_exam(
     auth: AuthUser,
     Path(id): Path<String>,
 ) -> AppResult<Json<Exam>> {
-    auth.require_teacher_or_admin()?;
     let db = state.db.get().await?;
     let existing = find_owned_exam(&db, &id, &auth).await?;
     let col = db.collection::<Exam>("exams");
@@ -645,20 +824,46 @@ pub async fn featured_exams(State(state): State<AppState>) -> AppResult<Json<Vec
     Ok(Json(metas))
 }
 
-fn exam_to_public_meta(exam: Exam) -> PublicExamMeta {
-    // NEVER leak correct_index or explanation on public GET!
-    let questions = exam
-        .questions
-        .iter()
-        .map(|q| PublicQuestion {
-            id: q.id.clone(),
-            content: q.content.clone(),
-            options: q.options.clone(),
-            topic_tag: q.topic_tag.clone(),
-            difficulty: q.difficulty.clone(),
-            image_url: q.image_url.clone(),
-        })
-        .collect();
+pub fn exam_to_public_meta(exam: Exam) -> PublicExamMeta {
+    // ZERO LEAKAGE: NEVER include correct_index, tf is_true, accepted_answers, explanation, sample_answer, rubric, or password hash!
+    let has_password = exam
+        .access_password_hash
+        .as_deref()
+        .map(|s| !s.is_empty())
+        .unwrap_or(false);
+    let questions = if has_password {
+        // Don't even leak question text before password verification!
+        Vec::new()
+    } else {
+        exam.questions
+            .iter()
+            .map(|q| PublicQuestion {
+                id: q.id.clone(),
+                content: q.content.clone(),
+                options: q.options.clone(),
+                topic_tag: q.topic_tag.clone(),
+                difficulty: q.difficulty.clone(),
+                image_url: q.image_url.clone(),
+                question_type: q.question_type,
+                section: q.effective_section(),
+                points_centi: q.effective_points_centi(),
+                true_false_items: q
+                    .true_false_items
+                    .iter()
+                    .map(|it| PublicTrueFalseSubItem {
+                        id: it.id.clone(),
+                        content: it.content.clone(),
+                    })
+                    .collect(),
+                unit: q.unit.clone(),
+                allow_essay_images: q.allow_essay_images,
+                cognitive_level: q.cognitive_level,
+                chapter: q.chapter.clone(),
+                mermaid_diagram: q.mermaid_diagram.clone(),
+                interactive_graph: q.interactive_graph.clone(),
+            })
+            .collect()
+    };
 
     PublicExamMeta {
         id: exam.id,
@@ -670,6 +875,7 @@ fn exam_to_public_meta(exam: Exam) -> PublicExamMeta {
         duration_minutes: exam.duration_minutes,
         shuffle_questions: exam.shuffle_questions,
         shuffle_options: exam.shuffle_options,
+        shuffle_true_false_items: exam.shuffle_true_false_items,
         require_login: exam.require_login,
         show_result_immediately: exam.show_result_immediately,
         ask_class_name: exam.ask_class_name,
@@ -677,10 +883,24 @@ fn exam_to_public_meta(exam: Exam) -> PublicExamMeta {
         is_published: exam.is_published,
         question_count: exam.questions.len(),
         questions,
+        schema_version: exam.schema_version,
+        visibility: exam.visibility,
+        exam_mode: exam.exam_mode,
+        review_policy: exam.review_policy,
+        leaderboard_mode: exam.leaderboard_mode,
+        leaderboard_public: exam.leaderboard_public,
+        has_password,
+        available_from: exam.available_from,
+        available_to: exam.available_to,
+        server_time_ms: chrono::Utc::now().timestamp_millis(),
+        anti_cheat_config: exam.anti_cheat_config,
+        scoring_rule: exam.scoring_rule,
+        dynamic_matrix_enabled: exam.dynamic_matrix_enabled,
+        creator_name: exam.creator_name,
     }
 }
 
-async fn load_exam_by_code_cached(state: &AppState, db: &mongodb::Database, code: &str) -> AppResult<Exam> {
+pub async fn load_exam_by_code_cached(state: &AppState, db: &mongodb::Database, code: &str) -> AppResult<Exam> {
     if let Some(cached) = state.cache.exams_by_code.get(code).await {
         state.cache.record_hit();
         return Ok(cached);
@@ -701,9 +921,32 @@ async fn load_exam_by_code_cached(state: &AppState, db: &mongodb::Database, code
 
 pub async fn get_public_exam(
     State(state): State<AppState>,
+    opt_auth: OptionalAuthUser,
     Path(share_code): Path<String>,
 ) -> AppResult<Response> {
     let code = share_code.trim().to_ascii_uppercase();
+    let db = state.db.get().await?;
+    let exam = load_exam_by_code_cached(&state, &db, &code).await?;
+    if exam.visibility == Visibility::Private {
+        let allowed = opt_auth
+            .0
+            .as_ref()
+            .map(|u| crate::access::can_manage_exam(&exam, u))
+            .unwrap_or(false);
+        if !allowed {
+            return Err(AppError::forbidden(
+                "EXAM_PRIVATE",
+                "Đề thi này đang ở chế độ riêng tư.",
+            ));
+        }
+        let meta = exam_to_public_meta(exam);
+        return Ok((
+            StatusCode::OK,
+            [(header::HeaderName::from_static("x-cache"), "BYPASS")],
+            Json(meta),
+        )
+            .into_response());
+    }
     if let Some(cached) = state.cache.public_exams.get(&code).await {
         state.cache.record_hit();
         return Ok((
@@ -715,8 +958,6 @@ pub async fn get_public_exam(
     }
     state.cache.record_miss();
 
-    let db = state.db.get().await?;
-    let exam = load_exam_by_code_cached(&state, &db, &code).await?;
     let meta = exam_to_public_meta(exam);
     state.cache.public_exams.insert(code, meta.clone()).await;
 
@@ -738,13 +979,65 @@ pub async fn start_public_exam(
     let code = share_code.trim().to_ascii_uppercase();
     let db = state.db.get().await?;
     let exam = load_exam_by_code_cached(&state, &db, &code).await?;
+    start_exam_inner(&state, &db, exam, opt_auth, headers, req).await
+}
 
+pub async fn start_exam_inner(
+    state: &AppState,
+    db: &mongodb::Database,
+    exam: Exam,
+    opt_auth: OptionalAuthUser,
+    headers: axum::http::HeaderMap,
+    req: StartExamRequest,
+) -> AppResult<Json<StartExamResponse>> {
     if !exam.is_published {
         return Err(AppError::forbidden(
             "EXAM_CLOSED",
             "Đề thi hiện đang tạm đóng.",
         ));
     }
+
+    if exam.visibility == Visibility::Private {
+        let allowed = opt_auth
+            .0
+            .as_ref()
+            .map(|u| crate::access::can_manage_exam(&exam, u))
+            .unwrap_or(false);
+        if !allowed {
+            return Err(AppError::forbidden(
+                "EXAM_PRIVATE",
+                "Đề thi này đang ở chế độ riêng tư.",
+            ));
+        }
+    }
+
+    // Password protection check (zero leakage; verified via room token JWT)
+    if let Some(pw_hash) = exam.access_password_hash.as_deref().filter(|s| !s.is_empty()) {
+        let _ = pw_hash;
+        let token = req
+            .room_token
+            .as_deref()
+            .map(str::to_string)
+            .or_else(|| extract_room_token(&headers));
+        let ok = token
+            .as_deref()
+            .map(|t| verify_exam_room_token(t, &exam.id, &state.config.jwt_secret))
+            .unwrap_or(false);
+        if !ok {
+            return Err(AppError::forbidden(
+                "PASSWORD_REQUIRED",
+                "Đề thi yêu cầu mật khẩu phòng thi. Vui lòng nhập mật khẩu trước khi bắt đầu.",
+            ));
+        }
+    }
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    check_exam_schedule(
+        exam.available_from.as_deref(),
+        exam.available_to.as_deref(),
+        now_ms,
+        false,
+    )?;
 
     if exam.require_login && opt_auth.0.is_none() {
         return Err(AppError::unauthorized(
@@ -767,7 +1060,7 @@ pub async fn start_public_exam(
         return Err(AppError::bad_request("Vui lòng nhập họ và tên để bắt đầu làm bài."));
     };
 
-    // Enforce max_attempts
+    // Enforce max_attempts (0 = Unlimited!)
     let subs_col = db.collection::<Submission>("submissions");
     let prior_attempts = if let Some(ref sid) = student_id {
         subs_col
@@ -780,51 +1073,72 @@ pub async fn start_public_exam(
     } else {
         0
     };
-    if prior_attempts >= exam.max_attempts as u64 {
-        return Err(AppError::forbidden(
-            "MAX_ATTEMPTS_REACHED",
-            format!("Bạn đã hết số lượt làm bài cho phép ({} lượt).", exam.max_attempts),
-        ));
-    }
+    check_max_attempts(exam.max_attempts, prior_attempts)?;
 
-    let mut q_order: Vec<usize> = (0..exam.questions.len()).collect();
-    if exam.shuffle_questions {
-        shuffle_usize(&mut q_order);
-    }
-
-    let mut option_orders: Vec<Vec<usize>> = Vec::with_capacity(exam.questions.len());
-    let mut started_questions: Vec<StartedQuestion> = Vec::with_capacity(exam.questions.len());
-
-    for &orig_q_idx in &q_order {
-        let q = &exam.questions[orig_q_idx];
-        let mut opt_order: Vec<usize> = (0..q.options.len()).collect();
-        if exam.shuffle_options {
-            shuffle_usize(&mut opt_order);
+    // Resolve question pool: Dynamic Matrix OR static sub-exam OR exam.questions
+    let mut sub_exam_code = exam.sub_exam_code.clone();
+    let pool_questions: Vec<Question> = if exam.dynamic_matrix_enabled {
+        if let Some(ref matrix_id) = exam.matrix_id {
+            if let Some(matrix) = db
+                .collection::<ExamMatrix>("exam_matrices")
+                .find_one(doc! { "id": matrix_id })
+                .await?
+            {
+                let mut bank_pool: Vec<Question> = exam.questions.clone();
+                if !matrix.bank_ids.is_empty() {
+                    let bank_items = db
+                        .collection::<QuestionBankItem>("question_bank")
+                        .find(doc! { "bank_id": { "$in": &matrix.bank_ids } })
+                        .await?
+                        .try_collect::<Vec<_>>()
+                        .await?;
+                    bank_pool.extend(bank_items.into_iter().map(bank_item_to_question));
+                }
+                sub_exam_code = Some(format!("DYN-{}", generate_short_code(4)));
+                sample_questions_by_matrix(&bank_pool, &matrix.rules)?
+            } else {
+                exam.questions.clone()
+            }
+        } else {
+            exam.questions.clone()
         }
-        let shuffled_opts = opt_order
-            .iter()
-            .filter_map(|&idx| q.options.get(idx).cloned())
-            .collect();
-        started_questions.push(StartedQuestion {
-            id: q.id.clone(),
-            content: q.content.clone(),
-            options: shuffled_opts,
-            option_order: opt_order.clone(),
-            topic_tag: q.topic_tag.clone(),
-            difficulty: q.difficulty.clone(),
-            image_url: q.image_url.clone(),
-        });
-        option_orders.push(opt_order);
-    }
+    } else {
+        exam.questions.clone()
+    };
 
-    let now_ms = chrono::Utc::now().timestamp_millis();
-    let expires_at_ms = now_ms + (exam.duration_minutes as i64) * 60 * 1000;
     let attempt_id = Uuid::new_v4().to_string();
+    let available_to_ms = parse_iso_ms(exam.available_to.as_deref());
+    let snapshot = build_attempt_snapshot(
+        &attempt_id,
+        &exam,
+        &pool_questions,
+        sub_exam_code.clone(),
+        available_to_ms,
+        now_ms,
+    );
 
+    // Persist non-expiring immutable snapshot FIRST
+    db.collection::<AttemptSnapshot>("attempt_snapshots")
+        .insert_one(&snapshot)
+        .await?;
+
+    let started_questions: Vec<StartedQuestion> = snapshot
+        .questions
+        .iter()
+        .map(snapshot_q_to_started)
+        .collect();
+    let q_order: Vec<usize> = (0..snapshot.questions.len()).collect();
+    let option_orders: Vec<Vec<usize>> = snapshot
+        .questions
+        .iter()
+        .map(|q| q.option_order.clone())
+        .collect();
+
+    let expires_at_ms = now_ms + (exam.duration_minutes as i64) * 60 * 1000;
     let attempt = ExamAttempt {
         attempt_id: attempt_id.clone(),
         exam_id: exam.id.clone(),
-        share_code: code,
+        share_code: exam.share_code.clone(),
         student_id,
         guest_session_id,
         student_name,
@@ -834,6 +1148,13 @@ pub async fn start_public_exam(
         started_at_ms: now_ms,
         expires_at_ms,
         submitted: false,
+        exam_mode: exam.exam_mode,
+        sub_exam_code: sub_exam_code.clone(),
+        snapshot_id: Some(attempt_id.clone()),
+        draft_answers: Vec::new(),
+        draft_timings: Vec::new(),
+        draft_updated_at_ms: None,
+        cheat_violation_count: 0,
         created_at: BsonDateTime::now(),
     };
 
@@ -850,8 +1171,91 @@ pub async fn start_public_exam(
         expires_at_ms,
         server_time_ms: now_ms,
         show_result_immediately: exam.show_result_immediately,
+        exam_mode: exam.exam_mode,
+        review_policy: exam.review_policy,
+        sub_exam_code,
+        anti_cheat_config: exam.anti_cheat_config,
         questions: started_questions,
     }))
+}
+
+pub fn snapshot_q_to_started(q: &crate::models::QuestionSnapshot) -> StartedQuestion {
+    let shuffled_opts = if q.question_type == QuestionType::McqSingle {
+        q.option_order
+            .iter()
+            .filter_map(|&idx| q.options.get(idx).cloned())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let shuffled_tf: Vec<PublicTrueFalseSubItem> = if q.question_type == QuestionType::TrueFalseGroup {
+        let ord: Vec<usize> = if q.sub_item_order.len() == q.true_false_items.len() {
+            q.sub_item_order.clone()
+        } else {
+            (0..q.true_false_items.len()).collect()
+        };
+        ord.into_iter()
+            .filter_map(|idx| {
+                q.true_false_items.get(idx).map(|it| PublicTrueFalseSubItem {
+                    id: it.id.clone(),
+                    content: it.content.clone(),
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    StartedQuestion {
+        id: q.id.clone(),
+        section: q.section,
+        question_type: q.question_type,
+        content: q.content.clone(),
+        options: shuffled_opts,
+        option_order: q.option_order.clone(),
+        true_false_items: shuffled_tf,
+        sub_item_order: q.sub_item_order.clone(),
+        unit: q.unit.clone(),
+        allow_essay_images: q.allow_essay_images,
+        points_centi: q.points_centi,
+        topic_tag: q.topic_tag.clone(),
+        chapter: q.chapter.clone(),
+        difficulty: q.difficulty.clone(),
+        image_url: q.image_url.clone(),
+        mermaid_diagram: q.mermaid_diagram.clone(),
+        interactive_graph: q.interactive_graph.clone(),
+    }
+}
+
+pub fn bank_item_to_question(b: QuestionBankItem) -> Question {
+    Question {
+        id: b.id,
+        content: b.content,
+        options: b.options,
+        correct_index: b.correct_index,
+        explanation: b.explanation,
+        topic_tag: b.topic_tag,
+        difficulty: b.difficulty,
+        image_url: b.image_url,
+        question_type: b.question_type,
+        section: b.section,
+        points_centi: b.points_centi,
+        scoring_rule: b.scoring_rule,
+        pinned_option_indices: b.pinned_option_indices,
+        true_false_items: b.true_false_items,
+        accepted_answers: b.accepted_answers,
+        numeric_tolerance: b.numeric_tolerance,
+        unit: b.unit,
+        sample_answer: b.sample_answer,
+        rubric_criteria: b.rubric_criteria,
+        rounding_step_centi: b.rounding_step_centi,
+        allow_essay_images: b.allow_essay_images,
+        cognitive_level: b.cognitive_level,
+        chapter: b.chapter,
+        tags: b.tags,
+        hint: b.hint,
+        mermaid_diagram: b.mermaid_diagram,
+        interactive_graph: b.interactive_graph,
+    }
 }
 
 pub async fn submit_public_exam(
@@ -881,14 +1285,53 @@ pub async fn submit_public_exam(
             AppError::conflict("Phiên làm bài không hợp lệ hoặc đã được nộp trước đó.")
         })?;
 
-    // Enforce server-side timer with 15s grace window for network latency
+    // Enforce server-side timer & schedule window with 15s grace window for network latency
     let now_ms = chrono::Utc::now().timestamp_millis();
+    check_exam_schedule(
+        exam.available_from.as_deref(),
+        exam.available_to.as_deref(),
+        now_ms,
+        true,
+    )?;
     let is_late = now_ms > attempt.expires_at_ms + 15_000;
-    let raw_elapsed_secs = ((now_ms - attempt.started_at_ms).max(0) / 1000) as u64;
-    let max_secs = (exam.duration_minutes as u64) * 60 + 15;
-    let time_spent_seconds = raw_elapsed_secs.min(max_secs);
+    let max_ms = ((exam.duration_minutes as u64) * 60 + 15) * 1000;
+    let duration_ms = ((now_ms - attempt.started_at_ms).max(0) as u64).min(max_ms);
+    let time_spent_seconds = duration_ms / 1000;
 
-    let (score, correct_count, details) = grade_answers(&exam.questions, &req.answers);
+    // Grade against immutable AttemptSnapshot (never mutated parent exam!)
+    let snapshot_opt = db
+        .collection::<AttemptSnapshot>("attempt_snapshots")
+        .find_one(doc! { "attempt_id": &attempt.attempt_id })
+        .await?;
+    let snapshot = match snapshot_opt {
+        Some(s) => s,
+        None => build_attempt_snapshot(
+            &attempt.attempt_id,
+            &exam,
+            &exam.questions,
+            attempt.sub_exam_code.clone(),
+            parse_iso_ms(exam.available_to.as_deref()),
+            attempt.started_at_ms,
+        ),
+    };
+
+    let has_healthy_ai = state.gemini.summary().await.healthy > 0;
+    let effective_answers = if req.answers.is_empty() && !attempt.draft_answers.is_empty() {
+        attempt.draft_answers.clone()
+    } else {
+        req.answers.clone()
+    };
+    let graded = grade_snapshot(&snapshot, &effective_answers, &HashMap::new(), has_healthy_ai);
+
+    // Attach cheat logs collected during this attempt
+    let cheat_logs = db
+        .collection::<crate::models::CheatLogEntry>("cheat_logs")
+        .find(doc! { "attempt_id": &attempt.attempt_id })
+        .sort(doc! { "timestamp_ms": 1 })
+        .await?
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap_or_default();
 
     let student_id = opt_auth
         .0
@@ -917,31 +1360,61 @@ pub async fn submit_public_exam(
     let submission = Submission {
         id: submission_id.clone(),
         exam_id: exam.id.clone(),
-        attempt_id: Some(attempt.attempt_id),
+        attempt_id: Some(attempt.attempt_id.clone()),
         exam_title: exam.title.clone(),
         subject: exam.subject.clone(),
         share_code: exam.share_code.clone(),
-        student_id,
+        student_id: student_id.clone(),
         guest_session_id,
         student_name,
         class_name,
-        answers: req.answers,
+        answers: effective_answers,
         question_timings: req.question_timings,
-        score,
-        correct_count,
-        total_questions: exam.questions.len(),
+        score: graded.score,
+        correct_count: graded.correct_count,
+        total_questions: graded.total_questions,
         time_spent_seconds,
-        tab_switch_count: req.tab_switch_count,
+        tab_switch_count: req.tab_switch_count.max(attempt.cheat_violation_count),
         is_late,
         client_id: None,
         submitted_at: now_iso(),
+        schema_version: snapshot.schema_version,
+        total_score_centi: Some(graded.total_score_centi),
+        max_score_centi: Some(graded.max_score_centi),
+        duration_ms,
+        submitted_at_ms: now_ms,
+        status: graded.status,
+        graded_by: graded.graded_by,
+        exam_mode: snapshot.exam_mode,
+        sub_exam_code: snapshot.sub_exam_code.clone(),
+        snapshot_id: Some(attempt.attempt_id.clone()),
+        section_scores: graded.section_scores.clone(),
+        question_results: graded.details.clone(),
+        cheat_logs,
     };
 
     db.collection::<Submission>("submissions")
         .insert_one(&submission)
         .await?;
 
-    // Non-blocking background post-processing (instant response to student)
+    // Non-blocking background AI essay grading (only when healthy Gemini key exists!)
+    if has_healthy_ai {
+        for qid in &graded.pending_essay_question_ids {
+            state.worker.try_send(BgJob::GradeEssay {
+                submission_id: submission_id.clone(),
+                attempt_id: attempt.attempt_id.clone(),
+                question_id: qid.clone(),
+            });
+        }
+    }
+
+    if student_id.is_some() {
+        state.worker.try_send(BgJob::RecordMistakes {
+            submission_id: submission_id.clone(),
+            attempt_id: attempt.attempt_id.clone(),
+        });
+    }
+
     state.worker.try_send(BgJob::InvalidateLeaderboard {
         exam_id: exam.id.clone(),
     });
@@ -950,40 +1423,101 @@ pub async fn submit_public_exam(
     });
     state.worker.try_send(BgJob::RecordAuditEvent {
         kind: "EXAM_SUBMITTED".to_string(),
-        message: format!("{} nộp đề {} ({:.2}/10)", submission.student_name, exam.share_code, score),
+        message: format!(
+            "{} nộp đề {} ({:.2}/{:.2})",
+            submission.student_name,
+            exam.share_code,
+            graded.score,
+            graded.max_score_centi as f64 / 100.0
+        ),
         actor: Some(submission.student_name.clone()),
     });
 
-    if exam.show_result_immediately {
-        Ok(Json(SubmitExamResponse {
+    // Enforce review_policy strictly!
+    let effective_policy = if !exam.show_result_immediately && exam.review_policy == ReviewPolicy::ImmediateFull {
+        ReviewPolicy::ScoreOnly
+    } else {
+        exam.review_policy
+    };
+    let access = evaluate_review_access(effective_policy, snapshot.available_to_ms, now_ms);
+
+    match access {
+        ReviewAccessLevel::Full => Ok(Json(SubmitExamResponse {
             submission_id,
             show_result_immediately: true,
-            score: Some(score),
-            correct_count: Some(correct_count),
-            total_questions: exam.questions.len(),
+            review_policy: effective_policy,
+            review_access: "FULL".to_string(),
+            review_available_at: exam.available_to.clone(),
+            status: graded.status,
+            score: Some(graded.score),
+            total_score_centi: Some(graded.total_score_centi),
+            max_score_centi: Some(graded.max_score_centi),
+            correct_count: Some(graded.correct_count),
+            total_questions: graded.total_questions,
             time_spent_seconds,
-            tab_switch_count: req.tab_switch_count,
+            duration_ms,
+            tab_switch_count: submission.tab_switch_count,
             is_late,
-            message: if is_late {
+            message: if graded.has_pending_essay {
+                if has_healthy_ai {
+                    "Đã nộp bài! Các câu tự luận đang được AI chấm ngầm theo rubric."
+                        .to_string()
+                } else {
+                    "Đã nộp bài! Câu tự luận đang chờ giáo viên chấm tay (chưa cấu hình GEMINI_API_KEYS)."
+                        .to_string()
+                }
+            } else if is_late {
                 "Bài làm đã được ghi nhận (nộp quá giờ nhẹ).".to_string()
             } else {
                 "Nộp bài thành công!".to_string()
             },
-            details: Some(details),
-        }))
-    } else {
-        Ok(Json(SubmitExamResponse {
+            section_scores: Some(graded.section_scores),
+            details: Some(graded.details),
+        })),
+        ReviewAccessLevel::ScoreOnly => Ok(Json(SubmitExamResponse {
             submission_id,
             show_result_immediately: false,
-            score: None,
-            correct_count: None,
-            total_questions: exam.questions.len(),
+            review_policy: effective_policy,
+            review_access: "SCORE_ONLY".to_string(),
+            review_available_at: exam.available_to.clone(),
+            status: graded.status,
+            score: Some(graded.score),
+            total_score_centi: Some(graded.total_score_centi),
+            max_score_centi: Some(graded.max_score_centi),
+            correct_count: Some(graded.correct_count),
+            total_questions: graded.total_questions,
             time_spent_seconds,
-            tab_switch_count: req.tab_switch_count,
+            duration_ms,
+            tab_switch_count: submission.tab_switch_count,
             is_late,
-            message: "Đã nộp bài thành công! Giáo viên sẽ công bố điểm sau khi kết thúc đợt thi.".to_string(),
+            message: if effective_policy == ReviewPolicy::AfterDeadline {
+                "Đã nộp bài! Đáp án chi tiết sẽ mở sau khi hết thời gian thi.".to_string()
+            } else {
+                "Đã nộp bài! Đề thi chỉ hiển thị điểm số và phân tích phần.".to_string()
+            },
+            section_scores: Some(graded.section_scores),
             details: None,
-        }))
+        })),
+        ReviewAccessLevel::Disabled => Ok(Json(SubmitExamResponse {
+            submission_id,
+            show_result_immediately: false,
+            review_policy: effective_policy,
+            review_access: "DISABLED".to_string(),
+            review_available_at: None,
+            status: graded.status,
+            score: None,
+            total_score_centi: None,
+            max_score_centi: None,
+            correct_count: None,
+            total_questions: graded.total_questions,
+            time_spent_seconds,
+            duration_ms,
+            tab_switch_count: submission.tab_switch_count,
+            is_late,
+            message: "Đã nộp bài thành công! Giáo viên đã tắt tính năng xem lại bài.".to_string(),
+            section_scores: None,
+            details: None,
+        })),
     }
 }
 
@@ -996,35 +1530,22 @@ pub async fn get_leaderboard(
     auth: AuthUser,
     Path(id): Path<String>,
 ) -> AppResult<Response> {
-    auth.require_teacher_or_admin()?;
     let db = state.db.get().await?;
     let exam = find_owned_exam(&db, &id, &auth).await?;
-
-    if let Some(cached) = state.cache.leaderboards.get(&exam.id).await {
-        state.cache.record_hit();
-        return Ok((
-            StatusCode::OK,
-            [(header::HeaderName::from_static("x-cache"), "HIT")],
-            Json(cached),
-        )
-            .into_response());
-    }
-    state.cache.record_miss();
 
     let subs = db
         .collection::<Submission>("submissions")
         .find(doc! { "exam_id": &exam.id })
-        .sort(doc! { "score": -1, "time_spent_seconds": 1 })
+        .sort(doc! { "total_score_centi": -1, "duration_ms": 1, "submitted_at_ms": 1 })
         .await?
         .try_collect::<Vec<_>>()
         .await?;
-    let lb: Vec<LeaderboardEntry> = crate::analytics::build_leaderboard(&subs);
-    state.cache.leaderboards.insert(exam.id, lb.clone()).await;
+    let lb = build_azota_leaderboard(&subs, exam.leaderboard_mode, None, None, Some(&auth.user.id));
 
     Ok((
         StatusCode::OK,
         [(header::HeaderName::from_static("x-cache"), "MISS")],
-        Json(lb),
+        Json(lb.entries),
     )
         .into_response())
 }
@@ -1034,7 +1555,6 @@ pub async fn get_analytics(
     auth: AuthUser,
     Path(id): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
-    auth.require_teacher_or_admin()?;
     let db = state.db.get().await?;
     let exam = find_owned_exam(&db, &id, &auth).await?;
     let subs = db
@@ -1045,10 +1565,24 @@ pub async fn get_analytics(
         .try_collect::<Vec<_>>()
         .await?;
     let analytics = compute_analytics(&exam.questions, &subs);
+    let azota_lb = build_azota_leaderboard(&subs, exam.leaderboard_mode, None, None, Some(&auth.user.id));
+    let all_details: Vec<SubmissionDetail> = subs.iter().flat_map(|s| s.question_results.clone()).collect();
+    let (cognitive_breakdown, topic_breakdown) = build_cognitive_and_topic_breakdown(&all_details);
+    let cheat_logs = db
+        .collection::<crate::models::CheatLogEntry>("cheat_logs")
+        .find(doc! { "exam_id": &exam.id })
+        .sort(doc! { "timestamp_ms": -1 })
+        .limit(200)
+        .await?
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap_or_default();
+
     Ok(Json(json!({
         "exam_id": exam.id,
         "title": exam.title,
         "share_code": exam.share_code,
+        "leaderboard_mode": exam.leaderboard_mode,
         "total_submissions": analytics.total_submissions,
         "mean": analytics.mean,
         "median": analytics.median,
@@ -1056,7 +1590,10 @@ pub async fn get_analytics(
         "max": analytics.max,
         "histogram": analytics.histogram,
         "item_analysis": analytics.item_analysis,
-        "leaderboard": analytics.leaderboard,
+        "leaderboard": azota_lb.entries,
+        "cognitive_breakdown": cognitive_breakdown,
+        "topic_breakdown": topic_breakdown,
+        "cheat_logs": cheat_logs,
         "submissions": subs,
     })))
 }
@@ -1066,18 +1603,34 @@ pub async fn export_csv(
     auth: AuthUser,
     Path(id): Path<String>,
 ) -> AppResult<Response> {
-    auth.require_teacher_or_admin()?;
     let db = state.db.get().await?;
     let exam = find_owned_exam(&db, &id, &auth).await?;
     let subs = db
         .collection::<Submission>("submissions")
         .find(doc! { "exam_id": &exam.id })
-        .sort(doc! { "score": -1, "time_spent_seconds": 1 })
+        .sort(doc! { "total_score_centi": -1, "duration_ms": 1, "submitted_at_ms": 1 })
         .await?
         .try_collect::<Vec<_>>()
         .await?;
-    let leaderboard = crate::analytics::build_leaderboard(&subs);
-    let csv = export_submissions_csv(&exam.title, &leaderboard);
+    let azota_lb = build_azota_leaderboard(&subs, exam.leaderboard_mode, None, None, Some(&auth.user.id));
+    let leaderboard: Vec<crate::analytics::LeaderboardEntry> = azota_lb
+        .entries
+        .into_iter()
+        .map(|e| crate::analytics::LeaderboardEntry {
+            submission_id: e.submission_id,
+            name: e.name,
+            class_name: e.class_name,
+            score: e.score,
+            correct_count: e.correct_count,
+            total_questions: e.total_questions,
+            time_spent_seconds: e.time_spent_seconds,
+            tab_switch_count: e.tab_switch_count,
+            is_late: e.is_late,
+            submitted_at: e.submitted_at,
+            rank: e.rank,
+        })
+        .collect();
+    let csv = crate::analytics::export_submissions_csv(&exam.title, &leaderboard);
     let file_name = format!("bang-diem-{}.csv", exam.share_code);
 
     Ok((
@@ -1204,7 +1757,7 @@ pub async fn explain_question(
 // HELPERS
 // =========================================================================
 
-async fn find_owned_exam(db: &mongodb::Database, id: &str, auth: &AuthUser) -> AppResult<Exam> {
+pub async fn find_owned_exam(db: &mongodb::Database, id: &str, auth: &AuthUser) -> AppResult<Exam> {
     let exam = db
         .collection::<Exam>("exams")
         .find_one(doc! { "id": id })
@@ -1219,7 +1772,7 @@ async fn find_owned_exam(db: &mongodb::Database, id: &str, auth: &AuthUser) -> A
     Ok(exam)
 }
 
-async fn unique_share_code(col: &mongodb::Collection<Exam>) -> AppResult<String> {
+pub async fn unique_share_code(col: &mongodb::Collection<Exam>) -> AppResult<String> {
     for _ in 0..10 {
         let code = generate_short_code(6);
         if col.find_one(doc! { "share_code": &code }).await?.is_none() {
@@ -1242,11 +1795,31 @@ fn sanitize_questions(raw: Vec<Question>) -> AppResult<Vec<Question>> {
         if q.content.is_empty() {
             continue;
         }
-        if q.options.len() < 2 {
-            return Err(AppError::bad_request("Mỗi câu hỏi cần ít nhất 2 phương án trả lời."));
+        match q.question_type {
+            QuestionType::McqSingle => {
+                if q.options.len() < 2 {
+                    return Err(AppError::bad_request("Mỗi câu trắc nghiệm nhiều lựa chọn cần ít nhất 2 phương án."));
+                }
+                if q.correct_index >= q.options.len() {
+                    return Err(AppError::bad_request("Chỉ số đáp án đúng vượt quá số phương án."));
+                }
+                q.section = ExamSection::PartI;
+            }
+            QuestionType::TrueFalseGroup => {
+                if q.true_false_items.is_empty() {
+                    return Err(AppError::bad_request("Câu Đúng/Sai cần ít nhất 1 mệnh đề con."));
+                }
+                q.section = ExamSection::PartIi;
+            }
+            QuestionType::ShortAnswer => {
+                q.section = ExamSection::PartIii;
+            }
+            QuestionType::Essay => {
+                q.section = ExamSection::PartIv;
+            }
         }
-        if q.correct_index >= q.options.len() {
-            return Err(AppError::bad_request("Chỉ số đáp án đúng vượt quá số phương án."));
+        if q.points_centi.map(|p| p <= 0).unwrap_or(true) {
+            q.points_centi = Some(q.question_type.default_points_centi());
         }
         out.push(q);
     }
@@ -1291,7 +1864,7 @@ fn parse_questions_from_json(arr: &[serde_json::Value]) -> Vec<Question> {
             .get("difficulty")
             .and_then(|v| v.as_str())
             .unwrap_or("medium")
-            .to_ascii_lowercase()
+            .to_lowercase()
             .as_str()
         {
             "easy" | "dễ" => "easy",
@@ -1300,28 +1873,18 @@ fn parse_questions_from_json(arr: &[serde_json::Value]) -> Vec<Question> {
         }
         .to_string();
 
-        out.push(Question {
-            id: Uuid::new_v4().to_string(),
-            content: content.to_string(),
+        out.push(Question::mcq_simple(
+            Uuid::new_v4().to_string(),
+            content.to_string(),
             options,
             correct_index,
             explanation,
             topic_tag,
             difficulty,
-            image_url: None,
-        });
+            None,
+        ));
     }
     out
-}
-
-fn shuffle_usize(slice: &mut [usize]) {
-    if slice.len() <= 1 {
-        return;
-    }
-    for i in (1..slice.len()).rev() {
-        let j = (OsRng.next_u64() as usize) % (i + 1);
-        slice.swap(i, j);
-    }
 }
 
 fn fallback_exam_questions(topic: &str, subject: &str, count: usize) -> Vec<Question> {
@@ -1380,20 +1943,316 @@ fn fallback_exam_questions(topic: &str, subject: &str, count: usize) -> Vec<Ques
     (0..count)
         .map(|i| {
             let (content, options, correct_index, explanation, difficulty) = &templates[i % templates.len()];
-            Question {
-                id: Uuid::new_v4().to_string(),
-                content: if i < templates.len() {
+            Question::mcq_simple(
+                Uuid::new_v4().to_string(),
+                if i < templates.len() {
                     content.clone()
                 } else {
                     format!("[Mở rộng #{}] {}", i + 1, content)
                 },
-                options: options.clone(),
-                correct_index: *correct_index,
-                explanation: (*explanation).to_string(),
-                topic_tag: if subject.trim().is_empty() { t.to_string() } else { subject.trim().to_string() },
-                difficulty: (*difficulty).to_string(),
-                image_url: None,
-            }
+                options.clone(),
+                *correct_index,
+                (*explanation).to_string(),
+                if subject.trim().is_empty() { t.to_string() } else { subject.trim().to_string() },
+                (*difficulty).to_string(),
+                None,
+            )
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{RubricCriterion, TrueFalseSubItem};
+
+    fn rich_exam_with_secrets() -> Exam {
+        let now = now_iso();
+        let mcq = Question {
+            id: "q1".into(),
+            content: "2 + 2 = ?".into(),
+            options: vec!["3".into(), "4".into(), "5".into(), "6".into()],
+            correct_index: 1,
+            explanation: "SECRET_MCQ_EXPLANATION".into(),
+            topic_tag: "So hoc".into(),
+            difficulty: "easy".into(),
+            image_url: None,
+            question_type: QuestionType::McqSingle,
+            section: ExamSection::PartI,
+            points_centi: Some(25),
+            scoring_rule: None,
+            pinned_option_indices: vec![],
+            true_false_items: vec![],
+            accepted_answers: vec![],
+            numeric_tolerance: None,
+            unit: None,
+            sample_answer: None,
+            rubric_criteria: vec![],
+            rounding_step_centi: None,
+            allow_essay_images: false,
+            cognitive_level: crate::models::CognitiveLevel::Remember,
+            chapter: "C1".into(),
+            tags: vec![],
+            hint: "SECRET_HINT".into(),
+            mermaid_diagram: None,
+            interactive_graph: None,
+        };
+        let tf = Question {
+            id: "q2".into(),
+            content: "Xét tính đúng/sai:".into(),
+            options: vec![],
+            correct_index: 0,
+            explanation: "SECRET_TF_EXPLANATION".into(),
+            topic_tag: "Ham so".into(),
+            difficulty: "medium".into(),
+            image_url: None,
+            question_type: QuestionType::TrueFalseGroup,
+            section: ExamSection::PartIi,
+            points_centi: Some(100),
+            scoring_rule: None,
+            pinned_option_indices: vec![],
+            true_false_items: vec![
+                TrueFalseSubItem { id: "a".into(), content: "Mệnh đề a".into(), is_true: true },
+                TrueFalseSubItem { id: "b".into(), content: "Mệnh đề b".into(), is_true: false },
+            ],
+            accepted_answers: vec![],
+            numeric_tolerance: None,
+            unit: None,
+            sample_answer: None,
+            rubric_criteria: vec![],
+            rounding_step_centi: None,
+            allow_essay_images: false,
+            cognitive_level: crate::models::CognitiveLevel::Understand,
+            chapter: "C1".into(),
+            tags: vec![],
+            hint: "SECRET_TF_HINT".into(),
+            mermaid_diagram: None,
+            interactive_graph: None,
+        };
+        let sa = Question {
+            id: "q3".into(),
+            content: "Nghiệm x = ?".into(),
+            options: vec![],
+            correct_index: 0,
+            explanation: "SECRET_SA_EXPLANATION".into(),
+            topic_tag: "Dai so".into(),
+            difficulty: "medium".into(),
+            image_url: None,
+            question_type: QuestionType::ShortAnswer,
+            section: ExamSection::PartIii,
+            points_centi: Some(50),
+            scoring_rule: None,
+            pinned_option_indices: vec![],
+            true_false_items: vec![],
+            accepted_answers: vec!["12.5".into(), "12,5".into()],
+            numeric_tolerance: Some(0.01),
+            unit: Some("cm".into()),
+            sample_answer: None,
+            rubric_criteria: vec![],
+            rounding_step_centi: None,
+            allow_essay_images: false,
+            cognitive_level: crate::models::CognitiveLevel::Apply,
+            chapter: "C2".into(),
+            tags: vec![],
+            hint: "SECRET_SA_HINT".into(),
+            mermaid_diagram: None,
+            interactive_graph: None,
+        };
+        let essay = Question {
+            id: "q4".into(),
+            content: "Chứng minh định lý:".into(),
+            options: vec![],
+            correct_index: 0,
+            explanation: "SECRET_ESSAY_EXPLANATION".into(),
+            topic_tag: "Hinh hoc".into(),
+            difficulty: "hard".into(),
+            image_url: None,
+            question_type: QuestionType::Essay,
+            section: ExamSection::PartIv,
+            points_centi: Some(200),
+            scoring_rule: None,
+            pinned_option_indices: vec![],
+            true_false_items: vec![],
+            accepted_answers: vec![],
+            numeric_tolerance: None,
+            unit: None,
+            sample_answer: Some("SECRET_SAMPLE_ANSWER".into()),
+            rubric_criteria: vec![RubricCriterion {
+                id: "r1".into(),
+                description: "SECRET_RUBRIC_DESC".into(),
+                max_score_centi: 200,
+            }],
+            rounding_step_centi: Some(25),
+            allow_essay_images: true,
+            cognitive_level: crate::models::CognitiveLevel::HighApply,
+            chapter: "C3".into(),
+            tags: vec![],
+            hint: "SECRET_ESSAY_HINT".into(),
+            mermaid_diagram: None,
+            interactive_graph: None,
+        };
+
+        Exam {
+            id: "exam-sec-1".into(),
+            title: "Đề bảo mật v2".into(),
+            description: String::new(),
+            subject: "Toán".into(),
+            grade: "12".into(),
+            creator_id: "teacher-1".into(),
+            creator_name: "GV".into(),
+            class_id: None,
+            share_code: "SEC2026".into(),
+            duration_minutes: 90,
+            shuffle_questions: true,
+            shuffle_options: true,
+            require_login: false,
+            show_result_immediately: true,
+            ask_class_name: true,
+            max_attempts: 0,
+            is_published: true,
+            questions: vec![mcq, tf, sa, essay],
+            schema_version: 2,
+            visibility: Visibility::LinkOnly,
+            exam_mode: ExamMode::Exam,
+            review_policy: ReviewPolicy::ImmediateFull,
+            leaderboard_mode: LeaderboardMode::BestAttempt,
+            leaderboard_public: true,
+            access_password_hash: Some("$argon2id$v=19$m=19456,t=2,p=1$SUPER_SECRET_HASH".into()),
+            available_from: None,
+            available_to: None,
+            anti_cheat_config: AntiCheatConfig::default(),
+            shuffle_true_false_items: false,
+            scoring_rule: ScoringRule::default(),
+            matrix_id: None,
+            parent_exam_id: None,
+            sub_exam_code: None,
+            dynamic_matrix_enabled: false,
+            created_at: now.clone(),
+            updated_at: now,
+        }
+    }
+
+    fn assert_no_secret_keys_or_values(json_str: &str) {
+        for forbidden in [
+            "correct_index",
+            "is_true",
+            "accepted_answers",
+            "numeric_tolerance",
+            "sample_answer",
+            "rubric_criteria",
+            "explanation",
+            "access_password_hash",
+            "SECRET_MCQ_EXPLANATION",
+            "SECRET_TF_EXPLANATION",
+            "SECRET_SA_EXPLANATION",
+            "SECRET_ESSAY_EXPLANATION",
+            "SECRET_SAMPLE_ANSWER",
+            "SECRET_RUBRIC_DESC",
+            "SECRET_HINT",
+            "SUPER_SECRET_HASH",
+        ] {
+            assert!(
+                !json_str.contains(forbidden),
+                "LEAKED forbidden token `{forbidden}` in serialized payload: {json_str}"
+            );
+        }
+    }
+
+    #[test]
+    fn exam_never_serializes_password_hash() {
+        let exam = rich_exam_with_secrets();
+        let json_str = serde_json::to_string(&exam).expect("serialize exam");
+        assert!(!json_str.contains("access_password_hash"));
+        assert!(!json_str.contains("SUPER_SECRET_HASH"));
+    }
+
+    #[test]
+    fn public_exam_meta_never_leaks_answers_or_questions_when_password_protected() {
+        let exam_pw = rich_exam_with_secrets();
+        let meta_pw = exam_to_public_meta(exam_pw);
+        assert!(meta_pw.has_password);
+        assert!(meta_pw.questions.is_empty());
+        let json_pw = serde_json::to_string(&meta_pw).expect("serialize meta_pw");
+        assert_no_secret_keys_or_values(&json_pw);
+        assert!(!json_pw.contains("2 + 2 = ?"));
+
+        let mut exam_open = rich_exam_with_secrets();
+        exam_open.access_password_hash = None;
+        let meta_open = exam_to_public_meta(exam_open);
+        assert!(!meta_open.has_password);
+        assert_eq!(meta_open.questions.len(), 4);
+        let json_open = serde_json::to_string(&meta_open).expect("serialize meta_open");
+        assert_no_secret_keys_or_values(&json_open);
+    }
+
+    #[test]
+    fn start_exam_response_never_leaks_answers_or_rubric() {
+        let exam = rich_exam_with_secrets();
+        let snap = build_attempt_snapshot("att-1", &exam, &exam.questions, Some("101".into()), None, 1_000);
+        let started_qs: Vec<StartedQuestion> = snap.questions.iter().map(snapshot_q_to_started).collect();
+        let resp = StartExamResponse {
+            attempt_id: "att-1".into(),
+            exam_id: exam.id,
+            title: exam.title,
+            duration_minutes: exam.duration_minutes,
+            started_at_ms: 1_000,
+            expires_at_ms: 5_401_000,
+            server_time_ms: 1_000,
+            show_result_immediately: exam.show_result_immediately,
+            exam_mode: exam.exam_mode,
+            review_policy: exam.review_policy,
+            sub_exam_code: Some("101".into()),
+            anti_cheat_config: exam.anti_cheat_config,
+            questions: started_qs,
+        };
+        let json_str = serde_json::to_string(&resp).expect("serialize start resp");
+        assert_no_secret_keys_or_values(&json_str);
+    }
+
+    #[test]
+    fn snapshot_preserves_original_data_after_parent_exam_mutated() {
+        let mut exam = rich_exam_with_secrets();
+        let snap = build_attempt_snapshot("att-2", &exam, &exam.questions, None, None, 1_000);
+        // Mutate parent exam completely after attempt started
+        exam.questions[0].content = "MUTATED QUESTION".into();
+        exam.questions[0].correct_index = 3;
+        exam.questions[2].accepted_answers = vec!["999".into()];
+
+        let ans = vec![
+            AnswerEntry::mcq("q1".into(), Some(1)),
+            AnswerEntry {
+                question_id: "q3".into(),
+                selected_index: None,
+                tf_answers: None,
+                short_answer: Some("12,5".into()),
+                essay_text: None,
+                essay_media_ids: vec![],
+            },
+        ];
+        // ExamRoomPage maps dispIdx -> origIdx via `q.option_order[dispIdx]` before sending!
+        let q1_snap = snap.questions.iter().find(|q| q.id == "q1").unwrap();
+        let display_idx_for_orig_1 = q1_snap.option_order.iter().position(|&o| o == 1).unwrap();
+        assert_eq!(q1_snap.options[q1_snap.option_order[display_idx_for_orig_1]], "4");
+        let ans_fixed = vec![
+            AnswerEntry::mcq("q1".into(), Some(q1_snap.option_order[display_idx_for_orig_1])),
+            ans[1].clone(),
+        ];
+        let graded = grade_snapshot(&snap, &ans_fixed, &HashMap::new(), false);
+        let q1_res = graded.details.iter().find(|d| d.question_id == "q1").unwrap();
+        let q3_res = graded.details.iter().find(|d| d.question_id == "q3").unwrap();
+        assert!(q1_res.is_correct);
+        assert_eq!(q1_res.awarded_points_centi, 25);
+        assert!(q3_res.is_correct);
+        assert_eq!(q3_res.awarded_points_centi, 50);
+    }
+
+    #[test]
+    fn review_policy_levels_match_spec() {
+        let future = Some(2_000_000i64);
+        assert_eq!(evaluate_review_access(ReviewPolicy::ImmediateFull, future, 1_000), ReviewAccessLevel::Full);
+        assert_eq!(evaluate_review_access(ReviewPolicy::ScoreOnly, future, 1_000), ReviewAccessLevel::ScoreOnly);
+        assert_eq!(evaluate_review_access(ReviewPolicy::AfterDeadline, future, 1_000), ReviewAccessLevel::ScoreOnly);
+        assert_eq!(evaluate_review_access(ReviewPolicy::AfterDeadline, future, 2_000_000), ReviewAccessLevel::Full);
+        assert_eq!(evaluate_review_access(ReviewPolicy::Disabled, future, 9_999_999), ReviewAccessLevel::Disabled);
+    }
 }

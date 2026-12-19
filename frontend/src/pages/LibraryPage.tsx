@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
+  Atom,
   BookOpen,
   CheckCircle2,
   Cpu,
@@ -10,10 +11,12 @@ import {
   Flag,
   FlaskConical,
   HardDriveDownload,
+  LineChart,
   Plus,
   Printer,
   Search,
   ShieldCheck,
+  TerminalSquare,
   ThumbsUp,
   Trash2,
   X,
@@ -40,6 +43,13 @@ import type { LibraryAssetType, LibraryItem, LibraryManifestItem } from '@/types
 
 const SUBJECT_FILTERS = ['Tất cả', 'Toán học', 'Vật lí', 'Hóa học', 'Sinh học', 'Tin học', 'Tiếng Anh'];
 
+const LazyAlgoLab = React.lazy(() => import('@/components/labs/AlgorithmStudioLab'));
+const LazyMathLab = React.lazy(() => import('@/components/labs/MathInteractiveLab'));
+const LazyPhysicsLab = React.lazy(() => import('@/components/labs/PhysicsInteractiveLab'));
+const LazyChemLab = React.lazy(() => import('@/components/labs/ChemistryPeriodicLab'));
+
+type StudioKey = 'algo' | 'math' | 'physics' | 'chem' | null;
+
 export function LibraryPage() {
   const { user } = useAuth();
   const toast = useToast();
@@ -49,6 +59,10 @@ export function LibraryPage() {
   const [manifest, setManifest] = useState<LibraryManifestItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [offlineIds, setOfflineIds] = useState<Set<string>>(new Set());
+  const [activeStudio, setActiveStudio] = useState<StudioKey>(() => {
+    const s = new URLSearchParams(window.location.search).get('studio');
+    return s === 'algo' || s === 'math' || s === 'physics' || s === 'chem' ? s : null;
+  });
 
   const [query, setQuery] = useState('');
   const [assetTab, setAssetTab] = useState<'ALL' | LibraryAssetType>('ALL');
@@ -224,6 +238,10 @@ export function LibraryPage() {
 
   useEffect(() => {
     const slug = searchParams.get('open');
+    const studio = searchParams.get('studio');
+    if (studio === 'algo' || studio === 'math' || studio === 'physics' || studio === 'chem') {
+      setActiveStudio(studio);
+    }
     if (slug) {
       openAsset(slug);
       searchParams.delete('open');
@@ -465,6 +483,62 @@ export function LibraryPage() {
             <button type="button" onClick={openCreateModal} className="btn-accent text-xs">
               <Plus className="h-3.5 w-3.5" /> Thêm học liệu mới
             </button>
+          )}
+        </div>
+
+        {/* Built-in 60FPS Lazy-Loaded Interactive Simulation Studio (v2.5) */}
+        <div className="card space-y-4 p-4 sm:p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                Phòng thí nghiệm số trực quan 60FPS (Lazy-loaded, Zero-network)
+              </h2>
+              <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                Tính toán thuật toán, công thức Toán–Lý–Hóa trực tiếp trên trình duyệt — không dữ liệu giả.
+              </p>
+            </div>
+            {activeStudio && (
+              <button type="button" onClick={() => setActiveStudio(null)} className="btn-secondary px-2.5 py-1 text-xs">
+                <X className="h-3.5 w-3.5" /> Thu gọn Lab
+              </button>
+            )}
+          </div>
+          <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+            {[
+              { key: 'algo' as StudioKey, title: 'Tin học & DP Studio', desc: '0/1 Knapsack, LIS, LCS, Dijkstra, Quick/MergeSort', icon: TerminalSquare, tone: 'text-sky-600 dark:text-sky-400' },
+              { key: 'math' as StudioKey, title: 'Toán học Tương tác', desc: 'Đồ thị JSXGraph động & đường tròn lượng giác', icon: LineChart, tone: 'text-violet-600 dark:text-violet-400' },
+              { key: 'physics' as StudioKey, title: 'Vật lý 60FPS Canvas', desc: 'Mạch điện Ôm, Dao động lò xo, Thấu kính mỏng', icon: Atom, tone: 'text-emerald-600 dark:text-emerald-400' },
+              { key: 'chem' as StudioKey, title: 'Hóa học & Tư duy', desc: 'Bảng tuần hoàn, Mermaid Flowchart, Bảng nháp', icon: FlaskConical, tone: 'text-amber-600 dark:text-amber-400' },
+            ].map((s) => {
+              const Icon = s.icon;
+              const active = activeStudio === s.key;
+              return (
+                <button
+                  key={s.key}
+                  type="button"
+                  onClick={() => setActiveStudio(active ? null : s.key)}
+                  className={`rounded-xl border p-3.5 text-left transition-colors ${
+                    active
+                      ? 'border-accent-500 bg-accent-50/70 dark:border-accent-600 dark:bg-accent-950/40'
+                      : 'border-zinc-200 bg-zinc-50/60 hover:border-zinc-300 dark:border-zinc-800 dark:bg-zinc-950/50 dark:hover:border-zinc-700'
+                  }`}
+                >
+                  <Icon className={`h-5 w-5 ${s.tone}`} />
+                  <p className="mt-2 text-xs font-semibold text-zinc-900 dark:text-zinc-100">{s.title}</p>
+                  <p className="mt-0.5 text-[11px] text-zinc-500 dark:text-zinc-400">{s.desc}</p>
+                </button>
+              );
+            })}
+          </div>
+          {activeStudio && (
+            <div className="border-t border-zinc-200 pt-4 dark:border-zinc-800">
+              <Suspense fallback={<div className="rounded-xl border border-zinc-200 p-8 text-center text-xs text-zinc-500 dark:border-zinc-800">Đang nạp mô phỏng tương tác...</div>}>
+                {activeStudio === 'algo' && <LazyAlgoLab />}
+                {activeStudio === 'math' && <LazyMathLab />}
+                {activeStudio === 'physics' && <LazyPhysicsLab />}
+                {activeStudio === 'chem' && <LazyChemLab />}
+              </Suspense>
+            </div>
           )}
         </div>
 

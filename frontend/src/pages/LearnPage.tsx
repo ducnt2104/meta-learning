@@ -17,7 +17,7 @@ import { EmptyState } from '@/components/EmptyState';
 import { ConfirmModal } from '@/components/ConfirmModal';
 import { useAuth } from '@/contexts/AuthContext';
 import { useToast } from '@/contexts/ToastContext';
-import { api } from '@/lib/api';
+import { api, getAuthToken } from '@/lib/api';
 import {
   deleteLocalLearningPath,
   getGuestSessionId,
@@ -67,6 +67,35 @@ export function LearnPage() {
   const [goal, setGoal] = useState('understand');
   const [goalNote, setGoalNote] = useState('');
   const [startingDiagnostic, setStartingDiagnostic] = useState(false);
+  const [cacheHint, setCacheHint] = useState<{ cached: boolean; tier?: string } | null>(null);
+  const [streamExpected, setStreamExpected] = useState(8);
+  const [streamingMore, setStreamingMore] = useState(false);
+  const [streamSource, setStreamSource] = useState('');
+  const streamAbortRef = useRef<AbortController | null>(null);
+
+  // Warm-up connection & cache check when user selects level/goal
+  useEffect(() => {
+    if (stage !== 'onboarding' || !topic.trim()) {
+      setCacheHint(null);
+      return;
+    }
+    const levelObj = LEVELS.find((l) => l.value === level);
+    const goalObj = GOALS.find((g) => g.value === goal);
+    let active = true;
+    const t = window.setTimeout(() => {
+      api
+        .post<{ cached: boolean; tier?: string }>('/api/learning/warmup', {
+          topic: topic.trim(),
+          self_level: levelObj?.label || level,
+          goal: goalObj?.label || goal,
+        })
+        .then((res) => { if (active) setCacheHint(res); })
+        .catch(() => { if (active) setCacheHint(null); });
+    }, 150);
+    return () => { active = false; window.clearTimeout(t); };
+  }, [stage, topic, level, goal]);
+
+  useEffect(() => () => streamAbortRef.current?.abort(), []);
 
   // Diagnostic state
   const [activePath, setActivePath] = useState<LearningPath | null>(null);
@@ -249,58 +278,147 @@ export function LearnPage() {
     setStage('onboarding');
   };
 
-  const handleGenerateDiagnostic = async () => {
+  const handleGenerateDiagnostic = async (skipCache = false) => {
+    streamAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    streamAbortRef.current = ctrl;
+
     setStartingDiagnostic(true);
+    setStreamingMore(true);
+    setStreamExpected(8);
+    setStreamSource('');
+
+    const levelObj = LEVELS.find((l) => l.value === level);
+    const goalObj = GOALS.find((g) => g.value === goal);
+    const resolvedTopic = topic.trim() || sourceFilename || 'Chủ đề học tập';
+    const selfLevelStr = `${levelObj?.label || level}${levelNote.trim() ? ` — ${levelNote.trim()}` : ''}`;
+    const goalStr = `${goalObj?.label || goal}${goalNote.trim() ? ` — ${goalNote.trim()}` : ''}`;
+
     try {
-      const levelObj = LEVELS.find((l) => l.value === level);
-      const goalObj = GOALS.find((g) => g.value === goal);
-      const res = await api.post<Partial<LearningPath> & { path?: LearningPath; path_id?: string; time_limit_seconds?: number }>(
-        '/api/learning/onboarding-diagnostic',
-        {
-          topic: topic.trim() || sourceFilename || 'Chủ đề học tập',
-          document_text: extractedText.slice(0, 12000),
-          self_level: `${levelObj?.label || level}${levelNote.trim() ? ` — ${levelNote.trim()}` : ''}`,
-          goal: `${goalObj?.label || goal}${goalNote.trim() ? ` — ${goalNote.trim()}` : ''}`,
-          guest_session_id: getGuestSessionId(),
-        }
-      );
-      const rawObj = res.path || res;
-      const resolvedId = rawObj.id || res.path_id || '';
-      const pathData: LearningPath = {
-        id: resolvedId,
-        topic: rawObj.topic || topic.trim() || sourceFilename || 'Chủ đề học tập',
-        subject: rawObj.subject,
-        grade: rawObj.grade,
-        source_filename: rawObj.source_filename ?? sourceFilename,
-        self_level: rawObj.self_level || rawObj.current_level || levelObj?.label || level,
-        goal: rawObj.goal || rawObj.learning_goal || goalObj?.label || goal,
-        current_level: rawObj.current_level || rawObj.self_level || levelObj?.label || level,
-        learning_goal: rawObj.learning_goal || rawObj.goal || goalObj?.label || goal,
-        status: rawObj.status || 'diagnostic_pending',
-        diagnostic_questions: rawObj.diagnostic_questions || [],
-        diagnostic_report: rawObj.diagnostic_report ?? null,
-        modules: rawObj.modules || [],
-        guest_session_id: getGuestSessionId(),
-        created_at: rawObj.created_at || new Date().toISOString(),
-        updated_at: new Date().toISOString(),
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'X-Guest-Session-Id': getGuestSessionId(),
       };
-      if (!pathData.id || pathData.diagnostic_questions.length === 0) {
-        toast.error('Máy chủ chưa trả về bộ câu hỏi chẩn đoán. Vui lòng thử lại.');
-        return;
+      const tok = getAuthToken();
+      if (tok) headers.Authorization = `Bearer ${tok}`;
+
+      const resp = await fetch('/api/learning/onboarding-diagnostic/stream', {
+        method: 'POST',
+        headers,
+        signal: ctrl.signal,
+        body: JSON.stringify({
+          topic: resolvedTopic,
+          document_text: extractedText.slice(0, 6000),
+          self_level: selfLevelStr,
+          goal: goalStr,
+          guest_session_id: getGuestSessionId(),
+          skip_cache: skipCache,
+        }),
+      });
+      if (!resp.ok || !resp.body) {
+        throw new Error(`Không thể khởi tạo luồng câu hỏi (${resp.status})`);
       }
-      await saveLocalLearningPath(pathData);
-      setActivePath(pathData);
-      setQuestions(pathData.diagnostic_questions);
-      setAnswers({});
-      setTimingsMs({});
-      relatedLabReqRef.current += 1;
-      setRelatedLabs([]);
-      setCurrentIdx(0);
-      setSecondsLeft(res.time_limit_seconds || 300);
-      setStage('diagnostic');
-      toast.success(`Đã tạo bài chẩn đoán ${pathData.diagnostic_questions.length} câu — bắt đầu đếm ngược 05:00!`);
+
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = '';
+      let enteredDiag = false;
+      let pathId = '';
+      const accQs: DiagnosticQuestion[] = [];
+
+      const flushFrame = (rawFrame: string) => {
+        let evName = 'message';
+        let dataLine = '';
+        for (const ln of rawFrame.split('\n')) {
+          if (ln.startsWith('event:')) evName = ln.slice(6).trim();
+          else if (ln.startsWith('data:')) dataLine += ln.slice(5).trim();
+        }
+        if (!dataLine) return;
+        let payload: Record<string, unknown>;
+        try { payload = JSON.parse(dataLine); } catch { return; }
+
+        if (evName === 'meta') {
+          pathId = String(payload.path_id || '');
+          setStreamExpected(Number(payload.expected_total || 8));
+          setStreamSource(String(payload.source || ''));
+          setSecondsLeft(Number(payload.time_limit_seconds || 300));
+          const initialPath: LearningPath = {
+            id: pathId,
+            topic: String(payload.topic || resolvedTopic),
+            self_level: selfLevelStr,
+            goal: goalStr,
+            current_level: selfLevelStr,
+            learning_goal: goalStr,
+            status: 'diagnostic_ready',
+            diagnostic_questions: [],
+            diagnostic_report: null,
+            modules: [],
+            guest_session_id: getGuestSessionId(),
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString(),
+          };
+          setActivePath(initialPath);
+          setQuestions([]);
+          setAnswers({});
+          setTimingsMs({});
+          setCurrentIdx(0);
+          relatedLabReqRef.current += 1;
+          setRelatedLabs([]);
+        } else if (evName === 'question') {
+          const q = payload.question as DiagnosticQuestion | undefined;
+          if (!q) return;
+          accQs.push(q);
+          setQuestions([...accQs]);
+          if (!enteredDiag) {
+            enteredDiag = true;
+            setStartingDiagnostic(false);
+            setStage('diagnostic');
+          }
+        } else if (evName === 'complete') {
+          setStreamingMore(false);
+          setStartingDiagnostic(false);
+          const src = String(payload.source || '');
+          setStreamSource(src);
+          if (pathId) {
+            const finalPath: LearningPath = {
+              id: pathId,
+              topic: resolvedTopic,
+              self_level: selfLevelStr,
+              goal: goalStr,
+              current_level: selfLevelStr,
+              learning_goal: goalStr,
+              status: 'diagnostic_ready',
+              diagnostic_questions: [...accQs],
+              diagnostic_report: null,
+              modules: [],
+              guest_session_id: getGuestSessionId(),
+              created_at: new Date().toISOString(),
+              updated_at: new Date().toISOString(),
+            };
+            saveLocalLearningPath(finalPath).catch(() => {});
+            // Trigger deferred explanations quietly in the background
+            api.post(`/api/learning/diagnostic/${pathId}/explain-batch`).catch(() => {});
+          }
+        }
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        const parts = buf.split('\n\n');
+        buf = parts.pop() || '';
+        for (const frame of parts) flushFrame(frame);
+      }
+      if (buf.trim()) flushFrame(buf);
+      setStreamingMore(false);
+      if (!enteredDiag) {
+        toast.error('Chưa nhận được câu hỏi chẩn đoán. Vui lòng thử lại.');
+      }
     } catch (err) {
+      if ((err as Error)?.name === 'AbortError') return;
       toast.error(err instanceof Error ? err.message : 'Không thể khởi tạo bài chẩn đoán');
+      setStreamingMore(false);
     } finally {
       setStartingDiagnostic(false);
     }
@@ -345,7 +463,17 @@ export function LearnPage() {
                 Chẩn đoán 5 phút: {activePath.topic}
               </p>
               <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                Đã trả lời {answeredCount}/{questions.length} câu • Hệ thống ghi nhận độ chắc chắn tự động
+                Đã trả lời {answeredCount}/{questions.length} câu
+                {streamingMore && (
+                  <span className="ml-2 inline-flex items-center gap-1 rounded-full bg-accent-50 px-2 py-0.5 text-[10px] font-semibold text-accent-700 dark:bg-accent-950/60 dark:text-accent-300">
+                    <Sparkles className="h-2.5 w-2.5 animate-pulse" /> Đã sẵn sàng {questions.length}/{Math.max(streamExpected, questions.length)} câu...
+                  </span>
+                )}
+                {!streamingMore && (streamSource === 'memory_cache' || streamSource === 'mongo_cache') && (
+                  <span className="ml-2 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+                    Cache siêu tốc (&lt;200ms)
+                  </span>
+                )}
               </p>
             </div>
             <div className="flex items-center gap-3">
@@ -569,19 +697,36 @@ export function LearnPage() {
               />
             </div>
 
-            <div className="flex items-center justify-between gap-3 border-t border-zinc-200 pt-4 dark:border-zinc-800">
-              <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                Bước kế tiếp: Bài chẩn đoán <strong>05:00</strong> gồm 8–10 câu phân tầng.
-              </p>
-              <button
-                type="button"
-                onClick={handleGenerateDiagnostic}
-                disabled={startingDiagnostic}
-                className="btn-accent shrink-0"
-              >
-                <Sparkles className="h-4 w-4" />
-                {startingDiagnostic ? 'Đang sinh câu hỏi...' : 'Bắt đầu chẩn đoán 5 phút'}
-              </button>
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-zinc-200 pt-4 dark:border-zinc-800">
+              <div className="text-xs text-zinc-500 dark:text-zinc-400">
+                <p>Bước kế tiếp: Bài chẩn đoán <strong>05:00</strong> (streaming tức thì ngay khi Câu 1 sẵn sàng).</p>
+                {cacheHint?.cached && (
+                  <p className="mt-1 inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300">
+                    ⚡ Chủ đề đã có sẵn trong cache — mở tức thì &lt;200ms
+                  </p>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {cacheHint?.cached && (
+                  <button
+                    type="button"
+                    onClick={() => handleGenerateDiagnostic(true)}
+                    disabled={startingDiagnostic}
+                    className="btn-secondary text-xs"
+                  >
+                    Tạo bộ câu mới
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => handleGenerateDiagnostic(false)}
+                  disabled={startingDiagnostic}
+                  className="btn-accent shrink-0"
+                >
+                  <Sparkles className="h-4 w-4" />
+                  {startingDiagnostic ? 'Đang mở Câu 1...' : 'Bắt đầu chẩn đoán 5 phút'}
+                </button>
+              </div>
             </div>
           </div>
         </div>

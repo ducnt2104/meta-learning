@@ -1,8 +1,14 @@
+use crate::ai_grading::grade_essay_with_ai;
 use crate::cache::AppCache;
 use crate::db::DbManager;
+use crate::gemini::GeminiPool;
 use crate::labs::sanitize_virtual_lab_html;
 use crate::matching::{extract_keywords, normalize_vn};
-use crate::models::{now_iso, AuditEvent, SharedLabItem};
+use crate::models::{
+    now_iso, AttemptSnapshot, AuditEvent, ExamMedia, GradingStatus, MistakeNotebookEntry,
+    Question, SharedLabItem, Submission,
+};
+use crate::scoring::{centi_to_points, recompute_submission_totals};
 use mongodb::bson::doc;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -44,6 +50,15 @@ pub enum BgJob {
         actor: Option<String>,
     },
     ArchiveLibraryAsset(ArchiveAssetPayload),
+    GradeEssay {
+        submission_id: String,
+        attempt_id: String,
+        question_id: String,
+    },
+    RecordMistakes {
+        submission_id: String,
+        attempt_id: String,
+    },
 }
 
 #[derive(Clone)]
@@ -53,14 +68,18 @@ pub struct BgWorkerHandle {
 }
 
 impl BgWorkerHandle {
-    pub fn spawn(db: DbManager, cache: Arc<AppCache>) -> (Self, JoinHandle<()>) {
+    pub fn spawn(
+        db: DbManager,
+        cache: Arc<AppCache>,
+        gemini: Arc<GeminiPool>,
+    ) -> (Self, JoinHandle<()>) {
         let (tx, rx) = mpsc::channel::<BgJob>(QUEUE_CAPACITY);
         let recent_events = Arc::new(Mutex::new(VecDeque::with_capacity(AUDIT_RING_CAPACITY)));
         let handle = Self {
             tx,
             recent_events: recent_events.clone(),
         };
-        let join = tokio::spawn(run_worker(rx, db, cache, recent_events));
+        let join = tokio::spawn(run_worker(rx, db, cache, gemini, recent_events));
         (handle, join)
     }
 
@@ -94,6 +113,7 @@ async fn run_worker(
     mut rx: mpsc::Receiver<BgJob>,
     db: DbManager,
     cache: Arc<AppCache>,
+    gemini: Arc<GeminiPool>,
     recent_events: Arc<Mutex<VecDeque<AuditEvent>>>,
 ) {
     while let Some(job) = rx.recv().await {
@@ -171,9 +191,255 @@ async fn run_worker(
                     }
                 }
             }
+            BgJob::GradeEssay {
+                submission_id,
+                attempt_id,
+                question_id,
+            } => {
+                if let Ok(database) = db.get().await {
+                    let subs_col = database.collection::<Submission>("submissions");
+                    let snaps_col = database.collection::<AttemptSnapshot>("attempt_snapshots");
+                    let media_col = database.collection::<ExamMedia>("exam_media");
+
+                    let Ok(Some(mut sub)) = subs_col.find_one(doc! { "id": &submission_id }).await else {
+                        continue;
+                    };
+                    let Ok(Some(snap)) = snaps_col.find_one(doc! { "attempt_id": &attempt_id }).await else {
+                        continue;
+                    };
+                    let Some(q_snap) = snap.questions.iter().find(|q| q.id == question_id) else {
+                        continue;
+                    };
+                    let Some(detail_idx) = sub.question_results.iter().position(|d| d.question_id == question_id) else {
+                        continue;
+                    };
+                    let student_text = sub.question_results[detail_idx]
+                        .essay_text
+                        .clone()
+                        .unwrap_or_default();
+                    let media_ids = sub.question_results[detail_idx].essay_media_ids.clone();
+
+                    // Load uploaded handwritten essay images
+                    let mut images: Vec<(String, String)> = Vec::new();
+                    for mid in media_ids.iter().take(6) {
+                        if let Ok(Some(m)) = media_col.find_one(doc! { "id": mid }).await {
+                            images.push((m.mime_type, m.data_base64));
+                        }
+                    }
+
+                    let graded = grade_essay_with_ai(&gemini, q_snap, &student_text, &images).await;
+                    let awarded = graded
+                        .manual_override_score_centi
+                        .or(graded.awarded_score_centi)
+                        .unwrap_or(0)
+                        .clamp(0, q_snap.points_centi.max(0));
+                    sub.question_results[detail_idx].awarded_points_centi = awarded;
+                    sub.question_results[detail_idx].is_correct =
+                        q_snap.points_centi > 0 && awarded == q_snap.points_centi;
+                    sub.question_results[detail_idx].essay_grading = Some(graded.clone());
+
+                    let (total_centi, max_centi, correct_count, section_scores, status, graded_by) =
+                        recompute_submission_totals(&sub.question_results);
+
+                    if let (Ok(bson_results), Ok(bson_secs), Ok(bson_status), Ok(bson_gb)) = (
+                        mongodb::bson::to_bson(&sub.question_results),
+                        mongodb::bson::to_bson(&section_scores),
+                        mongodb::bson::to_bson(&status),
+                        mongodb::bson::to_bson(&graded_by),
+                    ) {
+                        let _ = subs_col
+                            .update_one(
+                                doc! { "id": &submission_id },
+                                doc! {
+                                    "$set": {
+                                        "question_results": bson_results,
+                                        "section_scores": bson_secs,
+                                        "total_score_centi": total_centi,
+                                        "max_score_centi": max_centi,
+                                        "score": centi_to_points(total_centi),
+                                        "correct_count": correct_count as i64,
+                                        "status": bson_status,
+                                        "graded_by": bson_gb,
+                                    }
+                                },
+                            )
+                            .await;
+                        cache.invalidate_leaderboard(&sub.exam_id).await;
+                        push_audit_event(
+                            &recent_events,
+                            AuditEvent {
+                                kind: "ESSAY_GRADED".to_string(),
+                                message: format!(
+                                    "Chấm tự luận câu {} ({:?}) cho {}",
+                                    question_id, graded.status, sub.student_name
+                                ),
+                                actor: Some("AI Grader".to_string()),
+                                timestamp: now_iso(),
+                            },
+                        );
+                        if matches!(graded.status, GradingStatus::Graded) {
+                            let _ = tx_mistake_record(&database, &sub, &snap).await;
+                        }
+                    }
+                }
+            }
+            BgJob::RecordMistakes {
+                submission_id,
+                attempt_id,
+            } => {
+                if let Ok(database) = db.get().await {
+                    let Ok(Some(sub)) = database
+                        .collection::<Submission>("submissions")
+                        .find_one(doc! { "id": &submission_id })
+                        .await
+                    else {
+                        continue;
+                    };
+                    let Ok(Some(snap)) = database
+                        .collection::<AttemptSnapshot>("attempt_snapshots")
+                        .find_one(doc! { "attempt_id": &attempt_id })
+                        .await
+                    else {
+                        continue;
+                    };
+                    let _ = tx_mistake_record(&database, &sub, &snap).await;
+                }
+            }
         }
     }
     tracing::info!("Background worker drained and exited cleanly");
+}
+
+async fn tx_mistake_record(
+    db: &mongodb::Database,
+    sub: &Submission,
+    snap: &AttemptSnapshot,
+) -> Result<(), ()> {
+    let Some(user_id) = sub.student_id.as_deref().filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let col = db.collection::<MistakeNotebookEntry>("mistake_notebook");
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let now_str = now_iso();
+
+    for detail in &sub.question_results {
+        let Some(q_snap) = snap.questions.iter().find(|q| q.id == detail.question_id) else {
+            continue;
+        };
+        let is_pending_essay = detail
+            .essay_grading
+            .as_ref()
+            .map(|g| matches!(g.status, GradingStatus::PendingAi | GradingStatus::GradingAi | GradingStatus::PendingManualReview))
+            .unwrap_or(false);
+        if is_pending_essay {
+            continue;
+        }
+        let is_perfect = detail.max_points_centi > 0 && detail.awarded_points_centi >= detail.max_points_centi;
+        let existing = col
+            .find_one(doc! { "user_id": user_id, "question_id": &detail.question_id })
+            .await
+            .ok()
+            .flatten();
+
+        if !is_perfect {
+            let next_wrong = existing.as_ref().map(|e| e.wrong_count + 1).unwrap_or(1);
+            let snapshot_q = Question {
+                id: q_snap.id.clone(),
+                content: q_snap.content.clone(),
+                options: q_snap.options.clone(),
+                correct_index: q_snap.correct_index,
+                explanation: q_snap.explanation.clone(),
+                topic_tag: q_snap.topic_tag.clone(),
+                difficulty: q_snap.difficulty.clone(),
+                image_url: q_snap.image_url.clone(),
+                question_type: q_snap.question_type,
+                section: q_snap.section,
+                points_centi: Some(q_snap.points_centi),
+                scoring_rule: Some(q_snap.scoring_rule.clone()),
+                pinned_option_indices: q_snap.pinned_option_indices.clone(),
+                true_false_items: q_snap.true_false_items.clone(),
+                accepted_answers: q_snap.accepted_answers.clone(),
+                numeric_tolerance: q_snap.numeric_tolerance,
+                unit: q_snap.unit.clone(),
+                sample_answer: q_snap.sample_answer.clone(),
+                rubric_criteria: q_snap.rubric_criteria.clone(),
+                rounding_step_centi: q_snap.rounding_step_centi,
+                allow_essay_images: q_snap.allow_essay_images,
+                cognitive_level: q_snap.cognitive_level,
+                chapter: q_snap.chapter.clone(),
+                tags: Vec::new(),
+                hint: q_snap.hint.clone(),
+                mermaid_diagram: q_snap.mermaid_diagram.clone(),
+                interactive_graph: q_snap.interactive_graph.clone(),
+            };
+            let entry = MistakeNotebookEntry {
+                id: existing.map(|e| e.id).unwrap_or_else(|| Uuid::new_v4().to_string()),
+                user_id: user_id.to_string(),
+                exam_id: sub.exam_id.clone(),
+                exam_title: sub.exam_title.clone(),
+                subject: sub.subject.clone(),
+                question_id: detail.question_id.clone(),
+                question_type: detail.question_type,
+                section: detail.section,
+                cognitive_level: detail.cognitive_level,
+                topic_tag: detail.topic_tag.clone(),
+                chapter: q_snap.chapter.clone(),
+                question_snapshot: snapshot_q,
+                last_user_answer_summary: format_user_answer_summary(detail),
+                last_score_centi: detail.awarded_points_centi,
+                max_score_centi: detail.max_points_centi,
+                wrong_count: next_wrong,
+                correct_streak: 0,
+                last_wrong_at: now_str.clone(),
+                next_review_at_ms: now_ms + 24 * 60 * 60 * 1000, // +1 day spaced repetition
+                mastered: false,
+            };
+            let _ = col
+                .delete_one(doc! { "user_id": user_id, "question_id": &detail.question_id })
+                .await;
+            let _ = col.insert_one(entry).await;
+        } else if let Some(e) = existing {
+            let streak = e.correct_streak + 1;
+            let mastered = streak >= 2;
+            let next_days = if mastered { 14 } else { 3 };
+            let _ = col
+                .update_one(
+                    doc! { "id": &e.id },
+                    doc! {
+                        "$set": {
+                            "correct_streak": streak as i64,
+                            "mastered": mastered,
+                            "next_review_at_ms": now_ms + next_days * 24 * 60 * 60 * 1000,
+                        }
+                    },
+                )
+                .await;
+        }
+    }
+    Ok(())
+}
+
+fn format_user_answer_summary(detail: &crate::models::SubmissionDetail) -> String {
+    match detail.question_type {
+        crate::models::QuestionType::McqSingle => detail
+            .selected_index
+            .map(|i| format!("{}", (b'A' + (i as u8)) as char))
+            .unwrap_or_else(|| "Bỏ trống".to_string()),
+        crate::models::QuestionType::TrueFalseGroup => {
+            format!("Đúng {}/{} ý", detail.tf_correct_count.unwrap_or(0), detail.true_false_items.len())
+        }
+        crate::models::QuestionType::ShortAnswer => detail
+            .short_answer
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "Bỏ trống".to_string()),
+        crate::models::QuestionType::Essay => detail
+            .essay_text
+            .as_deref()
+            .map(|t| t.chars().take(80).collect::<String>())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Ảnh chụp / Bỏ trống".to_string()),
+    }
 }
 
 pub fn canonical_archive_slug_checked(asset_type: &str, title: &str) -> Option<String> {

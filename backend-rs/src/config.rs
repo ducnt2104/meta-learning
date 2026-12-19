@@ -13,6 +13,8 @@ pub struct AppConfig {
     pub enable_demo_login: bool,
     pub gemini_api_keys: Vec<String>,
     pub gemini_model: String,
+    pub gemini_fast_model: String,
+    pub gemini_deep_model: String,
     pub jwt_secret: String,
     pub jwt_ephemeral: bool,
     pub admin_init_username: String,
@@ -75,6 +77,18 @@ impl AppConfig {
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "gemini-2.5-flash".to_string());
 
+        let gemini_fast_model = env::var("GEMINI_FAST_MODEL")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| gemini_model.clone());
+
+        let gemini_deep_model = env::var("GEMINI_DEEP_MODEL")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| gemini_model.clone());
+
         let (jwt_secret, jwt_ephemeral) = match env::var("JWT_SECRET")
             .ok()
             .map(|v| v.trim().to_string())
@@ -117,6 +131,8 @@ impl AppConfig {
             enable_demo_login,
             gemini_api_keys,
             gemini_model,
+            gemini_fast_model,
+            gemini_deep_model,
             jwt_secret,
             jwt_ephemeral,
             admin_init_username,

@@ -2,13 +2,20 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   ArrowRight,
+  Atom,
+  BookMarked,
+  BookOpenCheck,
   Compass,
   FlaskConical,
   KeyRound,
+  LineChart,
+  Maximize2,
   Moon,
   Search,
   Sparkles,
   Sun,
+  TerminalSquare,
+  Timer,
   X,
   Gift,
   Flame,
@@ -119,16 +126,22 @@ export function CommandPalette({ open, onClose, onOpenSettings }: CommandPalette
 
   const navActions = useMemo(() => {
     const items = [
-      { label: 'Thư viện Tương tác', to: '/library', icon: FlaskConical },
-      { label: 'Học thích ứng AI (5 phút)', to: '/learn', icon: Sparkles },
+      { label: 'Tin học & DP Studio (0/1 Knapsack, Dijkstra)', to: '/library?studio=algo', icon: TerminalSquare },
+      { label: 'Toán học Tương tác (JSXGraph, Lượng giác)', to: '/library?studio=math', icon: LineChart },
+      { label: 'Vật lý 60FPS Canvas (Ôm, Dao động, Thấu kính)', to: '/library?studio=physics', icon: Atom },
+      { label: 'Hóa học & Tư duy (Bảng tuần hoàn, Mermaid)', to: '/library?studio=chem', icon: FlaskConical },
+      { label: 'Học thích ứng AI (Streaming 1–2s)', to: '/learn', icon: Sparkles },
       { label: 'Vào phòng thi bằng mã', to: '/join', icon: KeyRound },
       { label: 'Trang giới thiệu', to: '/', icon: Compass },
     ];
     if (isAuthenticated && user) {
       items.push({ label: 'Tổng quan học tập', to: '/dashboard', icon: LayoutDashboard });
+      items.push({ label: 'Lớp học LMS', to: '/classes', icon: GraduationCap });
+      items.push({ label: 'Sổ tay câu sai', to: '/mistakes', icon: BookOpenCheck });
+      items.push({ label: 'Ngân hàng & Ma trận', to: '/banks', icon: BookMarked });
+      items.push({ label: 'Tạo đề mới', to: '/exams/new', icon: FilePlus2 });
       if (user.role === 'TEACHER' || user.role === 'ADMIN') {
-        items.push({ label: 'Quản lý lớp & Đề thi', to: '/teacher', icon: GraduationCap });
-        items.push({ label: 'Tạo đề thi Azota-Plus', to: '/exams/new', icon: FilePlus2 });
+        items.push({ label: 'Quản lý đề & GV', to: '/teacher', icon: GraduationCap });
       }
       if (user.role === 'ADMIN') {
         items.push({ label: 'Quản trị hệ thống', to: '/admin', icon: ShieldCheck });
@@ -138,6 +151,29 @@ export function CommandPalette({ open, onClose, onOpenSettings }: CommandPalette
     const lower = query.trim().toLowerCase();
     return items.filter((i) => i.label.toLowerCase().includes(lower));
   }, [isAuthenticated, user, query]);
+
+  const quickCommands = useMemo(() => {
+    const cmds = [
+      {
+        label: 'Bắt đầu Pomodoro 25p (Deep Focus)',
+        icon: Timer,
+        run: () => window.dispatchEvent(new CustomEvent('metalearn:start-pomodoro', { detail: { minutes: 25, brk: 5 } })),
+      },
+      {
+        label: 'Bắt đầu Sprint 15p siêu tốc',
+        icon: Zap,
+        run: () => window.dispatchEvent(new CustomEvent('metalearn:start-pomodoro', { detail: { minutes: 15, brk: 3 } })),
+      },
+      {
+        label: 'Bật/tắt chế độ Zen Focus (Ẩn sidebar)',
+        icon: Maximize2,
+        run: () => window.dispatchEvent(new CustomEvent('metalearn:toggle-zen')),
+      },
+    ];
+    if (!query.trim()) return cmds;
+    const lower = query.trim().toLowerCase();
+    return cmds.filter((c) => c.label.toLowerCase().includes(lower));
+  }, [query]);
 
   if (!open) return null;
 
@@ -257,6 +293,31 @@ export function CommandPalette({ open, onClose, onOpenSettings }: CommandPalette
                     <ArrowRight className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
                   </button>
                 ))}
+              </div>
+            </div>
+          )}
+
+          {/* Quick Commands */}
+          {quickCommands.length > 0 && (
+            <div className="px-2">
+              <p className="mb-1.5 px-2 text-[11px] font-medium uppercase tracking-wide text-zinc-400">
+                Lệnh nhanh Deep Focus
+              </p>
+              <div className="space-y-0.5">
+                {quickCommands.map((cmd) => {
+                  const Icon = cmd.icon;
+                  return (
+                    <button
+                      key={cmd.label}
+                      type="button"
+                      onClick={() => { cmd.run(); onClose(); }}
+                      className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-sm text-accent-700 hover:bg-accent-50 dark:text-accent-300 dark:hover:bg-accent-950/40"
+                    >
+                      <Icon className="h-4 w-4 shrink-0" />
+                      <span>{cmd.label}</span>
+                    </button>
+                  );
+                })}
               </div>
             </div>
           )}
