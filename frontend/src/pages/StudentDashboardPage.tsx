@@ -45,6 +45,12 @@ export function StudentDashboardPage() {
   const [paths, setPaths] = useState<LearningPath[]>([]);
   const [classes, setClasses] = useState<ClassItem[]>([]);
   const [myExams, setMyExams] = useState<Exam[]>([]);
+  const [overview, setOverview] = useState<{
+    focus: { total_sessions: number; total_effective_seconds: number; avg_purity_percent: number; streak_days: number };
+    mastery_by_subject: Array<{ subject: string; avg_score: number; attempts: number }>;
+    upcoming_deadlines: Array<{ assignment_id: string; class_id: string; class_name: string; title: string; kind: string; due_at: string; exam_share_code?: string | null }>;
+    sm2_due_items: Array<{ id: string; topic: string; concept: string; interval_days: number; ease_factor: number }>;
+  } | null>(null);
   const [qrExam, setQrExam] = useState<Exam | null>(null);
   const [deleteExamTarget, setDeleteExamTarget] = useState<Exam | null>(null);
   const [joinCode, setJoinCode] = useState('');
@@ -53,11 +59,12 @@ export function StudentDashboardPage() {
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
-      const [subRes, pathRes, clsRes, exRes] = await Promise.allSettled([
+      const [subRes, pathRes, clsRes, exRes, ovRes] = await Promise.allSettled([
         api.get<SubmissionResult[] | { submissions?: SubmissionResult[] }>('/api/submissions/mine'),
         api.get<LearningPath[] | { paths?: LearningPath[] }>('/api/learning/paths'),
         api.get<ClassItem[] | { classes?: ClassItem[] }>('/api/classes'),
         api.get<Exam[] | { exams?: Exam[] }>('/api/exams'),
+        api.get<NonNullable<typeof overview>>('/api/analytics/overview'),
       ]);
       if (subRes.status === 'fulfilled') {
         const val = subRes.value;
@@ -74,6 +81,9 @@ export function StudentDashboardPage() {
       if (exRes.status === 'fulfilled') {
         const val = exRes.value;
         setMyExams(Array.isArray(val) ? val : val?.exams || []);
+      }
+      if (ovRes.status === 'fulfilled' && ovRes.value) {
+        setOverview(ovRes.value);
       }
     } finally {
       setLoading(false);
@@ -169,14 +179,20 @@ export function StudentDashboardPage() {
         {/* KPI Cards */}
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
           <div className="card p-5">
-            <p className="text-xs text-zinc-500 dark:text-zinc-400">Bài thi đã nộp</p>
-            <p className="mt-1 font-mono text-2xl font-bold tabular-nums">{submissions.length}</p>
+            <p className="text-xs text-zinc-500 dark:text-zinc-400">Giờ tập trung thực</p>
+            <p className="mt-1 font-mono text-2xl font-bold tabular-nums text-emerald-600 dark:text-emerald-400">
+              {overview ? `${(overview.focus.total_effective_seconds / 3600).toFixed(1)}h` : '0.0h'}
+            </p>
+            <p className="text-[11px] text-zinc-400">
+              Purity {overview?.focus.avg_purity_percent ?? 0}% • Streak {overview?.focus.streak_days ?? 0} ngày
+            </p>
           </div>
           <div className="card p-5">
             <p className="text-xs text-zinc-500 dark:text-zinc-400">Điểm trung bình</p>
             <p className="mt-1 font-mono text-2xl font-bold tabular-nums text-accent-600 dark:text-accent-400">
               {avgScore !== null ? formatScore(avgScore) : '—'}
             </p>
+            <p className="text-[11px] text-zinc-400">{submissions.length} bài thi đã nộp</p>
           </div>
           <div className="card p-5">
             <p className="text-xs text-zinc-500 dark:text-zinc-400">Lộ trình AI đã lưu</p>
@@ -185,8 +201,75 @@ export function StudentDashboardPage() {
           <div className="card p-5">
             <p className="text-xs text-zinc-500 dark:text-zinc-400">Lớp học đang tham gia</p>
             <p className="mt-1 font-mono text-2xl font-bold tabular-nums">{classes.length}</p>
+            <Link to="/classes" className="text-[11px] font-medium text-accent-600 hover:underline dark:text-accent-400">
+              Mở Lớp học LMS →
+            </Link>
           </div>
         </div>
+
+        {/* Real Deadlines, Mastery & SM-2 Spaced Repetition */}
+        {overview && (overview.upcoming_deadlines.length > 0 || overview.sm2_due_items.length > 0 || overview.mastery_by_subject.length > 0) && (
+          <div className="grid gap-4 lg:grid-cols-3">
+            <div className="card p-4 space-y-2.5">
+              <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">Hạn nộp sắp tới ({overview.upcoming_deadlines.length})</h3>
+              {overview.upcoming_deadlines.length === 0 ? (
+                <p className="text-xs text-zinc-500">Không có bài tập trễ hay sắp đến hạn.</p>
+              ) : (
+                overview.upcoming_deadlines.slice(0, 5).map((d) => (
+                  <Link key={d.assignment_id} to={d.exam_share_code ? `/exam/${d.exam_share_code}` : `/classes/${d.class_id}`} className="block rounded-lg border border-zinc-200 p-2.5 text-xs hover:border-accent-400 dark:border-zinc-800">
+                    <p className="font-semibold text-zinc-900 dark:text-zinc-100">{d.title}</p>
+                    <p className="text-[11px] text-zinc-500">{d.class_name} • Hạn: {formatDateTime(d.due_at)}</p>
+                  </Link>
+                ))
+              )}
+            </div>
+
+            <div className="card p-4 space-y-2.5">
+              <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">Năng lực theo môn (thật)</h3>
+              {overview.mastery_by_subject.length === 0 ? (
+                <p className="text-xs text-zinc-500">Làm thêm bài thi để hiển thị biểu đồ năng lực.</p>
+              ) : (
+                overview.mastery_by_subject.map((m) => (
+                  <div key={m.subject} className="space-y-1 text-xs">
+                    <div className="flex justify-between"><span>{m.subject}</span><span className="font-mono font-semibold">{m.avg_score}/10 ({m.attempts} bài)</span></div>
+                    <div className="h-1.5 w-full rounded-full bg-zinc-200 dark:bg-zinc-800">
+                      <div className="h-1.5 rounded-full bg-accent-600" style={{ width: `${Math.min(100, m.avg_score * 10)}%` }} />
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+
+            <div className="card p-4 space-y-2.5">
+              <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">Ôn tập ngắt quãng SM-2 ({overview.sm2_due_items.length})</h3>
+              {overview.sm2_due_items.length === 0 ? (
+                <p className="text-xs text-zinc-500">Chưa có thẻ kiến thức nào đến hạn ôn.</p>
+              ) : (
+                overview.sm2_due_items.slice(0, 4).map((it) => (
+                  <div key={it.id} className="rounded-lg border border-zinc-200 p-2.5 text-xs space-y-1.5 dark:border-zinc-800">
+                    <p className="font-semibold">{it.concept} <span className="font-normal text-zinc-400">({it.topic})</span></p>
+                    <div className="flex gap-1">
+                      {[1, 3, 5].map((q) => (
+                        <button
+                          key={q}
+                          type="button"
+                          onClick={async () => {
+                            await api.post(`/api/analytics/sm2/${it.id}/review`, { quality: q });
+                            toast.success(`Đã cập nhật lịch ôn SM-2 cho "${it.concept}"!`);
+                            loadData();
+                          }}
+                          className="rounded border border-zinc-300 px-2 py-0.5 text-[10px] hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
+                        >
+                          {q === 1 ? 'Quên' : q === 3 ? 'Tạm nhớ' : 'Rất thuộc'}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        )}
 
         {/* Progress Chart & Join Class */}
         <div className="grid gap-6 lg:grid-cols-[1fr_320px]">

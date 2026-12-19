@@ -19,6 +19,7 @@ import { NotFoundPage } from '@/pages/NotFoundPage';
 import { LibraryPage } from '@/pages/LibraryPage';
 import { QuestionBankPage } from '@/pages/QuestionBankPage';
 import { MistakeNotebookPage } from '@/pages/MistakeNotebookPage';
+import { ClassroomPage } from '@/pages/ClassroomPage';
 
 export function App() {
   return (
@@ -49,6 +50,22 @@ export function App() {
               />
 
               {/* Student & Teacher Exam Engine v2 (strict ownership enforced in Backend) */}
+              <Route
+                path="/classes"
+                element={
+                  <ProtectedRoute>
+                    <ClassroomPage />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/classes/:classId"
+                element={
+                  <ProtectedRoute>
+                    <ClassroomPage />
+                  </ProtectedRoute>
+                }
+              />
               <Route
                 path="/banks"
                 element={
