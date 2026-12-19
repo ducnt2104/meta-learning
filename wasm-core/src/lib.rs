@@ -145,6 +145,26 @@ pub fn analyze_timing_local(timings_json: &str, total_questions: usize) -> Strin
     }
 }
 
+#[wasm_bindgen]
+pub fn normalize_vn_keywords(text: &str) -> String {
+    let result = search::normalize_vn_keywords_impl(text);
+    to_json_string(&result)
+}
+
+#[wasm_bindgen]
+pub fn score_library_match(query: &str, candidate_json: &str) -> String {
+    match search::score_library_match_impl(query, candidate_json) {
+        Ok(res) => to_json_string(&res),
+        Err(err) => json!({
+            "error": err,
+            "score": 0.0,
+            "tier": "low",
+            "matched_keywords": []
+        })
+        .to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -221,5 +241,29 @@ mod tests {
             serde_json::from_str(&analyze_timing_local("[2000, 4000, 6000]", 5)).unwrap();
         assert_eq!(timing_res["answered_count"], 3);
         assert_eq!(timing_res["fast_count"], 1);
+
+        // Module 3 entry points
+        let kw_res: serde_json::Value =
+            serde_json::from_str(&normalize_vn_keywords("Em muốn học về Định luật Ôm và mạch điện"))
+                .unwrap();
+        assert_eq!(kw_res["normalized_text"], "em muon hoc ve dinh luat om va mach dien");
+        assert!(kw_res["keywords"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "dinh"));
+
+        let match_res: serde_json::Value = serde_json::from_str(&score_library_match(
+            "dinh luat om",
+            r#"{"title":"Định luật Ôm","subject":"Vật lí","grade_level":"11"}"#,
+        ))
+        .unwrap();
+        assert_eq!(match_res["tier"], "high");
+        assert!(match_res["score"].as_f64().unwrap() >= 80.0);
+
+        let bad_match: serde_json::Value =
+            serde_json::from_str(&score_library_match("test", "{bad")).unwrap();
+        assert!(bad_match.get("error").is_some());
+        assert_eq!(bad_match["tier"], "low");
     }
 }

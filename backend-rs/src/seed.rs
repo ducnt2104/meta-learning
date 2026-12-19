@@ -6,7 +6,7 @@ use crate::models::{
     now_iso, AnswerEntry, Classroom, Exam, Question, QuestionTiming, Role, SharedLabItem,
     Submission, User,
 };
-use crate::seed_labs::build_seed_labs;
+use crate::seed_labs::build_all_seed_assets;
 use mongodb::bson::{doc, Document};
 use mongodb::Database;
 use serde::Serialize;
@@ -93,18 +93,15 @@ async fn seed_internal(db: &Database, _config: &AppConfig, reset: bool) -> AppRe
     let mut submissions_inserted = 0usize;
     let mut labs_inserted = 0usize;
 
-    // 1. Seed 10 Verified Interactive Virtual Labs
+    // 1. Seed 15 Verified Shared Library Assets (12 INTERACTIVE_LAB + 3 LESSON)
     let lib_col = db.collection::<SharedLabItem>("shared_library");
     if reset {
         lib_col.delete_many(doc! { "is_verified": true }).await?;
     }
-    let existing_labs = lib_col.count_documents(doc! {}).await?;
-    if existing_labs == 0 || reset {
-        for lab in build_seed_labs() {
-            if lib_col.find_one(doc! { "slug": &lab.slug }).await?.is_none() {
-                lib_col.insert_one(lab).await?;
-                labs_inserted += 1;
-            }
+    for asset in build_all_seed_assets() {
+        if lib_col.find_one(doc! { "slug": &asset.slug }).await?.is_none() {
+            lib_col.insert_one(asset).await?;
+            labs_inserted += 1;
         }
     }
 

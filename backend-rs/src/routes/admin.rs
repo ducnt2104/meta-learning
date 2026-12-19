@@ -2,7 +2,8 @@ use crate::auth::{hash_password, normalize_email, normalize_username, AuthUser};
 use crate::cache::CacheStats;
 use crate::error::{AppError, AppResult};
 use crate::gemini::PoolSummary;
-use crate::models::{now_iso, AuditEvent, Role, User, UserPublic};
+use crate::matching::estimate_tokens_saved;
+use crate::models::{now_iso, AuditEvent, Role, SharedLabItem, User, UserPublic};
 use crate::seed::SeedSummary;
 use crate::state::AppState;
 use axum::extract::{Path, Query, State};
@@ -24,6 +25,12 @@ pub struct AdminStatsResponse {
     pub total_submissions: u64,
     pub total_learning_paths: u64,
     pub total_library_labs: u64,
+    pub total_library_usage: u64,
+    pub lesson_library_usage: u64,
+    pub lab_library_usage: u64,
+    pub verified_library_assets: u64,
+    pub hidden_library_assets: u64,
+    pub estimated_tokens_saved: u64,
     pub cache_stats: CacheStats,
     pub recent_events: Vec<AuditEvent>,
     pub gemini_pool: PoolSummary,
@@ -123,6 +130,7 @@ pub async fn get_stats(State(state): State<AppState>, auth: AuthUser) -> AppResu
     let subs_col = db.collection::<Document>("submissions");
     let paths_col = db.collection::<Document>("learning_paths");
     let lib_col = db.collection::<Document>("shared_library");
+    let lib_typed_col = db.collection::<SharedLabItem>("shared_library");
 
     let (
         total_users,
@@ -135,6 +143,7 @@ pub async fn get_stats(State(state): State<AppState>, auth: AuthUser) -> AppResu
         total_submissions,
         total_learning_paths,
         total_library_labs,
+        lib_items,
         gemini_pool,
     ) = tokio::join!(
         users.count_documents(doc! {}),
@@ -147,8 +156,41 @@ pub async fn get_stats(State(state): State<AppState>, auth: AuthUser) -> AppResu
         subs_col.count_documents(doc! {}),
         paths_col.count_documents(doc! {}),
         lib_col.count_documents(doc! {}),
+        async {
+            match lib_typed_col.find(doc! {}).await {
+                Ok(cur) => cur.try_collect::<Vec<SharedLabItem>>().await,
+                Err(e) => Err(e),
+            }
+        },
         async { Ok::<_, mongodb::error::Error>(state.gemini.summary().await) }
     );
+
+    let items = match lib_items {
+        Ok(list) => list,
+        Err(e) => {
+            tracing::warn!(error = %e, "Failed to read shared_library for token-savings KPI");
+            Vec::new()
+        }
+    };
+    let mut lesson_library_usage = 0u64;
+    let mut lab_library_usage = 0u64;
+    let mut verified_library_assets = 0u64;
+    let mut hidden_library_assets = 0u64;
+    for it in &items {
+        if it.asset_type.eq_ignore_ascii_case("LESSON") {
+            lesson_library_usage = lesson_library_usage.saturating_add(it.usage_count);
+        } else {
+            lab_library_usage = lab_library_usage.saturating_add(it.usage_count);
+        }
+        if it.is_verified {
+            verified_library_assets += 1;
+        }
+        if it.is_hidden {
+            hidden_library_assets += 1;
+        }
+    }
+    let total_library_usage = lesson_library_usage.saturating_add(lab_library_usage);
+    let estimated_tokens_saved = estimate_tokens_saved(lesson_library_usage, lab_library_usage);
 
     Ok(Json(AdminStatsResponse {
         total_users: total_users?,
@@ -161,6 +203,12 @@ pub async fn get_stats(State(state): State<AppState>, auth: AuthUser) -> AppResu
         total_submissions: total_submissions?,
         total_learning_paths: total_learning_paths?,
         total_library_labs: total_library_labs?,
+        total_library_usage,
+        lesson_library_usage,
+        lab_library_usage,
+        verified_library_assets,
+        hidden_library_assets,
+        estimated_tokens_saved,
         cache_stats: state.cache.stats(),
         recent_events: state.worker.recent_events(),
         gemini_pool: gemini_pool.unwrap_or(PoolSummary {

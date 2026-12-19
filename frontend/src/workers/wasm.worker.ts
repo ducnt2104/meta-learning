@@ -16,6 +16,8 @@ interface RawWasmModule {
   ) => string;
   compress_json_payload?: (jsonStr: string) => string;
   analyze_timing_local?: (timingsJson: string, totalQuestions: number) => string;
+  normalize_vn_keywords?: (text: string) => string;
+  score_library_match?: (query: string, candidateJson: string) => string;
 }
 
 interface WorkerRequest {
@@ -59,6 +61,15 @@ function foldVi(input: string): string {
     .trim();
 }
 
+function normalizeSubjectVi(input: string): string {
+  return foldVi(input).replace(/\bvat ly\b/g, 'vat li');
+}
+
+function joinKeywords(val: unknown): string {
+  if (Array.isArray(val)) return val.map((v) => String(v ?? '')).join(' ');
+  return String(val ?? '');
+}
+
 function subsequenceScore(query: string, target: string): number {
   let qi = 0;
   for (let ti = 0; ti < target.length && qi < query.length; ti++) {
@@ -75,8 +86,8 @@ function jsFuzzySearch(itemsJson: string, query: string, subjectFilter: string, 
   } catch {
     return { results: [], total: 0, elapsed_us: 0 };
   }
-  const qFold = foldVi(query);
-  const sFold = foldVi(subjectFilter);
+  const qFold = normalizeSubjectVi(query);
+  const sFold = normalizeSubjectVi(subjectFilter);
   const gFold = foldVi(gradeFilter);
   const qTokens = qFold ? qFold.split(' ').filter(Boolean) : [];
 
@@ -86,13 +97,11 @@ function jsFuzzySearch(itemsJson: string, query: string, subjectFilter: string, 
     const id = String(item.id ?? '');
     const title = String(item.title ?? '');
     const subject = String(item.subject ?? '');
-    const grade = String(item.grade ?? '');
+    const grade = String(item.grade_level ?? item.grade ?? '');
     const desc = String(item.description ?? '');
-    const kwRaw = Array.isArray(item.keywords)
-      ? item.keywords.join(' ')
-      : String(item.normalized_keywords ?? item.keywords ?? '');
+    const kwRaw = `${joinKeywords(item.keywords)} ${joinKeywords(item.normalized_keywords)}`.trim();
 
-    if (sFold && !foldVi(subject).includes(sFold)) continue;
+    if (sFold && !normalizeSubjectVi(subject).includes(sFold)) continue;
     if (gFold && !foldVi(grade).includes(gFold)) continue;
 
     if (!qFold) {
@@ -100,10 +109,10 @@ function jsFuzzySearch(itemsJson: string, query: string, subjectFilter: string, 
       continue;
     }
 
-    const tFold = foldVi(title);
-    const subFold = foldVi(subject);
-    const kFold = foldVi(kwRaw);
-    const dFold = foldVi(desc);
+    const tFold = normalizeSubjectVi(title);
+    const subFold = normalizeSubjectVi(subject);
+    const kFold = normalizeSubjectVi(kwRaw);
+    const dFold = normalizeSubjectVi(desc);
     const matched: string[] = [];
     let score = 0;
 
@@ -269,6 +278,43 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
     if (fn === 'analyze_timing_local') {
       const data = jsAnalyzeTiming(String(args[0]), Number(args[1] || 0));
       self.postMessage({ id, ok: true, mode: 'js', data });
+      return;
+    }
+    if (fn === 'normalize_vn_keywords') {
+      const stops = new Set([
+        'la', 'cua', 'va', 'trong', 'cho', 'cac', 'nhung', 'mot', 'duoc', 've', 'voi',
+        'tu', 'theo', 'bai', 'hoc', 'em', 'muon', 'hay', 'tao', 'giai', 'thich', 'nhu', 'the',
+      ]);
+      const normalized_text = foldVi(String(args[0] || ''));
+      const seen = new Set<string>();
+      const keywords: string[] = [];
+      for (const tok of normalized_text.split(' ')) {
+        if (!tok || stops.has(tok) || seen.has(tok)) continue;
+        seen.add(tok);
+        keywords.push(tok);
+      }
+      self.postMessage({ id, ok: true, mode: 'js', data: { normalized_text, keywords } });
+      return;
+    }
+    if (fn === 'score_library_match') {
+      const qFold = normalizeSubjectVi(String(args[0] || ''));
+      let cand: Record<string, unknown> = {};
+      try {
+        cand = JSON.parse(String(args[1] || '{}'));
+      } catch {
+        cand = {};
+      }
+      const title = normalizeSubjectVi(String(cand.title ?? ''));
+      const hay = normalizeSubjectVi(
+        `${cand.title ?? ''} ${cand.subject ?? ''} ${cand.description ?? ''} ${joinKeywords(cand.keywords)} ${joinKeywords(cand.normalized_keywords)}`
+      );
+      const qTokens = qFold.split(' ').filter((t) => t.length > 0);
+      const matched = qTokens.filter((t) => hay.includes(t));
+      let score = 0;
+      if (qFold && title && (title === qFold || title.includes(qFold))) score = 90;
+      else if (qTokens.length > 0) score = Math.round((matched.length / qTokens.length) * 85);
+      const tier = score >= 80 ? 'high' : score >= 50 ? 'medium' : 'low';
+      self.postMessage({ id, ok: true, mode: 'js', data: { score, tier, matched_keywords: matched } });
       return;
     }
     if (fn === '__init__') {

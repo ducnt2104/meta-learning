@@ -3,7 +3,9 @@ import type {
   ExamAnalytics,
   FuzzySearchResult,
   JsonCompressResult,
+  NormalizeKeywordsResult,
   Question,
+  ScoreLibraryMatchResult,
   SubmissionResult,
   TimingAnalysisResult,
   UserRole,
@@ -32,6 +34,8 @@ interface RawWasmModule {
   ) => string;
   compress_json_payload?: (jsonStr: string) => string;
   analyze_timing_local?: (timingsJson: string, totalQuestions: number) => string;
+  normalize_vn_keywords?: (text: string) => string;
+  score_library_match?: (query: string, candidateJson: string) => string;
 }
 
 const wasmModules = import.meta.glob<RawWasmModule>('../wasm-pkg/wasm_core.js');
@@ -646,6 +650,15 @@ function foldViMain(input: string): string {
     .trim();
 }
 
+function normalizeSubjectVi(input: string): string {
+  return foldViMain(input).replace(/\bvat ly\b/g, 'vat li');
+}
+
+function joinKeywords(val: unknown): string {
+  if (Array.isArray(val)) return val.map((v) => String(v ?? '')).join(' ');
+  return String(val ?? '');
+}
+
 export async function fuzzySearchLibrary(
   items: Array<Record<string, unknown>>,
   query: string,
@@ -661,16 +674,19 @@ export async function fuzzySearchLibrary(
   ]);
   if (fromWorker) return fromWorker;
   const t0 = performance.now();
-  const qFold = foldViMain(query);
-  const sFold = foldViMain(subjectFilter);
+  const qFold = normalizeSubjectVi(query);
+  const qTokens = qFold ? qFold.split(' ').filter(Boolean) : [];
+  const sFold = normalizeSubjectVi(subjectFilter);
   const gFold = foldViMain(gradeFilter);
   const results = items
     .filter((it) => {
-      if (sFold && !foldViMain(String(it.subject ?? '')).includes(sFold)) return false;
-      if (gFold && !foldViMain(String(it.grade ?? '')).includes(gFold)) return false;
+      if (sFold && !normalizeSubjectVi(String(it.subject ?? '')).includes(sFold)) return false;
+      if (gFold && !foldViMain(String(it.grade_level ?? it.grade ?? '')).includes(gFold)) return false;
       if (!qFold) return true;
-      const hay = foldViMain(`${it.title ?? ''} ${it.subject ?? ''} ${it.description ?? ''} ${it.normalized_keywords ?? ''}`);
-      return hay.includes(qFold);
+      const hay = normalizeSubjectVi(
+        `${it.title ?? ''} ${it.subject ?? ''} ${it.description ?? ''} ${joinKeywords(it.keywords)} ${joinKeywords(it.normalized_keywords)}`
+      );
+      return hay.includes(qFold) || qTokens.every((tok) => hay.includes(tok));
     })
     .map((it) => ({ id: String(it.id ?? ''), score: 10, matched_fields: ['title'] }));
   return { results, total: results.length, elapsed_us: Math.max(1, Math.round((performance.now() - t0) * 1000)) };
@@ -735,4 +751,42 @@ export async function analyzeTimingLocal(
     pacing_status,
     summary: pacing_status === 'rushed' ? `Phản xạ nhanh (${fast_count} câu < 3s).` : pacing_status === 'slow' ? 'Thời gian mỗi câu hơi cao.' : 'Nhịp độ làm bài cân đối.',
   };
+}
+
+// ============================================================
+// Upgrade Module 3 Exports (Zero-Token VN Matching)
+// ============================================================
+
+export async function normalizeVnKeywords(text: string): Promise<NormalizeKeywordsResult> {
+  const fromWorker = await callWorker<NormalizeKeywordsResult>('normalize_vn_keywords', [text]);
+  if (fromWorker) return fromWorker;
+  const normalized_text = foldViMain(text);
+  const stops = new Set([
+    'la', 'cua', 'va', 'trong', 'cho', 'cac', 'nhung', 'mot', 'duoc', 've', 'voi', 'tu', 'theo', 'bai', 'hoc',
+  ]);
+  const keywords = Array.from(new Set(normalized_text.split(' ').filter((t) => t && !stops.has(t))));
+  return { normalized_text, keywords };
+}
+
+export async function scoreLibraryMatch(
+  query: string,
+  candidate: Record<string, unknown>
+): Promise<ScoreLibraryMatchResult> {
+  const json = JSON.stringify(candidate);
+  const fromWorker = await callWorker<ScoreLibraryMatchResult>('score_library_match', [query, json]);
+  if (fromWorker) return fromWorker;
+  const qFold = normalizeSubjectVi(query);
+  const title = normalizeSubjectVi(String(candidate.title ?? ''));
+  const hay = normalizeSubjectVi(
+    `${candidate.title ?? ''} ${candidate.subject ?? ''} ${candidate.description ?? ''} ${joinKeywords(candidate.keywords)} ${joinKeywords(candidate.normalized_keywords)}`
+  );
+  const tokens = qFold.split(' ').filter(Boolean);
+  const matched = tokens.filter((t) => hay.includes(t));
+  const score =
+    qFold && title && (title === qFold || title.includes(qFold))
+      ? 90
+      : tokens.length > 0
+      ? Math.round((matched.length / tokens.length) * 85)
+      : 0;
+  return { score, tier: score >= 80 ? 'high' : score >= 50 ? 'medium' : 'low', matched_keywords: matched };
 }

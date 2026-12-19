@@ -7,6 +7,7 @@ mod error;
 mod extract;
 mod gemini;
 mod labs;
+mod matching;
 mod models;
 mod rate_limit;
 mod routes;
@@ -170,8 +171,22 @@ async fn main() {
             get(routes::library::list_library_manifest),
         )
         .route(
+            "/api/library/match",
+            get(routes::library::match_library),
+        )
+        .route(
             "/api/library/{id}",
-            get(routes::library::get_library_item).delete(routes::library::delete_library_item),
+            get(routes::library::get_library_item)
+                .patch(routes::library::update_library_item)
+                .delete(routes::library::delete_library_item),
+        )
+        .route(
+            "/api/library/{id}/verify",
+            post(routes::library::verify_library_item),
+        )
+        .route(
+            "/api/library/{id}/hide",
+            post(routes::library::hide_library_item),
         )
         .route(
             "/api/library/{id}/upvote",
@@ -205,6 +220,10 @@ async fn main() {
         .route(
             "/api/learning/paths/{path_id}/modules/{module_id}/generate-lab",
             post(routes::learning::generate_virtual_lab),
+        )
+        .route(
+            "/api/learning/paths/{path_id}/modules/{module_id}/regenerate-lesson",
+            post(routes::learning::regenerate_lesson_module),
         )
         .route(
             "/api/learning/paths/{path_id}/modules/{module_id}/complete",

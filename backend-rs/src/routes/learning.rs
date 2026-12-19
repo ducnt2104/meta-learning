@@ -7,12 +7,15 @@ use crate::gemini::{
     SYS_PROMPT_VIRTUAL_LAB,
 };
 use crate::labs::{curated_virtual_lab, sanitize_virtual_lab_html};
+use crate::matching::{badge_for_score, extract_keywords, rank_matches, MATCH_HIGH_THRESHOLD};
 use crate::models::{
     now_iso, AnswerEntry, DiagnosticOptionMeta, DiagnosticQuestion, DiagnosticReport,
     LearningModule, LearningPath, MiniCheckQuestion, PublicDiagnosticQuestion, QuestionTiming,
     Role, User,
 };
+use crate::routes::library::find_matching_library_candidates;
 use crate::state::AppState;
+use crate::worker::{ArchiveAssetPayload, BgJob};
 use axum::body::to_bytes;
 use axum::extract::{Multipart, Path, Query, Request, State};
 use axum::http::header;
@@ -87,6 +90,8 @@ pub struct SubmitDiagnosticRequest {
     #[serde(default)]
     pub guest_session_id: Option<String>,
     pub answers: Vec<DiagnosticAnswerItem>,
+    #[serde(default)]
+    pub force_regenerate: bool,
 }
 
 #[derive(Deserialize)]
@@ -267,6 +272,7 @@ pub async fn onboarding_diagnostic(
         diagnostic_questions: questions,
         diagnostic_report: None,
         modules: vec![],
+        related_library_assets: vec![],
         progress_percent: 0,
         source: source.clone(),
         client_id: None,
@@ -330,9 +336,98 @@ pub async fn submit_diagnostic(
 
     let report = build_diagnostic_report(&path.diagnostic_questions, &answers, &timings);
 
-    let (modules, path_source) = generate_modules_for_report(&state, &path, &report).await;
+    // Reuse-First Pipeline: check shared_library (Moka cache + MongoDB $text index)
+    // BEFORE calling Gemini API so >=80% matches consume ZERO AI tokens (<50ms).
+    let mut related_assets = Vec::new();
+    let lib_items = find_matching_library_candidates(&state, &path.topic, None).await;
+    let subject_hint = if path.subject.trim().is_empty() { None } else { Some(path.subject.as_str()) };
+    let grade_hint = if path.grade.trim().is_empty() { None } else { Some(path.grade.as_str()) };
+
+    let mut matched_lesson: Option<(String, String, f64)> = None;
+    if !lib_items.is_empty() {
+        let lesson_matches = rank_matches(
+            &path.topic,
+            Some("LESSON"),
+            subject_hint,
+            grade_hint,
+            &lib_items,
+            5,
+        );
+        if !req.force_regenerate {
+            if let Some(best) = lesson_matches.first() {
+                if best.score >= MATCH_HIGH_THRESHOLD {
+                    if let Some(item) = lib_items.iter().find(|it| it.id == best.id) {
+                        if let Some(md) = item.content_markdown.as_deref().filter(|s| !s.trim().is_empty()) {
+                            matched_lesson = Some((item.id.clone(), md.to_string(), best.score));
+                        }
+                    }
+                }
+            }
+        }
+        related_assets = lesson_matches;
+
+        // Include matching INTERACTIVE_LAB suggestions (50%-100%) for instant preview on the path
+        let lab_matches = rank_matches(
+            &path.topic,
+            Some("INTERACTIVE_LAB"),
+            subject_hint,
+            grade_hint,
+            &lib_items,
+            4,
+        );
+        for lm in lab_matches {
+            if !related_assets.iter().any(|x| x.id == lm.id) {
+                related_assets.push(lm);
+            }
+        }
+    }
+
+    let (modules, path_source) = if let Some((asset_id, md, score)) = matched_lesson {
+        let mut scaffold = fallback_modules(&path, &report);
+        if let Some(first_mod) = scaffold.first_mut() {
+            first_mod.content_markdown = md;
+            // Clear generic scaffold formulas so non-physics reused lessons never display unrelated formulas
+            first_mod.key_formulas.clear();
+            first_mod.reused_from_library = true;
+            first_mod.library_asset_id = Some(asset_id.clone());
+            first_mod.match_score = Some(score);
+            first_mod.badge = badge_for_score(score);
+            first_mod.lesson_source = Some("library_reuse".to_string());
+        }
+        state.worker.try_send(BgJob::IncrementLibraryUsage { id: asset_id });
+        (scaffold, "library_reuse".to_string())
+    } else {
+        generate_modules_for_report(&state, &path, &report).await
+    };
+
+    // Auto-archive freshly AI-generated primary lesson into shared_library (never archive fallback or reused!)
+    let first_reused = modules.first().map(|m| m.reused_from_library).unwrap_or(false);
+    if path_source == "ai" && !first_reused {
+        if let Some(first_mod) = modules.first() {
+            if first_mod.content_markdown.trim().len() >= 100 {
+                state.worker.try_send(BgJob::ArchiveLibraryAsset(ArchiveAssetPayload {
+                    title: path.topic.clone(),
+                    asset_type: "LESSON".to_string(),
+                    subject: if path.subject.trim().is_empty() { "Tổng hợp".to_string() } else { path.subject.clone() },
+                    grade_level: path.grade.clone(),
+                    description: first_mod.objective.clone(),
+                    keywords: extract_keywords(&format!("{} {} {}", path.topic, first_mod.title, first_mod.concept_tag)),
+                    content_markdown: Some(first_mod.content_markdown.clone()),
+                    html_content: String::new(),
+                    creator_id: opt_auth.0.as_ref().map(|u| u.id.clone()),
+                    creator_name: opt_auth
+                        .0
+                        .as_ref()
+                        .map(|u| u.full_name.clone())
+                        .unwrap_or_else(|| "MetaLearn AI".to_string()),
+                }));
+            }
+        }
+    }
+
     path.diagnostic_report = Some(report);
     path.modules = modules;
+    path.related_library_assets = related_assets;
     path.status = "in_progress".to_string();
     path.progress_percent = 0;
     path.source = path_source;
@@ -369,6 +464,11 @@ pub async fn generate_virtual_lab(
         .position(|m| m.id == module_id)
         .ok_or_else(|| AppError::not_found("Không tìm thấy module học tập."))?;
 
+    let topic_hint = path.modules[module_idx]
+        .virtual_lab_topic
+        .clone()
+        .unwrap_or_else(|| format!("{} - {}", path.topic, path.modules[module_idx].title));
+
     // Return cached Virtual Lab immediately so Gemini is never re-called unnecessarily!
     if !req.force_regenerate {
         if let Some(cached_html) = path.modules[module_idx]
@@ -376,19 +476,113 @@ pub async fn generate_virtual_lab(
             .as_deref()
             .filter(|s| !s.trim().is_empty())
         {
+            let lab_reused = path.modules[module_idx].lab_reused_from_library
+                || path.modules[module_idx].virtual_lab_source.as_deref() == Some("library_reuse");
+            let lab_asset_id = if lab_reused {
+                path.modules[module_idx]
+                    .lab_library_asset_id
+                    .clone()
+                    .or_else(|| {
+                        if path.modules[module_idx].lesson_source.as_deref() == Some("library_reuse") {
+                            None
+                        } else {
+                            path.modules[module_idx].library_asset_id.clone()
+                        }
+                    })
+            } else {
+                None
+            };
+            let lab_score = if lab_reused {
+                path.modules[module_idx].lab_match_score.or_else(|| {
+                    if path.modules[module_idx].lesson_source.as_deref() == Some("library_reuse") {
+                        None
+                    } else {
+                        path.modules[module_idx].match_score
+                    }
+                })
+            } else {
+                None
+            };
+            let lab_badge = if lab_reused {
+                path.modules[module_idx].lab_badge.clone().or_else(|| {
+                    if path.modules[module_idx].lesson_source.as_deref() == Some("library_reuse") {
+                        None
+                    } else {
+                        path.modules[module_idx].badge.clone()
+                    }
+                })
+            } else {
+                None
+            };
             return Ok(Json(json!({
                 "module_id": module_id,
                 "html": cached_html,
                 "source": path.modules[module_idx].virtual_lab_source.clone().unwrap_or_else(|| "ai".to_string()),
-                "cached": true
+                "cached": true,
+                "reused_from_library": lab_reused,
+                "lab_reused_from_library": lab_reused,
+                "library_asset_id": lab_asset_id,
+                "match_score": lab_score,
+                "badge": lab_badge,
+                "related_library_assets": path.related_library_assets
             })));
         }
     }
 
-    let topic_hint = path.modules[module_idx]
-        .virtual_lab_topic
-        .clone()
-        .unwrap_or_else(|| format!("{} - {}", path.topic, path.modules[module_idx].title));
+    // Zero-Token Reuse-First lookup against shared_library (INTERACTIVE_LAB)
+    let mut related_library_assets = Vec::new();
+    if !req.force_regenerate {
+        let query = format!("{} {}", topic_hint, path.topic);
+        let lib_items = find_matching_library_candidates(&state, &query, Some("INTERACTIVE_LAB")).await;
+        let matches = rank_matches(
+            &query,
+            Some("INTERACTIVE_LAB"),
+            if path.subject.trim().is_empty() { None } else { Some(path.subject.as_str()) },
+            if path.grade.trim().is_empty() { None } else { Some(path.grade.as_str()) },
+            &lib_items,
+            4,
+        );
+        if let Some(best) = matches.first() {
+            if best.score >= MATCH_HIGH_THRESHOLD {
+                if let Some(item) = lib_items.iter().find(|it| it.id == best.id) {
+                    let lib_html = item
+                        .lab_html_code
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&item.html_content);
+                    if !lib_html.trim().is_empty() {
+                        let badge = badge_for_score(best.score);
+                        path.modules[module_idx].virtual_lab_html = Some(lib_html.to_string());
+                        path.modules[module_idx].virtual_lab_source = Some("library_reuse".to_string());
+                        path.modules[module_idx].lab_reused_from_library = true;
+                        path.modules[module_idx].lab_library_asset_id = Some(item.id.clone());
+                        path.modules[module_idx].lab_match_score = Some(best.score);
+                        path.modules[module_idx].lab_badge = badge.clone();
+                        path.updated_at = now_iso();
+                        col.replace_one(doc! { "id": &path_id }, &path).await?;
+
+                        state.worker.try_send(BgJob::IncrementLibraryUsage {
+                            id: item.id.clone(),
+                        });
+
+                        return Ok(Json(json!({
+                            "module_id": module_id,
+                            "html": lib_html,
+                            "source": "library_reuse",
+                            "cached": false,
+                            "reused_from_library": true,
+                            "lab_reused_from_library": true,
+                            "library_asset_id": item.id,
+                            "match_score": best.score,
+                            "badge": badge,
+                            "related_library_assets": matches
+                        })));
+                    }
+                }
+            }
+        }
+        related_library_assets = matches;
+    }
 
     let prompt = format!(
         "Tạo thí nghiệm mô phỏng HTML5 Canvas/SVG tương tác cho học sinh Việt Nam.\nChủ đề module: {}\nMôn học: {}\nMục tiêu: {}",
@@ -458,8 +652,32 @@ pub async fn generate_virtual_lab(
         }
     };
 
+    // Auto-archive freshly generated AI lab (never archive template_fallback!)
+    if source == "ai" {
+        state.worker.try_send(BgJob::ArchiveLibraryAsset(ArchiveAssetPayload {
+            title: topic_hint.clone(),
+            asset_type: "INTERACTIVE_LAB".to_string(),
+            subject: if path.subject.trim().is_empty() { "Tổng hợp".to_string() } else { path.subject.clone() },
+            grade_level: path.grade.clone(),
+            description: path.modules[module_idx].objective.clone(),
+            keywords: extract_keywords(&format!("{} {} {}", topic_hint, path.topic, path.modules[module_idx].title)),
+            content_markdown: None,
+            html_content: html.clone(),
+            creator_id: opt_auth.0.as_ref().map(|u| u.id.clone()),
+            creator_name: opt_auth
+                .0
+                .as_ref()
+                .map(|u| u.full_name.clone())
+                .unwrap_or_else(|| "MetaLearn AI".to_string()),
+        }));
+    }
+
     path.modules[module_idx].virtual_lab_html = Some(html.clone());
     path.modules[module_idx].virtual_lab_source = Some(source.clone());
+    path.modules[module_idx].lab_reused_from_library = false;
+    path.modules[module_idx].lab_library_asset_id = None;
+    path.modules[module_idx].lab_match_score = None;
+    path.modules[module_idx].lab_badge = None;
     path.updated_at = now_iso();
     col.replace_one(doc! { "id": &path_id }, &path).await?;
 
@@ -467,8 +685,127 @@ pub async fn generate_virtual_lab(
         "module_id": module_id,
         "html": html,
         "source": source,
-        "cached": false
+        "cached": false,
+        "reused_from_library": false,
+        "lab_reused_from_library": false,
+        "library_asset_id": null,
+        "match_score": null,
+        "badge": null,
+        "related_library_assets": related_library_assets
     })))
+}
+
+/// Regenerates a single module's lesson markdown directly via Gemini AI,
+/// giving students a fresh perspective when they want to bypass a reused library lesson.
+pub async fn regenerate_lesson_module(
+    State(state): State<AppState>,
+    opt_auth: OptionalAuthUser,
+    headers: axum::http::HeaderMap,
+    Path((path_id, module_id)): Path<(String, String)>,
+    Json(req): Json<GenerateLabRequest>,
+) -> AppResult<Json<LearningPath>> {
+    let db = state.db.get().await?;
+    let col = db.collection::<LearningPath>("learning_paths");
+    let mut path = col
+        .find_one(doc! { "id": &path_id })
+        .await?
+        .ok_or_else(|| AppError::not_found("Không tìm thấy lộ trình học tập."))?;
+
+    let guest_id = req
+        .guest_session_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| extract_guest_header(&headers));
+    check_path_access(&path, opt_auth.0.as_ref(), guest_id.as_deref())?;
+
+    let module_idx = path
+        .modules
+        .iter()
+        .position(|m| m.id == module_id)
+        .ok_or_else(|| AppError::not_found("Không tìm thấy module học tập."))?;
+
+    let mod_title = path.modules[module_idx].title.clone();
+    let mod_obj = path.modules[module_idx].objective.clone();
+    let mod_tag = path.modules[module_idx].concept_tag.clone();
+
+    let prompt = format!(
+        "Hãy biên soạn lại MỘT phiên bản bài giảng Markdown MỚI theo góc nhìn trực quan, ví dụ thực tế khác biệt (dùng KaTeX $...$ và sơ đồ Mermaid ngắn gọn nếu phù hợp).\n\
+        Chủ đề: {}\nMôn: {}\nModule: {}\nMục tiêu: {}\nTrình độ: {}\n\
+        Chỉ trả về JSON: {{\"content_markdown\":\"...\",\"key_formulas\":[\"...\"]}}",
+        wrap_untrusted_input(&path.topic),
+        path.subject,
+        wrap_untrusted_input(&mod_title),
+        wrap_untrusted_input(&mod_obj),
+        path.self_level
+    );
+
+    let (new_md, new_formulas, lesson_source) = match state
+        .gemini
+        .generate(SYS_PROMPT_LEARNING_PATH, &prompt, None, true)
+        .await
+    {
+        Ok(raw) => {
+            let clean = strip_json_fences(&raw);
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&clean) {
+                let md = val
+                    .get("content_markdown")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let formulas: Vec<String> = val
+                    .get("key_formulas")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default();
+                if let Some(m) = md {
+                    (m, formulas, "ai".to_string())
+                } else {
+                    return Err(AppError::internal("AI chưa trả về nội dung bài giảng mới. Vui lòng thử lại sau."));
+                }
+            } else {
+                return Err(AppError::internal("Phản hồi AI không đúng định dạng JSON."));
+            }
+        }
+        Err(msg) => {
+            return Err(AppError::bad_request(format!(
+                "Chưa thể gọi AI tạo phiên bản mới lúc này ({msg}). Bài giảng từ Thư viện vẫn sẵn sàng để học."
+            )));
+        }
+    };
+
+    path.modules[module_idx].content_markdown = new_md.clone();
+    if !new_formulas.is_empty() {
+        path.modules[module_idx].key_formulas = new_formulas;
+    }
+    path.modules[module_idx].reused_from_library = false;
+    path.modules[module_idx].library_asset_id = None;
+    path.modules[module_idx].match_score = None;
+    path.modules[module_idx].badge = None;
+    path.modules[module_idx].lesson_source = Some(lesson_source.clone());
+    path.updated_at = now_iso();
+    col.replace_one(doc! { "id": &path_id }, &path).await?;
+
+    if lesson_source == "ai" && new_md.trim().len() >= 100 {
+        state.worker.try_send(BgJob::ArchiveLibraryAsset(ArchiveAssetPayload {
+            title: format!("{} - {}", path.topic, mod_title),
+            asset_type: "LESSON".to_string(),
+            subject: if path.subject.trim().is_empty() { "Tổng hợp".to_string() } else { path.subject.clone() },
+            grade_level: path.grade.clone(),
+            description: mod_obj,
+            keywords: extract_keywords(&format!("{} {} {}", path.topic, mod_title, mod_tag)),
+            content_markdown: Some(new_md),
+            html_content: String::new(),
+            creator_id: opt_auth.0.as_ref().map(|u| u.id.clone()),
+            creator_name: opt_auth
+                .0
+                .as_ref()
+                .map(|u| u.full_name.clone())
+                .unwrap_or_else(|| "MetaLearn AI".to_string()),
+        }));
+    }
+
+    Ok(Json(path))
 }
 
 pub async fn complete_module(
@@ -862,6 +1199,15 @@ fn parse_modules_json(arr: &[serde_json::Value]) -> Vec<LearningModule> {
                 .map(str::to_string),
             virtual_lab_html: None,
             virtual_lab_source: None,
+            reused_from_library: false,
+            library_asset_id: None,
+            match_score: None,
+            badge: None,
+            lesson_source: None,
+            lab_reused_from_library: false,
+            lab_library_asset_id: None,
+            lab_match_score: None,
+            lab_badge: None,
             mini_check,
             completed: false,
             completed_at: None,
@@ -933,6 +1279,15 @@ fn diag_q(
     }
 }
 
+fn is_ohm_topic(topic: &str, subject: &str) -> bool {
+    let norm = crate::matching::normalize_vn(&format!("{topic} {subject}"));
+    let kws = extract_keywords(&norm);
+    kws.iter().any(|k| k == "om" || k == "ohm")
+        || norm.contains("mach dien")
+        || norm.contains("dien tro")
+        || norm.contains("cuong do dong dien")
+}
+
 fn fallback_modules(path: &LearningPath, report: &DiagnosticReport) -> Vec<LearningModule> {
     let focus_gap = report
         .gaps
@@ -940,6 +1295,18 @@ fn fallback_modules(path: &LearningPath, report: &DiagnosticReport) -> Vec<Learn
         .or_else(|| report.misconceptions.first())
         .map(|x| x.concept.clone())
         .unwrap_or_else(|| path.topic.clone());
+
+    let ohm_topic = is_ohm_topic(&path.topic, &path.subject);
+    let key_formulas = if ohm_topic {
+        vec!["I = \\frac{U}{R}".to_string(), "P = U \\cdot I".to_string()]
+    } else {
+        vec![]
+    };
+    let tip_line = if ohm_topic {
+        "- **Mẹo ghi nhớ:** Gắn mỗi đại lượng với ý nghĩa vật lý thực tiễn (ví dụ Định luật Ôm: $I = \\frac{U}{R}$)."
+    } else {
+        "- **Mẹo ghi nhớ:** Gắn mỗi khái niệm và công thức với một ví dụ trực quan cụ thể thay vì học thuộc máy móc."
+    };
 
     vec![
         LearningModule {
@@ -953,19 +1320,29 @@ fn fallback_modules(path: &LearningPath, report: &DiagnosticReport) -> Vec<Learn
                 "### 1. Bức tranh tổng thể về **{}**\n\n\
                 Báo cáo chẩn đoán cho thấy bạn đang vững **{}** phần kiến thức, nhưng cần củng cố **{}** lỗ hổng và **{}** điểm dễ hiểu nhầm.\n\n\
                 - **Nguyên tắc 1:** Luôn xác định điều kiện áp dụng trước khi nhớ công thức.\n\
-                - **Nguyên tắc 2:** Thống nhất hệ đơn vị SI trước khi thay số.\n\
-                - **Mẹo ghi nhớ:** Gắn mỗi đại lượng với ý nghĩa vật lý/thực tiễn cụ thể (ví dụ Định luật Ôm: $I = \\frac{{U}}{{R}}$).",
+                - **Nguyên tắc 2:** Thống nhất hệ đơn vị chuẩn trước khi thay số.\n\
+                {}",
                 path.topic,
                 report.foundations.len(),
                 report.gaps.len(),
-                report.misconceptions.len()
+                report.misconceptions.len(),
+                tip_line
             ),
             visual_mermaid: Some("flowchart LR\nA[\"Đọc dữ kiện\"] --> B[\"Chuẩn hóa đơn vị\"]\nB --> C[\"Chọn quy luật / công thức\"]\nC --> D[\"Kiểm chứng kết quả\"]".to_string()),
             visual_svg: None,
-            key_formulas: vec!["I = \\frac{U}{R}".to_string(), "P = U \\cdot I".to_string()],
+            key_formulas,
             virtual_lab_topic: Some(path.topic.clone()),
             virtual_lab_html: None,
             virtual_lab_source: None,
+            reused_from_library: false,
+            library_asset_id: None,
+            match_score: None,
+            badge: None,
+            lesson_source: None,
+            lab_reused_from_library: false,
+            lab_library_asset_id: None,
+            lab_match_score: None,
+            lab_badge: None,
             mini_check: vec![MiniCheckQuestion {
                 id: Uuid::new_v4().to_string(),
                 content: "Bước nào giúp ngăn ngừa lỗi sai hệ thống trước khi thay số?".to_string(),
@@ -1001,6 +1378,15 @@ fn fallback_modules(path: &LearningPath, report: &DiagnosticReport) -> Vec<Learn
             virtual_lab_topic: Some(path.topic.clone()),
             virtual_lab_html: None,
             virtual_lab_source: None,
+            reused_from_library: false,
+            library_asset_id: None,
+            match_score: None,
+            badge: None,
+            lesson_source: None,
+            lab_reused_from_library: false,
+            lab_library_asset_id: None,
+            lab_match_score: None,
+            lab_badge: None,
             mini_check: vec![MiniCheckQuestion {
                 id: Uuid::new_v4().to_string(),
                 content: "Vì sao không nên chọn đáp án quá nhanh ở câu hỏi trung bình/khó?".to_string(),
@@ -1038,6 +1424,15 @@ fn fallback_modules(path: &LearningPath, report: &DiagnosticReport) -> Vec<Learn
             virtual_lab_topic: None,
             virtual_lab_html: None,
             virtual_lab_source: None,
+            reused_from_library: false,
+            library_asset_id: None,
+            match_score: None,
+            badge: None,
+            lesson_source: None,
+            lab_reused_from_library: false,
+            lab_library_asset_id: None,
+            lab_match_score: None,
+            lab_badge: None,
             mini_check: vec![MiniCheckQuestion {
                 id: Uuid::new_v4().to_string(),
                 content: "Cách hiệu quả nhất để biến lỗ hổng thành kiến thức nền vững là gì?".to_string(),
@@ -1055,4 +1450,58 @@ fn fallback_modules(path: &LearningPath, report: &DiagnosticReport) -> Vec<Learn
             mini_check_score: None,
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_path(topic: &str, subject: &str) -> LearningPath {
+        LearningPath {
+            id: "p1".to_string(),
+            user_id: None,
+            guest_session_id: Some("guest-1".to_string()),
+            topic: topic.to_string(),
+            subject: subject.to_string(),
+            grade: "10".to_string(),
+            self_level: "Cơ bản".to_string(),
+            goal: "Hiểu bản chất".to_string(),
+            source_excerpt: String::new(),
+            status: "diagnostic_ready".to_string(),
+            diagnostic_questions: vec![],
+            diagnostic_report: None,
+            modules: vec![],
+            related_library_assets: vec![],
+            progress_percent: 0,
+            source: "ai".to_string(),
+            client_id: None,
+            created_at: now_iso(),
+            updated_at: now_iso(),
+        }
+    }
+
+    fn empty_report() -> DiagnosticReport {
+        DiagnosticReport {
+            mastery_score: 5.0,
+            correct_count: 1,
+            total_questions: 2,
+            summary: String::new(),
+            foundations: vec![],
+            gaps: vec![],
+            misconceptions: vec![],
+            guesses: vec![],
+            question_results: vec![],
+        }
+    }
+
+    #[test]
+    fn fallback_modules_do_not_leak_ohm_formulas_into_other_topics() {
+        let parabol = fallback_modules(&sample_path("Hàm số bậc hai Parabol", "Toán học"), &empty_report());
+        assert!(parabol[0].key_formulas.is_empty());
+        assert!(!parabol[0].content_markdown.contains("Định luật Ôm"));
+
+        let ohm = fallback_modules(&sample_path("Định luật Ôm", "Vật lí"), &empty_report());
+        assert_eq!(ohm[0].key_formulas.len(), 2);
+        assert!(ohm[0].content_markdown.contains("Định luật Ôm"));
+    }
 }

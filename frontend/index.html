@@ -15,22 +15,48 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
-      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Lexend:wght@400;500;600;700&family=Merriweather:wght@400;700&display=swap"
       rel="stylesheet"
     />
     <script>
       (function () {
         try {
-          var saved = localStorage.getItem('metalearn_theme');
           var root = document.documentElement;
-          if (saved === 'dark') {
-            root.classList.add('dark');
-          } else if (saved === 'tet') {
-            root.classList.add('theme-tet');
-          } else if (saved === 'xmas') {
-            root.classList.add('theme-xmas');
-          } else if (!saved && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
-            root.classList.add('dark');
+          var raw = localStorage.getItem('metalearn_settings');
+          var s = raw ? JSON.parse(raw) : null;
+          var legacy = localStorage.getItem('metalearn_theme');
+
+          var colorMode = (s && s.colorMode) || (legacy === 'dark' ? 'dark' : legacy === 'light' ? 'light' : 'system');
+          var themePack = (s && s.themePack) || (legacy === 'tet' || legacy === 'xmas' ? legacy : 'default');
+          var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+          var isDark = colorMode === 'dark' || (colorMode === 'system' && prefersDark);
+
+          if (isDark) root.classList.add('dark');
+          if (themePack === 'tet') root.classList.add('theme-tet');
+          if (themePack === 'xmas') root.classList.add('theme-xmas');
+          root.setAttribute('data-theme-pack', themePack);
+
+          var fontSize = (s && Number(s.fontSize)) || 16;
+          if (fontSize >= 14 && fontSize <= 22) root.style.fontSize = fontSize + 'px';
+
+          var reduceMotion = s && typeof s.reduceMotion === 'boolean'
+            ? s.reduceMotion
+            : (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+          root.setAttribute('data-reduce-motion', reduceMotion ? 'true' : 'false');
+
+          var fontMap = {
+            inter: "'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif",
+            lexend: "'Lexend', 'Inter', system-ui, sans-serif",
+            serif: "'Merriweather', 'Times New Roman', Georgia, serif",
+            mono: "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace"
+          };
+          if (s && s.fontFamily && fontMap[s.fontFamily]) {
+            root.style.setProperty('--app-font-family', fontMap[s.fontFamily]);
+          }
+          var lhMap = { compact: '1.4', normal: '1.6', relaxed: '1.85' };
+          if (s && s.lineHeight && lhMap[s.lineHeight]) {
+            root.style.setProperty('--app-line-height', lhMap[s.lineHeight]);
+            root.setAttribute('data-line-height', s.lineHeight);
           }
         } catch (e) {}
       })();

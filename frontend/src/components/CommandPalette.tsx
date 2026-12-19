@@ -16,9 +16,12 @@ import {
   GraduationCap,
   ShieldCheck,
   FilePlus2,
+  SlidersHorizontal,
+  Monitor,
+  Zap,
 } from 'lucide-react';
 import { useAuth } from '@/contexts/AuthContext';
-import { useTheme, type ThemeMode } from '@/contexts/ThemeContext';
+import { useTheme, type ColorMode, type ThemePack } from '@/contexts/ThemeContext';
 import { getCachedLibraryManifest, saveLibraryManifest } from '@/lib/indexedDb';
 import { fuzzySearchLibrary } from '@/lib/wasm';
 import { api } from '@/lib/api';
@@ -27,21 +30,27 @@ import type { LibraryManifestItem } from '@/types';
 interface CommandPaletteProps {
   open: boolean;
   onClose: () => void;
+  onOpenSettings?: () => void;
 }
 
 const FEATURED_CODES = ['TOAN11', 'LY11PRO', 'ENG2026', 'TIN2026'];
 
-const THEME_OPTIONS: Array<{ id: ThemeMode; label: string; icon: React.ComponentType<{ className?: string }> }> = [
-  { id: 'light', label: 'Giao diện Sáng', icon: Sun },
-  { id: 'dark', label: 'Giao diện Tối', icon: Moon },
-  { id: 'tet', label: 'Giao diện Tết', icon: Flame },
-  { id: 'xmas', label: 'Giao diện Giáng sinh', icon: Gift },
+const COLOR_OPTIONS: Array<{ id: ColorMode; label: string; icon: React.ComponentType<{ className?: string }> }> = [
+  { id: 'light', label: 'Sáng', icon: Sun },
+  { id: 'dark', label: 'Tối', icon: Moon },
+  { id: 'system', label: 'Hệ thống', icon: Monitor },
 ];
 
-export function CommandPalette({ open, onClose }: CommandPaletteProps) {
+const PACK_OPTIONS: Array<{ id: ThemePack; label: string; icon: React.ComponentType<{ className?: string }> }> = [
+  { id: 'default', label: 'Modern', icon: Sparkles },
+  { id: 'tet', label: 'Tết', icon: Flame },
+  { id: 'xmas', label: 'Giáng sinh', icon: Gift },
+];
+
+export function CommandPalette({ open, onClose, onOpenSettings }: CommandPaletteProps) {
   const navigate = useNavigate();
   const { user, isAuthenticated } = useAuth();
-  const { theme, setTheme } = useTheme();
+  const { settings, updateSettings } = useTheme();
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   const [query, setQuery] = useState('');
@@ -110,7 +119,7 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
 
   const navActions = useMemo(() => {
     const items = [
-      { label: 'Thư viện Thí nghiệm ảo', to: '/library', icon: FlaskConical },
+      { label: 'Thư viện Tương tác', to: '/library', icon: FlaskConical },
       { label: 'Học thích ứng AI (5 phút)', to: '/learn', icon: Sparkles },
       { label: 'Vào phòng thi bằng mã', to: '/join', icon: KeyRound },
       { label: 'Trang giới thiệu', to: '/', icon: Compass },
@@ -277,34 +286,79 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
             </div>
           )}
 
-          {/* Theme Switcher */}
-          <div className="border-t border-zinc-200 px-2 pt-2 dark:border-zinc-800">
-            <p className="mb-1.5 px-2 text-[11px] font-medium uppercase tracking-wide text-zinc-400">
-              Đổi giao diện
-            </p>
-            <div className="grid grid-cols-2 gap-1.5 px-2 pb-1 sm:grid-cols-4">
-              {THEME_OPTIONS.map((opt) => {
+          {/* Theme Switcher & Appearance Settings */}
+          <div className="border-t border-zinc-200 px-2 pt-2 dark:border-zinc-800 space-y-2">
+            <div className="flex items-center justify-between px-2">
+              <p className="text-[11px] font-medium uppercase tracking-wide text-zinc-400">
+                Giao diện & Trợ năng
+              </p>
+              {onOpenSettings && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onOpenSettings();
+                  }}
+                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-accent-600 hover:underline dark:text-accent-400"
+                >
+                  <SlidersHorizontal className="h-3 w-3" /> Mở Cài đặt đầy đủ
+                </button>
+              )}
+            </div>
+            <div className="grid grid-cols-3 gap-1.5 px-2">
+              {COLOR_OPTIONS.map((opt) => {
                 const Icon = opt.icon;
-                const active = theme === opt.id;
+                const active = settings.colorMode === opt.id;
                 return (
                   <button
                     key={opt.id}
                     type="button"
-                    onClick={() => {
-                      setTheme(opt.id);
-                      onClose();
-                    }}
-                    className={`flex items-center justify-center gap-1.5 rounded-lg border px-2 py-2 text-xs font-medium transition-colors ${
+                    onClick={() => updateSettings({ colorMode: opt.id })}
+                    className={`flex items-center justify-center gap-1.5 rounded-lg border px-2 py-1.5 text-xs font-medium transition-colors ${
                       active
                         ? 'border-accent-500 bg-accent-50 text-accent-700 dark:border-accent-600 dark:bg-accent-950/60 dark:text-accent-300'
                         : 'border-zinc-200 text-zinc-600 hover:bg-zinc-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800'
                     }`}
                   >
                     <Icon className="h-3.5 w-3.5" />
-                    <span className="truncate">{opt.label.replace('Giao diện ', '')}</span>
+                    <span>{opt.label}</span>
                   </button>
                 );
               })}
+            </div>
+            <div className="grid grid-cols-4 gap-1.5 px-2 pb-1">
+              {PACK_OPTIONS.map((opt) => {
+                const Icon = opt.icon;
+                const active = settings.themePack === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => updateSettings({ themePack: opt.id })}
+                    className={`flex items-center justify-center gap-1 rounded-lg border px-2 py-1.5 text-[11px] font-medium transition-colors ${
+                      active
+                        ? 'border-accent-500 bg-accent-50 text-accent-700 dark:border-accent-600 dark:bg-accent-950/60 dark:text-accent-300'
+                        : 'border-zinc-200 text-zinc-600 hover:bg-zinc-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800'
+                    }`}
+                  >
+                    <Icon className="h-3 w-3" />
+                    <span className="truncate">{opt.label}</span>
+                  </button>
+                );
+              })}
+              <button
+                type="button"
+                onClick={() => updateSettings({ reduceMotion: !settings.reduceMotion })}
+                className={`flex items-center justify-center gap-1 rounded-lg border px-2 py-1.5 text-[11px] font-medium transition-colors ${
+                  settings.reduceMotion
+                    ? 'border-amber-400 bg-amber-50 text-amber-800 dark:border-amber-700 dark:bg-amber-950/50 dark:text-amber-300'
+                    : 'border-zinc-200 text-zinc-600 hover:bg-zinc-50 dark:border-zinc-700 dark:text-zinc-300'
+                }`}
+                title="Bật/tắt hiệu ứng chuyển động"
+              >
+                <Zap className="h-3 w-3" />
+                <span className="truncate">{settings.reduceMotion ? 'Tĩnh' : 'Động'}</span>
+              </button>
             </div>
           </div>
         </div>

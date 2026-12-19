@@ -20,6 +20,7 @@ pub struct AppCache {
     pub shared_library_manifest: Cache<String, Vec<SharedLabManifestItem>>,
     pub shared_library_list: Cache<String, Vec<SharedLabManifestItem>>,
     pub shared_library_item: Cache<String, SharedLabItem>,
+    pub shared_library_all_items: Cache<String, Vec<SharedLabItem>>,
     pub ai_cache: Cache<String, (String, String)>,
     hits: AtomicU64,
     misses: AtomicU64,
@@ -51,6 +52,10 @@ impl AppCache {
             shared_library_item: Cache::builder()
                 .max_capacity(200)
                 .time_to_live(Duration::from_secs(300))
+                .build(),
+            shared_library_all_items: Cache::builder()
+                .max_capacity(4)
+                .time_to_live(Duration::from_secs(60))
                 .build(),
             ai_cache: Cache::builder()
                 .max_capacity(200)
@@ -100,6 +105,7 @@ impl AppCache {
         self.shared_library_manifest.invalidate_all();
         self.shared_library_list.invalidate_all();
         self.shared_library_item.invalidate_all();
+        self.shared_library_all_items.invalidate_all();
     }
 
     pub async fn invalidate_all(&self) {
@@ -109,6 +115,7 @@ impl AppCache {
         self.shared_library_manifest.invalidate_all();
         self.shared_library_list.invalidate_all();
         self.shared_library_item.invalidate_all();
+        self.shared_library_all_items.invalidate_all();
         self.ai_cache.invalidate_all();
     }
 }

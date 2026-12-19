@@ -357,6 +357,44 @@ export function AdminDashboardPage() {
           </div>
         )}
 
+        {/* Zero-Token Reuse Savings Hero KPI */}
+        {stats && (
+          <div className="card flex flex-wrap items-center justify-between gap-4 border-emerald-200 bg-emerald-50/50 p-5 dark:border-emerald-900/60 dark:bg-emerald-950/25">
+            <div>
+              <p className="text-xs font-semibold uppercase tracking-wide text-emerald-700 dark:text-emerald-400">
+                Token tiết kiệm được nhờ Thư viện (ước tính)
+              </p>
+              <p className="mt-1 font-mono text-3xl font-bold tabular-nums text-zinc-900 dark:text-zinc-50">
+                {new Intl.NumberFormat('vi-VN').format(stats.estimated_tokens_saved ?? 0)}{' '}
+                <span className="text-base font-medium text-zinc-500">tokens</span>
+              </p>
+              <p className="mt-1 text-xs text-zinc-600 dark:text-zinc-400">
+                Từ <strong>{stats.total_library_usage ?? 0}</strong> lượt tái sử dụng ({stats.lesson_library_usage ?? 0} bài giảng × 1.200 + {stats.lab_library_usage ?? 0} thí nghiệm × 2.500).
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-4 text-right font-mono text-xs tabular-nums">
+              <div>
+                <span className="block text-[10px] uppercase text-zinc-500">Tổng học liệu</span>
+                <strong className="text-lg text-zinc-900 dark:text-zinc-100">
+                  {stats.total_library_labs ?? 0}
+                </strong>
+              </div>
+              <div>
+                <span className="block text-[10px] uppercase text-zinc-500">Verified</span>
+                <strong className="text-lg text-emerald-700 dark:text-emerald-400">
+                  {stats.verified_library_assets ?? 0}
+                </strong>
+              </div>
+              <div>
+                <span className="block text-[10px] uppercase text-zinc-500">Đang ẩn</span>
+                <strong className="text-lg text-amber-600 dark:text-amber-400">
+                  {stats.hidden_library_assets ?? 0}
+                </strong>
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* Live Cache Telemetry Card */}
         {(stats as (AdminStats & { cache_stats?: { hits: number; misses: number; hit_rate: number } }) | null)?.cache_stats && (() => {
           const cs = (stats as AdminStats & { cache_stats: { hits: number; misses: number; hit_rate: number } }).cache_stats;

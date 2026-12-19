@@ -85,6 +85,7 @@ export function ExamRoomPage() {
   const [queuedOfflineMeta, setQueuedOfflineMeta] = useState<{ origBytes: number; compBytes: number } | null>(null);
   const [timingSummary, setTimingSummary] = useState<TimingAnalysisResult | null>(null);
   const [flaggedMap, setFlaggedMap] = useState<Record<string, boolean>>({});
+  const [focusedIdx, setFocusedIdx] = useState(0);
   const [sheetOpen, setSheetOpen] = useState(false);
   const sheetStartYRef = useRef<number | null>(null);
   const [aiExplanations, setAiExplanations] = useState<Record<string, string>>({});
@@ -95,14 +96,17 @@ export function ExamRoomPage() {
     getQuestionFlags(normalizedCode).then(setFlaggedMap).catch(() => {});
   }, [normalizedCode]);
 
-  const toggleFlag = (qId: string) => {
-    const prev = Boolean(flaggedMap[qId]);
-    const next = !prev;
-    setFlaggedMap((m) => ({ ...m, [qId]: next }));
-    setQuestionFlag(normalizedCode, qId, next).catch(() => {
-      setFlaggedMap((m) => ({ ...m, [qId]: prev }));
-    });
-  };
+  const toggleFlag = useCallback(
+    (qId: string) => {
+      const prev = Boolean(flaggedMap[qId]);
+      const next = !prev;
+      setFlaggedMap((m) => ({ ...m, [qId]: next }));
+      setQuestionFlag(normalizedCode, qId, next).catch(() => {
+        setFlaggedMap((m) => ({ ...m, [qId]: prev }));
+      });
+    },
+    [flaggedMap, normalizedCode]
+  );
 
   useEffect(() => {
     if (user?.full_name && !studentName) {
@@ -363,21 +367,78 @@ export function ExamRoomPage() {
     }
   };
 
-  const handleSelectAnswer = (qId: string, originalOptIdx: number) => {
-    const now = performance.now();
-    if (qFocusedAtRef.current) {
-      const { id, t } = qFocusedAtRef.current;
-      const delta = Math.max(0, Math.round(now - t));
-      setTimingsMs((prev) => ({ ...prev, [id]: (prev[id] || 0) + delta }));
-    }
-    qFocusedAtRef.current = { id: qId, t: now };
+  const handleSelectAnswer = useCallback(
+    (qId: string, originalOptIdx: number) => {
+      const now = performance.now();
+      if (qFocusedAtRef.current) {
+        const { id, t } = qFocusedAtRef.current;
+        const delta = Math.max(0, Math.round(now - t));
+        setTimingsMs((prev) => ({ ...prev, [id]: (prev[id] || 0) + delta }));
+      }
+      qFocusedAtRef.current = { id: qId, t: now };
 
-    setAnswers((prev) => {
-      const next = { ...prev, [qId]: originalOptIdx };
-      persistDraft(next, tabSwitches);
-      return next;
-    });
-  };
+      setAnswers((prev) => {
+        const next = { ...prev, [qId]: originalOptIdx };
+        persistDraft(next, tabSwitches);
+        return next;
+      });
+    },
+    [persistDraft, tabSwitches]
+  );
+
+  // Exam Keyboard Shortcuts (1-4 / A-D select, Arrows navigate, F bookmark)
+  useEffect(() => {
+    if (phase !== 'taking' || questions.length === 0) return;
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (confirmSubmitOpen || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (document.querySelector('[role="dialog"]')) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable) return;
+
+      const q = questions[focusedIdx];
+      if (!q) return;
+
+      const key = e.key.toLowerCase();
+      let dispIdx = -1;
+      if (key === '1' || key === 'a') dispIdx = 0;
+      else if (key === '2' || key === 'b') dispIdx = 1;
+      else if (key === '3' || key === 'c') dispIdx = 2;
+      else if (key === '4' || key === 'd') dispIdx = 3;
+
+      if (dispIdx >= 0 && dispIdx < q.options.length) {
+        e.preventDefault();
+        const origIdx = q.option_order?.[dispIdx] ?? optionOrders[q.id]?.[dispIdx] ?? dispIdx;
+        handleSelectAnswer(q.id, origIdx);
+        return;
+      }
+
+      if (key === 'f') {
+        e.preventDefault();
+        toggleFlag(q.id);
+        return;
+      }
+
+      if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        const next = Math.min(questions.length - 1, focusedIdx + 1);
+        setFocusedIdx(next);
+        document.getElementById(`exam-q-${next}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        return;
+      }
+
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        const prev = Math.max(0, focusedIdx - 1);
+        setFocusedIdx(prev);
+        document.getElementById(`exam-q-${prev}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [phase, questions, focusedIdx, confirmSubmitOpen, optionOrders, handleSelectAnswer, toggleFlag]);
 
   const requestFullscreen = () => {
     document.documentElement.requestFullscreen?.().catch(() => {});
@@ -752,11 +813,24 @@ export function ExamRoomPage() {
         )}
 
         {/* Questions + Side Map */}
+        <div className="no-print hidden items-center gap-2 text-[11px] text-zinc-500 sm:flex">
+          <span className="rounded border border-zinc-200 bg-white px-2 py-0.5 font-mono dark:border-zinc-800 dark:bg-zinc-900">
+            1–4 / A–D: Chọn · ←/→: Chuyển câu · F: Cắm cờ
+          </span>
+        </div>
         <div className="grid gap-6 lg:grid-cols-[1fr_240px]">
           <div className="space-y-4">
             {questions.map((q, qIdx) => {
+              const isFocused = qIdx === focusedIdx;
               return (
-                <div key={q.id} id={`exam-q-${qIdx}`} className="card scroll-mt-24 p-5">
+                <div
+                  key={q.id}
+                  id={`exam-q-${qIdx}`}
+                  onClick={() => setFocusedIdx(qIdx)}
+                  className={`card scroll-mt-24 p-5 transition-colors ${
+                    isFocused ? 'border-accent-400 dark:border-accent-700' : ''
+                  }`}
+                >
                   <div className="mb-3 flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
                       <span className="inline-flex h-6 items-center rounded-md bg-zinc-900 px-2 font-mono text-xs font-semibold text-white dark:bg-zinc-100 dark:text-zinc-900">
@@ -836,15 +910,21 @@ export function ExamRoomPage() {
               <div className="grid grid-cols-5 gap-1.5">
                 {questions.map((q, idx) => {
                   const done = answers[q.id] !== undefined;
+                  const flagged = Boolean(flaggedMap[q.id]);
+                  const isFocused = idx === focusedIdx;
                   return (
                     <a
                       key={q.id}
                       href={`#exam-q-${idx}`}
-                      className={`flex h-9 items-center justify-center rounded-lg border font-mono text-xs font-semibold transition-colors ${
-                        done
+                      onClick={() => setFocusedIdx(idx)}
+                      className={`relative flex h-9 items-center justify-center rounded-lg border font-mono text-xs font-semibold transition-colors ${
+                        flagged
+                          ? 'border-amber-400 bg-amber-50 text-amber-800 dark:border-amber-700 dark:bg-amber-950/60 dark:text-amber-300'
+                          : done
                           ? 'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300'
                           : 'border-zinc-200 bg-white text-zinc-600 hover:border-zinc-400 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-400'
-                      }`}
+                      } ${isFocused ? 'ring-2 ring-accent-500/60' : ''}`}
+                      title={flagged ? `Câu ${idx + 1} (đã cắm cờ)` : `Câu ${idx + 1}`}
                     >
                       {idx + 1}
                     </a>
@@ -908,7 +988,10 @@ export function ExamRoomPage() {
                     <a
                       key={q.id}
                       href={`#exam-q-${idx}`}
-                      onClick={() => setSheetOpen(false)}
+                      onClick={() => {
+                        setFocusedIdx(idx);
+                        setSheetOpen(false);
+                      }}
                       className={`flex h-11 items-center justify-center rounded-xl border font-mono text-xs font-semibold ${
                         flagged
                           ? 'border-amber-400 bg-amber-50 text-amber-800 dark:border-amber-700 dark:bg-amber-950/60 dark:text-amber-300'

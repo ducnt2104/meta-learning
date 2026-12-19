@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   Clock,
   FileUp,
+  FlaskConical,
   Sparkles,
   Trash2,
   Upload,
@@ -25,7 +26,7 @@ import {
 } from '@/lib/indexedDb';
 import { compressText } from '@/lib/wasm';
 import { difficultyLabel, formatDateTime, formatDurationSeconds, optionLetter } from '@/lib/format';
-import type { DiagnosticQuestion, LearningPath } from '@/types';
+import type { DiagnosticQuestion, LearningPath, LibraryMatchItem, LibraryMatchResponse } from '@/types';
 
 const QUICK_TOPICS = [
   'Định luật Ôm & mạch điện song song',
@@ -75,8 +76,16 @@ export function LearnPage() {
   const [timingsMs, setTimingsMs] = useState<Record<string, number>>({});
   const [secondsLeft, setSecondsLeft] = useState(300);
   const [submittingDiag, setSubmittingDiag] = useState(false);
+  const [relatedLabs, setRelatedLabs] = useState<LibraryMatchItem[]>([]);
   const questionStartRef = useRef<number>(performance.now());
   const autoSubmittedRef = useRef(false);
+  const relatedLabReqRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      relatedLabReqRef.current += 1;
+    };
+  }, []);
 
   // Saved paths
   const [savedPaths, setSavedPaths] = useState<LearningPath[]>([]);
@@ -126,7 +135,25 @@ export function LearnPage() {
     async (auto = false) => {
       if (!activePath || submittingDiag) return;
       const finalTimings = recordElapsedForCurrent();
+      const reqToken = ++relatedLabReqRef.current;
       setSubmittingDiag(true);
+      setRelatedLabs([]);
+      // Fetch medium/high (>= 50%) related labs in parallel so students can explore instantly while waiting for AI
+      api
+        .get<LibraryMatchResponse>(
+          `/api/library/match?q=${encodeURIComponent(activePath.topic)}&asset_type=INTERACTIVE_LAB&limit=3`,
+          { skipAuth: true }
+        )
+        .then((res) => {
+          if (relatedLabReqRef.current !== reqToken) return;
+          const filtered = Array.isArray(res?.matches)
+            ? res.matches.filter((m) => m.score >= 50)
+            : [];
+          if (filtered.length > 0) {
+            setRelatedLabs(filtered);
+          }
+        })
+        .catch(() => {});
       try {
         const payload = {
           guest_session_id: getGuestSessionId(),
@@ -148,6 +175,7 @@ export function LearnPage() {
       } catch (err) {
         toast.error(err instanceof Error ? err.message : 'Không thể nộp bài chẩn đoán');
       } finally {
+        relatedLabReqRef.current += 1;
         setSubmittingDiag(false);
       }
     },
@@ -265,6 +293,8 @@ export function LearnPage() {
       setQuestions(pathData.diagnostic_questions);
       setAnswers({});
       setTimingsMs({});
+      relatedLabReqRef.current += 1;
+      setRelatedLabs([]);
       setCurrentIdx(0);
       setSecondsLeft(res.time_limit_seconds || 300);
       setStage('diagnostic');
@@ -339,6 +369,30 @@ export function LearnPage() {
               </button>
             </div>
           </div>
+
+          {/* Related Labs Bar shown while submitting / waiting for AI */}
+          {submittingDiag && relatedLabs.length > 0 && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50/80 p-3.5 text-xs dark:border-amber-900/60 dark:bg-amber-950/35">
+              <p className="mb-2 font-semibold text-amber-900 dark:text-amber-200">
+                Thí nghiệm tương tác liên quan có sẵn — mở xem tức thì trong lúc chờ AI phân tích:
+              </p>
+              <div className="flex flex-wrap gap-2">
+                {relatedLabs.map((lab) => (
+                  <a
+                    key={lab.id}
+                    href={`/library?open=${encodeURIComponent(lab.slug || lab.id)}`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-white px-2.5 py-1 font-medium text-amber-900 hover:bg-amber-100 dark:border-amber-800 dark:bg-zinc-900 dark:text-amber-200"
+                  >
+                    <FlaskConical className="h-3.5 w-3.5" />
+                    <span>{lab.title}</span>
+                    <span className="font-mono text-[10px] opacity-75">{Math.round(lab.score)}%</span>
+                  </a>
+                ))}
+              </div>
+            </div>
+          )}
 
           {/* Question Palette */}
           <div className="flex flex-wrap gap-1.5">

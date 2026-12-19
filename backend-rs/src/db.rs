@@ -268,6 +268,14 @@ async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
                 .build(),
             IndexModel::builder()
                 .keys(doc! {
+                    "asset_type": 1,
+                    "is_hidden": 1,
+                    "is_verified": -1,
+                    "usage_count": -1
+                })
+                .build(),
+            IndexModel::builder()
+                .keys(doc! {
                     "title": "text",
                     "normalized_keywords": "text",
                     "subject": "text"

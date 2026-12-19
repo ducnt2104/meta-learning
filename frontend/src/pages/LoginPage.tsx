@@ -1,8 +1,11 @@
 import { useEffect, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
-import { ArrowLeft, LogIn, Sparkles } from 'lucide-react';
+import { ArrowLeft, LogIn, SlidersHorizontal, Sparkles } from 'lucide-react';
 import { BrandLogo } from '@/components/BrandLogo';
+import { SettingsDrawer } from '@/components/SettingsDrawer';
+import { SeasonalEffects } from '@/components/SeasonalEffects';
 import { useAuth } from '@/contexts/AuthContext';
+import { useTheme } from '@/contexts/ThemeContext';
 import { useToast } from '@/contexts/ToastContext';
 import { api } from '@/lib/api';
 import { roleLabel } from '@/lib/format';
@@ -10,10 +13,12 @@ import type { DemoAccount } from '@/types';
 
 export function LoginPage() {
   const { login, homePathForRole } = useAuth();
+  const { settings } = useTheme();
   const toast = useToast();
   const navigate = useNavigate();
   const location = useLocation();
   const from = (location.state as { from?: string } | null)?.from;
+  const [settingsOpen, setSettingsOpen] = useState(false);
 
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
@@ -52,12 +57,23 @@ export function LoginPage() {
   };
 
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center bg-zinc-50 px-4 py-10 dark:bg-zinc-950">
+    <div className="app-shell flex min-h-screen flex-col bg-[rgb(var(--color-canvas))] text-[rgb(var(--color-text))]">
+      {settings.themePack !== 'default' && <div className="festive-ribbon no-print" aria-hidden="true" />}
+      <div className="flex flex-1 flex-col items-center justify-center px-4 py-10">
       <div className="w-full max-w-sm">
         <div className="mb-6 flex items-center justify-between">
           <Link to="/" className="inline-flex items-center gap-2 text-xs font-medium text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100">
             <ArrowLeft className="h-3.5 w-3.5" /> Về trang chủ
           </Link>
+          <button
+            type="button"
+            onClick={() => setSettingsOpen(true)}
+            className="rounded-lg border border-zinc-200 bg-white p-1.5 text-zinc-600 hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300"
+            aria-label="Cài đặt giao diện"
+            title="Cài đặt giao diện"
+          >
+            <SlidersHorizontal className="h-4 w-4" />
+          </button>
         </div>
 
         <div className="card p-6 sm:p-7">
@@ -146,6 +162,9 @@ export function LoginPage() {
           </div>
         </div>
       </div>
+      </div>
+      <SeasonalEffects />
+      <SettingsDrawer open={settingsOpen} onClose={() => setSettingsOpen(false)} />
     </div>
   );
 }

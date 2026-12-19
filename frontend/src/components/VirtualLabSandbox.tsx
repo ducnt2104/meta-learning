@@ -1,10 +1,10 @@
 import { useMemo, useState } from 'react';
-import { Maximize2, Minimize2, RotateCw, FlaskConical, Sparkles, ShieldCheck } from 'lucide-react';
+import { Maximize2, Minimize2, RotateCw, FlaskConical, Sparkles, ShieldCheck, Zap } from 'lucide-react';
 
 interface VirtualLabSandboxProps {
   html: string;
   title?: string | null;
-  source?: 'ai' | 'template_fallback' | string | null;
+  source?: 'ai' | 'template_fallback' | 'library_reuse' | 'verified' | string | null;
   loading?: boolean;
 }
 
@@ -46,6 +46,8 @@ export function VirtualLabSandbox({ html, title, source, loading = false }: Virt
 
   const sanitizedHtml = useMemo(() => sanitizeLabHtml(html), [html]);
   const isAi = source === 'ai';
+  const isReuse = source === 'library_reuse';
+  const isVerified = source === 'verified';
 
   return (
     <div
@@ -55,16 +57,31 @@ export function VirtualLabSandbox({ html, title, source, loading = false }: Virt
           : 'overflow-hidden rounded-xl border border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-900'
       }
     >
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 bg-zinc-50 px-3.5 py-2.5 dark:border-zinc-800 dark:bg-zinc-900/80">
+      <div className="print-only rounded-xl border border-dashed border-zinc-400 p-4 text-xs text-zinc-700">
+        <strong>Thí nghiệm tương tác:</strong> {title || 'Phòng thí nghiệm ảo MetaLearn AI'} — Vui lòng mở phiên bản trực tuyến để thao tác mô phỏng trực tiếp.
+      </div>
+      <div className="no-print flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 bg-zinc-50 px-3.5 py-2.5 dark:border-zinc-800 dark:bg-zinc-900/80">
         <div className="flex min-w-0 items-center gap-2">
           <FlaskConical className="h-4 w-4 shrink-0 text-accent-600 dark:text-accent-400" />
           <span className="truncate text-sm font-medium text-zinc-900 dark:text-zinc-100">
             {title || 'Thí nghiệm ảo tương tác'}
           </span>
           {source && (
-            <span className={isAi ? 'badge-accent' : 'badge-neutral'}>
-              {isAi ? <Sparkles className="h-3 w-3" /> : <ShieldCheck className="h-3 w-3" />}
-              {isAi ? 'AI Generated' : 'Template Lab'}
+            <span className={isReuse || isVerified ? 'badge-success' : isAi ? 'badge-accent' : 'badge-neutral'}>
+              {isReuse ? (
+                <Zap className="h-3 w-3" />
+              ) : isAi ? (
+                <Sparkles className="h-3 w-3" />
+              ) : (
+                <ShieldCheck className="h-3 w-3" />
+              )}
+              {isReuse
+                ? 'Thư viện (0 Token)'
+                : isVerified
+                ? 'Verified Lab'
+                : isAi
+                ? 'AI Generated'
+                : 'Template Lab'}
             </span>
           )}
         </div>
@@ -94,7 +111,7 @@ export function VirtualLabSandbox({ html, title, source, loading = false }: Virt
         </div>
       </div>
 
-      <div className={`relative w-full bg-white ${expanded ? 'flex-1' : 'h-[440px]'}`}>
+      <div className={`no-print relative w-full bg-white ${expanded ? 'flex-1' : 'h-[440px]'}`}>
         {loading && (
           <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 bg-white/90 text-sm text-zinc-600 dark:bg-zinc-950/90 dark:text-zinc-300">
             <div className="h-6 w-6 animate-spin rounded-full border-2 border-zinc-300 border-t-accent-600" />

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Link, NavLink, useNavigate } from 'react-router-dom';
+import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom';
 import {
   BookOpen,
   CloudUpload,
@@ -16,8 +16,11 @@ import {
   Moon,
   Search,
   ShieldCheck,
+  SlidersHorizontal,
+  Snowflake,
   Sparkles,
   Sun,
+  TreePine,
   UserPlus,
   Wifi,
   WifiOff,
@@ -27,6 +30,9 @@ import { BrandLogo } from './BrandLogo';
 import { EngineBadge } from './EngineBadge';
 import { SyncGuestModal } from './SyncGuestModal';
 import { CommandPalette } from './CommandPalette';
+import { SettingsDrawer } from './SettingsDrawer';
+import { SeasonalEffects } from './SeasonalEffects';
+import { StudyFocusBar } from './StudyFocusBar';
 import { useAuth } from '@/contexts/AuthContext';
 import { useTheme, type ThemeMode } from '@/contexts/ThemeContext';
 import { useToast } from '@/contexts/ToastContext';
@@ -50,13 +56,20 @@ const THEME_META: Record<ThemeMode, { label: string; icon: React.ComponentType<{
 
 export function Layout({ children }: { children: React.ReactNode }) {
   const { user, isAuthenticated, logout } = useAuth();
-  const { theme, setTheme } = useTheme();
+  const { theme, setTheme, settings } = useTheme();
   const toast = useToast();
   const navigate = useNavigate();
+  const location = useLocation();
 
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [syncOpen, setSyncOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+
+  const showFocusBar =
+    settings.showFocusBar ||
+    location.pathname.startsWith('/learn') ||
+    location.pathname.startsWith('/library');
   const [localCounts, setLocalCounts] = useState({ paths: 0, submissions: 0 });
   const [isOnline, setIsOnline] = useState(() => (typeof navigator !== 'undefined' ? navigator.onLine : true));
   const [queuedCount, setQueuedCount] = useState(0);
@@ -113,7 +126,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
   };
 
   const navItems: NavItem[] = [
-    { to: '/library', label: 'Thư viện Lab ảo', icon: FlaskConical },
+    { to: '/library', label: 'Thư viện Tương tác', icon: FlaskConical },
     { to: '/learn', label: 'Học thích ứng AI', icon: Sparkles },
     { to: '/join', label: 'Vào phòng thi', icon: KeyRound },
   ];
@@ -195,14 +208,21 @@ export function Layout({ children }: { children: React.ReactNode }) {
   );
 
   return (
-    <div className="flex min-h-screen bg-zinc-50 text-zinc-900 dark:bg-zinc-950 dark:text-zinc-100">
+    <div className="app-shell flex min-h-screen bg-[rgb(var(--color-canvas))] text-[rgb(var(--color-text))]">
       {/* Desktop Sidebar */}
-      <aside className="hidden w-64 shrink-0 flex-col border-r border-zinc-200 bg-white lg:flex dark:border-zinc-800 dark:bg-zinc-950">
+      <aside className="hidden w-64 shrink-0 flex-col border-r border-zinc-200 bg-white lg:sticky lg:top-0 lg:flex lg:h-screen lg:overflow-y-auto dark:border-zinc-800 dark:bg-zinc-950">
+        {settings.themePack !== 'default' && <div className="festive-ribbon no-print" aria-hidden="true" />}
         <div className="flex h-14 items-center justify-between border-b border-zinc-200 px-4 dark:border-zinc-800">
           <Link to="/" className="flex items-center gap-2.5">
             <BrandLogo className="h-7 w-7" />
-            <span className="text-sm font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">
+            <span className="flex items-center gap-1 text-sm font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">
               MetaLearn <span className="text-accent-600 dark:text-accent-400">AI</span>
+              {settings.themePack === 'xmas' && (
+                <TreePine className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400" aria-hidden="true" />
+              )}
+              {settings.themePack === 'tet' && (
+                <Flame className="h-3.5 w-3.5 text-amber-500" aria-hidden="true" />
+              )}
             </span>
           </Link>
           <span
@@ -229,17 +249,28 @@ export function Layout({ children }: { children: React.ReactNode }) {
         {renderSidebarLinks()}
 
         <div className="border-t border-zinc-200 p-3 dark:border-zinc-800">
-          <div className="mb-2.5 flex items-center justify-between px-1">
+          <div className="mb-2.5 flex items-center justify-between gap-1.5 px-1">
             <EngineBadge />
-            <button
-              type="button"
-              onClick={cycleTheme}
-              className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 px-2 py-1 text-[11px] font-medium text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 dark:border-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
-              title="Nhấn để chuyển nhanh Sáng / Tối / Tết / Noel (hoặc Ctrl+K)"
-            >
-              <ThemeIcon className="h-3.5 w-3.5" />
-              {THEME_META[theme].label}
-            </button>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={cycleTheme}
+                className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 px-2 py-1 text-[11px] font-medium text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 dark:border-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+                title="Đổi nhanh giao diện"
+              >
+                <ThemeIcon className="h-3.5 w-3.5" />
+                {THEME_META[theme].label}
+              </button>
+              <button
+                type="button"
+                onClick={() => setSettingsOpen(true)}
+                className="rounded-lg border border-zinc-200 p-1.5 text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 dark:border-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+                title="Cài đặt giao diện & phông chữ"
+                aria-label="Cài đặt giao diện"
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </div>
 
           {isAuthenticated && user ? (
@@ -298,13 +329,25 @@ export function Layout({ children }: { children: React.ReactNode }) {
             </div>
             {renderSidebarLinks(() => setDrawerOpen(false))}
             <div className="border-t border-zinc-200 p-4 dark:border-zinc-800">
-              <div className="mb-3 flex items-center justify-between">
+              <div className="mb-3 flex items-center justify-between gap-2">
                 <EngineBadge />
                 <button type="button" onClick={cycleTheme} className="btn-secondary px-2.5 py-1.5 text-xs">
                   <ThemeIcon className="h-3.5 w-3.5" />
                   {THEME_META[theme].label}
                 </button>
               </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setDrawerOpen(false);
+                  setSettingsOpen(true);
+                }}
+                className="mb-3 flex w-full items-center justify-center gap-2 rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs font-medium text-zinc-700 hover:bg-zinc-100 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                aria-label="Cài đặt giao diện"
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5" />
+                Cài đặt giao diện
+              </button>
               {isAuthenticated && user ? (
                 <button type="button" onClick={handleLogout} className="btn-secondary w-full text-xs text-rose-600">
                   <LogOut className="h-3.5 w-3.5" />
@@ -326,7 +369,8 @@ export function Layout({ children }: { children: React.ReactNode }) {
       )}
 
       {/* Main Column */}
-      <div className="flex min-w-0 flex-1 flex-col">
+      <div className="print-shell-col flex min-w-0 flex-1 flex-col">
+        {settings.themePack !== 'default' && <div className="festive-ribbon no-print" aria-hidden="true" />}
         {/* Mobile Topbar */}
         <header className="sticky top-0 z-40 flex h-14 items-center justify-between border-b border-zinc-200 bg-white/95 px-4 lg:hidden dark:border-zinc-800 dark:bg-zinc-950/95">
           <div className="flex items-center gap-2.5">
@@ -340,7 +384,10 @@ export function Layout({ children }: { children: React.ReactNode }) {
             </button>
             <Link to="/" className="flex items-center gap-2">
               <BrandLogo className="h-6 w-6" />
-              <span className="text-sm font-semibold">MetaLearn AI</span>
+              <span className="flex items-center gap-1 text-sm font-semibold">
+                MetaLearn AI
+                {settings.themePack === 'xmas' && <Snowflake className="h-3.5 w-3.5 text-sky-500" aria-hidden="true" />}
+              </span>
             </Link>
           </div>
           <div className="flex items-center gap-1.5">
@@ -360,6 +407,14 @@ export function Layout({ children }: { children: React.ReactNode }) {
             />
             <button
               type="button"
+              onClick={() => setSettingsOpen(true)}
+              className="rounded-lg p-2 text-zinc-500 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800"
+              aria-label="Cài đặt giao diện"
+            >
+              <SlidersHorizontal className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
               onClick={cycleTheme}
               className="rounded-lg p-2 text-zinc-500 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800"
               aria-label="Đổi giao diện"
@@ -371,7 +426,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
 
         {/* Offline Queue / Guest Mode Banner */}
         {(!isOnline || queuedCount > 0) && (
-          <div className="border-b border-rose-200 bg-rose-50/90 px-4 py-2 dark:border-rose-900/50 dark:bg-rose-950/35">
+          <div className="no-print border-b border-rose-200 bg-rose-50/90 px-4 py-2 dark:border-rose-900/50 dark:bg-rose-950/35">
             <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2 text-xs text-rose-900 dark:text-rose-200">
               <span>
                 {!isOnline
@@ -392,7 +447,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
         )}
 
         {!isAuthenticated && (
-          <div className="border-b border-amber-200 bg-amber-50/90 px-4 py-2.5 dark:border-amber-900/50 dark:bg-amber-950/35">
+          <div className="no-print border-b border-amber-200 bg-amber-50/90 px-4 py-2.5 dark:border-amber-900/50 dark:bg-amber-950/35">
             <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2">
               <p className="text-xs text-amber-900 dark:text-amber-200">
                 <strong className="font-semibold">Chế độ Khách (Local-First):</strong> Tiến độ học và bản nháp đang
@@ -416,11 +471,20 @@ export function Layout({ children }: { children: React.ReactNode }) {
           </div>
         )}
 
-        <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-6 sm:px-6 lg:px-8">{children}</main>
+        <main
+          className={`mx-auto w-full max-w-6xl flex-1 px-4 py-6 sm:px-6 lg:px-8 ${
+            showFocusBar ? 'pb-20' : ''
+          }`}
+        >
+          {children}
+        </main>
       </div>
 
+      <SeasonalEffects />
+      {showFocusBar && <StudyFocusBar />}
       <SyncGuestModal open={syncOpen} localCounts={localCounts} onClose={() => setSyncOpen(false)} onSynced={refreshGuestCounts} />
-      <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} />
+      <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} onOpenSettings={() => setSettingsOpen(true)} />
+      <SettingsDrawer open={settingsOpen} onClose={() => setSettingsOpen(false)} />
     </div>
   );
 }

@@ -1,8 +1,8 @@
 use crate::auth::{extract_guest_header, AuthUser, OptionalAuthUser};
 use crate::error::{AppError, AppResult};
 use crate::labs::sanitize_virtual_lab_html;
+use crate::matching::{badge_for_score, extract_keywords, match_tier, normalize_vn, rank_matches};
 use crate::models::{now_iso, LabFlagEntry, Role, SharedLabItem, SharedLabManifestItem};
-use crate::seed_labs::normalize_vn;
 use crate::state::AppState;
 use crate::worker::BgJob;
 use axum::extract::{Path, Query, State};
@@ -17,23 +17,82 @@ use uuid::Uuid;
 
 #[derive(Deserialize)]
 pub struct LibraryQuery {
+    pub asset_type: Option<String>,
     pub subject: Option<String>,
     pub grade: Option<String>,
+    pub grade_level: Option<String>,
     pub q: Option<String>,
     pub verified: Option<bool>,
+    pub sort: Option<String>,
+    pub include_hidden: Option<bool>,
+}
+
+#[derive(Deserialize)]
+pub struct ManifestQuery {
+    pub include_hidden: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct GetLibraryItemQuery {
+    pub track_usage: Option<bool>,
+}
+
+#[derive(Deserialize)]
+pub struct MatchLibraryQuery {
+    #[serde(default)]
+    pub q: String,
+    pub asset_type: Option<String>,
+    pub subject: Option<String>,
+    pub grade_level: Option<String>,
+    pub grade: Option<String>,
+    pub limit: Option<usize>,
 }
 
 #[derive(Deserialize)]
 pub struct CreateLabRequest {
     pub title: String,
+    #[serde(default)]
+    pub asset_type: Option<String>,
     pub subject: String,
     #[serde(default)]
     pub grade: String,
     #[serde(default)]
+    pub grade_level: String,
+    #[serde(default)]
     pub description: String,
     #[serde(default)]
     pub keywords: Vec<String>,
+    #[serde(default)]
+    pub content_markdown: Option<String>,
+    #[serde(default)]
     pub html_content: String,
+    #[serde(default)]
+    pub lab_html_code: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct UpdateLibraryItemRequest {
+    pub title: Option<String>,
+    pub asset_type: Option<String>,
+    pub subject: Option<String>,
+    pub grade: Option<String>,
+    pub grade_level: Option<String>,
+    pub description: Option<String>,
+    pub keywords: Option<Vec<String>>,
+    pub content_markdown: Option<String>,
+    pub html_content: Option<String>,
+    pub lab_html_code: Option<String>,
+    pub is_hidden: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct VerifyLibraryItemRequest {
+    pub verified: Option<bool>,
+}
+
+#[derive(Deserialize)]
+pub struct HideLibraryItemRequest {
+    pub hidden: bool,
 }
 
 #[derive(Deserialize)]
@@ -59,11 +118,33 @@ fn json_with_cache<T: serde::Serialize>(data: T, cache_status: &'static str) -> 
         .into_response()
 }
 
-pub async fn list_library_manifest(State(state): State<AppState>) -> AppResult<Response> {
-    let cache_key = "all".to_string();
-    if let Some(cached) = state.cache.shared_library_manifest.get(&cache_key).await {
+fn can_view_hidden(opt_auth: &OptionalAuthUser, requested: Option<bool>) -> bool {
+    requested.unwrap_or(false)
+        && opt_auth
+            .0
+            .as_ref()
+            .map(|u| matches!(u.role, Role::Admin | Role::Teacher))
+            .unwrap_or(false)
+}
+
+fn normalize_asset_type(raw: Option<&str>) -> String {
+    match raw
+        .unwrap_or("INTERACTIVE_LAB")
+        .trim()
+        .to_ascii_uppercase()
+        .as_str()
+    {
+        "LESSON" => "LESSON".to_string(),
+        _ => "INTERACTIVE_LAB".to_string(),
+    }
+}
+
+/// Loads all non-empty shared_library items using `shared_library_all_items` Moka cache.
+pub async fn load_all_library_items(state: &AppState) -> AppResult<(Vec<SharedLabItem>, bool)> {
+    let key = "all".to_string();
+    if let Some(cached) = state.cache.shared_library_all_items.get(&key).await {
         state.cache.record_hit();
-        return Ok(json_with_cache(cached, "HIT"));
+        return Ok((cached, true));
     }
     state.cache.record_miss();
 
@@ -71,74 +152,342 @@ pub async fn list_library_manifest(State(state): State<AppState>) -> AppResult<R
     let items = db
         .collection::<SharedLabItem>("shared_library")
         .find(doc! {})
-        .sort(doc! { "is_verified": -1, "usage_count": -1 })
-        .limit(200)
+        .sort(doc! { "is_verified": -1, "usage_count": -1, "upvotes": -1 })
+        .limit(500)
         .await?
         .try_collect::<Vec<_>>()
         .await?;
 
-    let manifest: Vec<SharedLabManifestItem> =
-        items.iter().map(SharedLabManifestItem::from).collect();
     state
         .cache
-        .shared_library_manifest
-        .insert(cache_key, manifest.clone())
+        .shared_library_all_items
+        .insert(key, items.clone())
         .await;
-    Ok(json_with_cache(manifest, "MISS"))
+    Ok((items, false))
 }
 
-pub async fn list_library(
-    State(state): State<AppState>,
-    Query(q): Query<LibraryQuery>,
-) -> AppResult<Response> {
-    let subject = q.subject.as_deref().unwrap_or("").trim().to_string();
-    let grade = q.grade.as_deref().unwrap_or("").trim().to_string();
-    let query = q.q.as_deref().unwrap_or("").trim().to_string();
-    let verified = q.verified;
+fn actor_key_opt(opt_auth: &OptionalAuthUser, headers: &axum::http::HeaderMap) -> Option<String> {
+    opt_auth
+        .0
+        .as_ref()
+        .map(|u| format!("user:{}", u.id))
+        .or_else(|| extract_guest_header(headers).map(|g| format!("guest:{g}")))
+}
 
-    let cache_key = format!(
-        "s={}|g={}|q={}|v={:?}",
-        subject.to_ascii_lowercase(),
-        grade.to_ascii_lowercase(),
-        normalize_vn(&query),
-        verified
-    );
-    if let Some(cached) = state.cache.shared_library_list.get(&cache_key).await {
-        state.cache.record_hit();
-        return Ok(json_with_cache(cached, "HIT"));
+fn attach_user_meta(
+    mut list: Vec<SharedLabManifestItem>,
+    actor: Option<&str>,
+    auth_user: Option<&crate::models::User>,
+    all_items: &[SharedLabItem],
+) -> Vec<SharedLabManifestItem> {
+    let upvoted_ids: std::collections::HashSet<&str> = actor
+        .map(|a| {
+            all_items
+                .iter()
+                .filter(|it| it.upvoted_by.iter().any(|x| x == a))
+                .map(|it| it.id.as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let creator_map: std::collections::HashMap<&str, Option<&str>> = all_items
+        .iter()
+        .map(|it| (it.id.as_str(), it.creator_id.as_deref()))
+        .collect();
+
+    for m in &mut list {
+        m.upvoted = actor.is_some() && upvoted_ids.contains(m.id.as_str());
+        m.can_delete = match auth_user {
+            Some(u) if u.role == Role::Admin => true,
+            Some(u) if u.role == Role::Teacher => creator_map
+                .get(m.id.as_str())
+                .copied()
+                .flatten()
+                == Some(u.id.as_str()),
+            _ => false,
+        };
     }
-    state.cache.record_miss();
+    list
+}
 
-    let db = state.db.get().await?;
+fn sanitize_item_for_response(mut item: SharedLabItem, include_flags: bool) -> SharedLabItem {
+    item = normalize_item_mirrors(item);
+    // Never expose user IDs or raw guest session bearer IDs in API responses
+    item.upvoted_by.clear();
+    if !include_flags {
+        item.flags.clear();
+    }
+    item
+}
+
+fn mask_guest_reporter(guest_id: &str) -> String {
+    let trimmed = guest_id.trim();
+    let tail: String = trimmed
+        .chars()
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if tail.is_empty() {
+        "Khách".to_string()
+    } else {
+        format!("Khách (…{tail})")
+    }
+}
+
+/// Combines Moka-cached shared_library items with a MongoDB `$text` index lookup
+/// so matching remains accurate even if the library exceeds 500 items.
+pub async fn find_matching_library_candidates(
+    state: &AppState,
+    query: &str,
+    asset_type: Option<&str>,
+) -> Vec<SharedLabItem> {
+    let mut items = load_all_library_items(state)
+        .await
+        .ok()
+        .map(|(v, _)| v)
+        .unwrap_or_default();
+
+    let text_terms = extract_keywords(query).join(" ");
+    if !text_terms.is_empty() {
+        if let Ok(db) = state.db.get().await {
+            let mut text_filter = doc! {
+                "$text": { "$search": &text_terms },
+                "is_hidden": { "$ne": true }
+            };
+            if let Some(at) = asset_type.map(str::trim).filter(|s| !s.is_empty()) {
+                text_filter.insert("asset_type", at.to_ascii_uppercase());
+            }
+            if let Ok(cursor) = db
+                .collection::<SharedLabItem>("shared_library")
+                .find(text_filter)
+                .projection(doc! { "score": { "$meta": "textScore" } })
+                .sort(doc! { "score": { "$meta": "textScore" } })
+                .limit(50)
+                .await
+            {
+                if let Ok(found) = cursor.try_collect::<Vec<_>>().await {
+                    let mut seen: std::collections::HashSet<String> =
+                        items.iter().map(|i| i.id.clone()).collect();
+                    for item in found {
+                        if seen.insert(item.id.clone()) {
+                            items.push(item);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    items
+}
+
+pub async fn match_library(
+    State(state): State<AppState>,
+    Query(q): Query<MatchLibraryQuery>,
+) -> AppResult<Json<serde_json::Value>> {
+    let query = q.q.trim().to_string();
+    if query.is_empty() {
+        return Ok(Json(json!({
+            "query": query,
+            "best_match": null,
+            "best_score": 0.0,
+            "tier": "low",
+            "matches": []
+        })));
+    }
+
+    let items = find_matching_library_candidates(&state, &query, q.asset_type.as_deref()).await;
+    let grade = q.grade_level.as_deref().or(q.grade.as_deref());
+    let limit = q.limit.unwrap_or(5).clamp(1, 20);
+    let matches = rank_matches(
+        &query,
+        q.asset_type.as_deref(),
+        q.subject.as_deref(),
+        grade,
+        &items,
+        limit,
+    );
+
+    let best_match = matches.first().cloned();
+    let best_score = best_match.as_ref().map(|m| m.score).unwrap_or(0.0);
+    let tier = match_tier(best_score);
+
+    Ok(Json(json!({
+        "query": query,
+        "best_match": best_match,
+        "best_score": best_score,
+        "tier": tier,
+        "badge": badge_for_score(best_score),
+        "matches": matches
+    })))
+}
+
+pub async fn list_library_manifest(
+    State(state): State<AppState>,
+    opt_auth: OptionalAuthUser,
+    headers: axum::http::HeaderMap,
+    Query(q): Query<ManifestQuery>,
+) -> AppResult<Response> {
+    let show_hidden = can_view_hidden(&opt_auth, q.include_hidden);
+    let actor = actor_key_opt(&opt_auth, &headers);
+    let (all_items, hit) = load_all_library_items(&state).await?;
+    let manifest: Vec<SharedLabManifestItem> = all_items
+        .iter()
+        .filter(|it| show_hidden || !it.is_hidden)
+        .map(SharedLabManifestItem::from)
+        .collect();
+    let manifest = attach_user_meta(manifest, actor.as_deref(), opt_auth.0.as_ref(), &all_items);
+    Ok(json_with_cache(manifest, if hit { "HIT" } else { "MISS" }))
+}
+
+fn normalize_subject_vn(raw: &str) -> String {
+    let norm = normalize_vn(raw);
+    norm.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace("vat ly", "vat li")
+}
+
+fn subject_filter_regex(subject: &str) -> String {
+    let norm = normalize_subject_vn(subject);
+    if norm == "vat li" {
+        r"v[aăâàáạảãằắặẳẵầấậẩẫ]t\s*l[iíìỉĩịyýỳỷỹỵ]".to_string()
+    } else {
+        regex::escape(subject.trim())
+    }
+}
+
+fn token_word_boundary_regex(token: &str) -> String {
+    format!(r"(?:^|[^a-z0-9]){}(?:$|[^a-z0-9])", regex::escape(token))
+}
+
+fn build_library_list_filter(
+    asset_type: &str,
+    subject: &str,
+    grade: &str,
+    query: &str,
+    verified: Option<bool>,
+    show_hidden: bool,
+) -> mongodb::bson::Document {
     let mut filter = doc! {};
+    if !show_hidden {
+        filter.insert("is_hidden", doc! { "$ne": true });
+    }
+    if !asset_type.is_empty() && asset_type != "ALL" {
+        filter.insert("asset_type", asset_type);
+    }
     if !subject.is_empty() && !subject.eq_ignore_ascii_case("all") {
-        let escaped = regex::escape(&subject);
-        filter.insert("subject", doc! { "$regex": escaped, "$options": "i" });
+        let pattern = subject_filter_regex(subject);
+        filter.insert("subject", doc! { "$regex": pattern, "$options": "i" });
     }
     if !grade.is_empty() && !grade.eq_ignore_ascii_case("all") {
-        filter.insert("grade", &grade);
+        filter.insert(
+            "$or",
+            vec![
+                doc! { "grade_level": grade },
+                doc! { "grade": grade },
+            ],
+        );
     }
     if let Some(v) = verified {
         filter.insert("is_verified", v);
     }
     if !query.is_empty() {
-        let norm_q = regex::escape(&normalize_vn(&query));
-        let raw_q = regex::escape(&query);
-        filter.insert(
-            "$or",
-            vec![
-                doc! { "normalized_keywords": { "$regex": &norm_q, "$options": "i" } },
-                doc! { "title": { "$regex": &raw_q, "$options": "i" } },
-                doc! { "description": { "$regex": &raw_q, "$options": "i" } },
-            ],
-        );
+        let norm_subject_q = normalize_subject_vn(query);
+        let raw_q = regex::escape(query);
+        let norm_tokens = extract_keywords(&norm_subject_q);
+        let norm_kw_clause = if norm_tokens.is_empty() {
+            doc! { "normalized_keywords": { "$regex": regex::escape(&norm_subject_q), "$options": "i" } }
+        } else {
+            let token_conds: Vec<mongodb::bson::Document> = norm_tokens
+                .iter()
+                .map(|t| {
+                    doc! {
+                        "normalized_keywords": { "$regex": token_word_boundary_regex(t), "$options": "i" }
+                    }
+                })
+                .collect();
+            doc! { "$and": token_conds }
+        };
+        let q_or_branches = vec![
+            norm_kw_clause,
+            doc! { "title": { "$regex": &raw_q, "$options": "i" } },
+            doc! { "description": { "$regex": &raw_q, "$options": "i" } },
+        ];
+        if filter.contains_key("$or") {
+            let existing = filter.remove("$or").unwrap_or(mongodb::bson::Bson::Array(vec![]));
+            filter.insert("$and", vec![doc! { "$or": existing }, doc! { "$or": q_or_branches }]);
+        } else {
+            filter.insert("$or", q_or_branches);
+        }
     }
+    filter
+}
+
+pub async fn list_library(
+    State(state): State<AppState>,
+    opt_auth: OptionalAuthUser,
+    headers: axum::http::HeaderMap,
+    Query(q): Query<LibraryQuery>,
+) -> AppResult<Response> {
+    let asset_type = q
+        .asset_type
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase();
+    let subject = q.subject.as_deref().unwrap_or("").trim().to_string();
+    let grade = q
+        .grade_level
+        .as_deref()
+        .or(q.grade.as_deref())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let query = q.q.as_deref().unwrap_or("").trim().to_string();
+    let verified = q.verified;
+    let sort_mode = q
+        .sort
+        .as_deref()
+        .unwrap_or("recommended")
+        .trim()
+        .to_ascii_lowercase();
+    let show_hidden = can_view_hidden(&opt_auth, q.include_hidden);
+    let actor = actor_key_opt(&opt_auth, &headers);
+
+    let cache_key = format!(
+        "t={asset_type}|s={}|g={}|q={}|v={:?}|sort={sort_mode}|h={show_hidden}",
+        normalize_subject_vn(&subject),
+        grade.to_ascii_lowercase(),
+        normalize_subject_vn(&query),
+        verified
+    );
+    if let Some(cached) = state.cache.shared_library_list.get(&cache_key).await {
+        state.cache.record_hit();
+        let all_items = load_all_library_items(&state).await.ok().map(|(v, _)| v).unwrap_or_default();
+        return Ok(json_with_cache(
+            attach_user_meta(cached, actor.as_deref(), opt_auth.0.as_ref(), &all_items),
+            "HIT",
+        ));
+    }
+    state.cache.record_miss();
+
+    let db = state.db.get().await?;
+    let filter = build_library_list_filter(&asset_type, &subject, &grade, &query, verified, show_hidden);
+
+    let sort_doc = match sort_mode.as_str() {
+        "popular" => doc! { "usage_count": -1, "upvotes": -1, "is_verified": -1 },
+        "recent" => doc! { "created_at": -1, "is_verified": -1 },
+        _ => doc! { "is_verified": -1, "usage_count": -1, "upvotes": -1 },
+    };
 
     let items = db
         .collection::<SharedLabItem>("shared_library")
         .find(filter)
-        .sort(doc! { "is_verified": -1, "usage_count": -1, "upvotes": -1 })
-        .limit(200)
+        .sort(sort_doc)
+        .limit(500)
         .await?
         .try_collect::<Vec<_>>()
         .await?;
@@ -150,20 +499,37 @@ pub async fn list_library(
         .shared_library_list
         .insert(cache_key, list.clone())
         .await;
-    Ok(json_with_cache(list, "MISS"))
+    Ok(json_with_cache(
+        attach_user_meta(list, actor.as_deref(), opt_auth.0.as_ref(), &items),
+        "MISS",
+    ))
 }
 
 pub async fn get_library_item(
     State(state): State<AppState>,
+    opt_auth: OptionalAuthUser,
     Path(id_or_slug): Path<String>,
+    Query(q): Query<GetLibraryItemQuery>,
 ) -> AppResult<Response> {
     let key = id_or_slug.trim().to_string();
+    let track_usage = q.track_usage.unwrap_or(true);
+    let is_mod = opt_auth
+        .0
+        .as_ref()
+        .map(|u| matches!(u.role, Role::Admin | Role::Teacher))
+        .unwrap_or(false);
+
     if let Some(cached) = state.cache.shared_library_item.get(&key).await {
+        if cached.is_hidden && !is_mod {
+            return Err(AppError::not_found("Không tìm thấy tài nguyên trong thư viện."));
+        }
         state.cache.record_hit();
-        state.worker.try_send(BgJob::IncrementLibraryUsage {
-            id: cached.id.clone(),
-        });
-        return Ok(json_with_cache(cached, "HIT"));
+        if track_usage {
+            state.worker.try_send(BgJob::IncrementLibraryUsage {
+                id: cached.id.clone(),
+            });
+        }
+        return Ok(json_with_cache(sanitize_item_for_response(cached, is_mod), "HIT"));
     }
     state.cache.record_miss();
 
@@ -172,8 +538,13 @@ pub async fn get_library_item(
         .collection::<SharedLabItem>("shared_library")
         .find_one(doc! { "$or": [{ "id": &key }, { "slug": &key }] })
         .await?
-        .ok_or_else(|| AppError::not_found("Không tìm thấy mô phỏng trong thư viện."))?;
+        .ok_or_else(|| AppError::not_found("Không tìm thấy tài nguyên trong thư viện."))?;
 
+    if item.is_hidden && !is_mod {
+        return Err(AppError::not_found("Không tìm thấy tài nguyên trong thư viện."));
+    }
+
+    let item = normalize_item_mirrors(item);
     state
         .cache
         .shared_library_item
@@ -184,11 +555,13 @@ pub async fn get_library_item(
         .shared_library_item
         .insert(item.slug.clone(), item.clone())
         .await;
-    state.worker.try_send(BgJob::IncrementLibraryUsage {
-        id: item.id.clone(),
-    });
+    if track_usage {
+        state.worker.try_send(BgJob::IncrementLibraryUsage {
+            id: item.id.clone(),
+        });
+    }
 
-    Ok(json_with_cache(item, "MISS"))
+    Ok(json_with_cache(sanitize_item_for_response(item, is_mod), "MISS"))
 }
 
 pub async fn upvote_library_item(
@@ -213,37 +586,65 @@ pub async fn upvote_library_item(
             AppError::bad_request("Cần đăng nhập hoặc gửi guest_session_id để bình chọn.")
         })?;
 
+    let is_mod = opt_auth
+        .0
+        .as_ref()
+        .map(|u| matches!(u.role, Role::Admin | Role::Teacher))
+        .unwrap_or(false);
     let db = state.db.get().await?;
     let col = db.collection::<SharedLabItem>("shared_library");
     let item = col
         .find_one(doc! { "$or": [{ "id": id_or_slug.trim() }, { "slug": id_or_slug.trim() }] })
         .await?
-        .ok_or_else(|| AppError::not_found("Không tìm thấy mô phỏng."))?;
+        .ok_or_else(|| AppError::not_found("Không tìm thấy tài nguyên."))?;
+    if item.is_hidden && !is_mod {
+        return Err(AppError::not_found("Không tìm thấy tài nguyên."));
+    }
 
-    let already = item.upvoted_by.iter().any(|x| x == &actor);
-    let (upvoted, new_count) = if already {
-        let next = item.upvotes.saturating_sub(1);
-        col.update_one(
-            doc! { "id": &item.id },
-            doc! {
-                "$pull": { "upvoted_by": &actor },
-                "$set": { "upvotes": next as i64, "updated_at": now_iso() }
-            },
-        )
-        .await?;
-        (false, next)
-    } else {
-        let next = item.upvotes + 1;
-        col.update_one(
-            doc! { "id": &item.id },
+    // Atomic conditional toggle prevents concurrent upvote drift / double-click inflation
+    let add_res = col
+        .update_one(
+            doc! { "id": &item.id, "upvoted_by": { "$ne": &actor } },
             doc! {
                 "$addToSet": { "upvoted_by": &actor },
-                "$set": { "upvotes": next as i64, "updated_at": now_iso() }
+                "$inc": { "upvotes": 1i64 },
+                "$set": { "updated_at": now_iso() }
             },
         )
         .await?;
-        (true, next)
+
+    let upvoted = if add_res.modified_count > 0 {
+        true
+    } else {
+        // Pull actor and decrement only if upvotes > 0 so u64 deserialization can never underflow
+        let dec_res = col
+            .update_one(
+                doc! { "id": &item.id, "upvoted_by": &actor, "upvotes": { "$gt": 0i64 } },
+                doc! {
+                    "$pull": { "upvoted_by": &actor },
+                    "$inc": { "upvotes": -1i64 },
+                    "$set": { "updated_at": now_iso() }
+                },
+            )
+            .await?;
+        if dec_res.modified_count == 0 {
+            col.update_one(
+                doc! { "id": &item.id, "upvoted_by": &actor },
+                doc! {
+                    "$pull": { "upvoted_by": &actor },
+                    "$set": { "updated_at": now_iso() }
+                },
+            )
+            .await?;
+        }
+        false
     };
+
+    let new_count = col
+        .find_one(doc! { "id": &item.id })
+        .await?
+        .map(|d| d.upvotes)
+        .unwrap_or(item.upvotes);
 
     state.cache.invalidate_library().await;
     Ok(Json(json!({
@@ -260,23 +661,33 @@ pub async fn flag_library_item(
     Path(id_or_slug): Path<String>,
     Json(req): Json<FlagLabRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
+    let is_mod = opt_auth
+        .0
+        .as_ref()
+        .map(|u| matches!(u.role, Role::Admin | Role::Teacher))
+        .unwrap_or(false);
     let reporter = opt_auth
         .0
         .as_ref()
         .map(|u| u.username.clone())
         .or_else(|| {
             req.guest_session_id
+                .as_deref()
                 .filter(|s| !s.trim().is_empty())
-                .or_else(|| extract_guest_header(&headers))
+                .map(mask_guest_reporter)
+                .or_else(|| extract_guest_header(&headers).map(|g| mask_guest_reporter(&g)))
         })
-        .unwrap_or_else(|| "anonymous".to_string());
+        .unwrap_or_else(|| "Khách".to_string());
 
     let db = state.db.get().await?;
     let col = db.collection::<SharedLabItem>("shared_library");
     let item = col
         .find_one(doc! { "$or": [{ "id": id_or_slug.trim() }, { "slug": id_or_slug.trim() }] })
         .await?
-        .ok_or_else(|| AppError::not_found("Không tìm thấy mô phỏng."))?;
+        .ok_or_else(|| AppError::not_found("Không tìm thấy tài nguyên."))?;
+    if item.is_hidden && !is_mod {
+        return Err(AppError::not_found("Không tìm thấy tài nguyên."));
+    }
 
     let entry = LabFlagEntry {
         reason: if req.reason.trim().is_empty() {
@@ -300,16 +711,22 @@ pub async fn flag_library_item(
     )
     .await?;
 
+    let updated_flag_count = col
+        .find_one(doc! { "id": &item.id })
+        .await?
+        .map(|d| d.flag_count)
+        .unwrap_or(item.flag_count + 1);
+
     state.cache.invalidate_library().await;
     state.worker.try_send(BgJob::RecordAuditEvent {
         kind: "LAB_FLAGGED".to_string(),
-        message: format!("Gắn cờ mô phỏng '{}'", item.title),
+        message: format!("Gắn cờ tài nguyên '{}'", item.title),
         actor: Some(reporter),
     });
 
     Ok(Json(json!({
         "id": item.id,
-        "flag_count": item.flag_count + 1,
+        "flag_count": updated_flag_count,
         "ok": true
     })))
 }
@@ -322,45 +739,80 @@ pub async fn create_library_item(
     auth.require_teacher_or_admin()?;
     let title = req.title.trim().to_string();
     let subject = req.subject.trim().to_string();
+    let asset_type = normalize_asset_type(req.asset_type.as_deref());
+    let is_lesson = asset_type == "LESSON";
+
     if title.is_empty() || subject.is_empty() {
         return Err(AppError::bad_request("Vui lòng nhập tiêu đề và môn học."));
     }
-    if req.html_content.trim().is_empty() {
-        return Err(AppError::bad_request("Nội dung HTML mô phỏng không được để trống."));
-    }
 
-    let safe_html = sanitize_virtual_lab_html(&req.html_content);
-    let slug_base: String = normalize_vn(&title)
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect::<String>()
-        .split('-')
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("-");
+    let raw_html = req
+        .lab_html_code
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&req.html_content);
+
+    let (safe_html, lab_html_code, content_markdown) = if is_lesson {
+        let md = req.content_markdown.unwrap_or_default().trim().to_string();
+        if md.is_empty() {
+            return Err(AppError::bad_request("Nội dung bài giảng (content_markdown) không được để trống."));
+        }
+        (String::new(), None, Some(md))
+    } else {
+        if raw_html.trim().is_empty() {
+            return Err(AppError::bad_request("Nội dung HTML mô phỏng không được để trống."));
+        }
+        let sanitized = sanitize_virtual_lab_html(raw_html);
+        (sanitized.clone(), Some(sanitized), req.content_markdown)
+    };
+
+    let grade_level = if !req.grade_level.trim().is_empty() {
+        req.grade_level.trim().to_string()
+    } else {
+        req.grade.trim().to_string()
+    };
+
+    let mut keywords = req.keywords;
+    if keywords.is_empty() {
+        keywords = extract_keywords(&format!("{title} {subject} {}", req.description));
+    }
+    let slug_base = normalize_vn(&title).replace(' ', "-");
+    let slug_core = slug_base.trim_matches('-');
+    let slug_core = if slug_core.is_empty() { "asset" } else { slug_core };
     let suffix = &Uuid::new_v4().to_string()[..6];
-    let slug = format!("{}-{suffix}", slug_base.trim_matches('-'));
-    let normalized_keywords = normalize_vn(&format!(
-        "{title} {subject} {} {} {}",
-        req.grade,
+    let slug = format!("{slug_core}-{suffix}");
+    let normalized_keywords = extract_keywords(&format!(
+        "{title} {subject} {grade_level} {} {}",
         req.description,
-        req.keywords.join(" ")
+        keywords.join(" ")
     ));
     let now = now_iso();
+    let is_verified = auth.user.role == Role::Admin;
+    let verified_by = if is_verified {
+        Some(auth.user.username.clone())
+    } else {
+        None
+    };
 
     let item = SharedLabItem {
         id: Uuid::new_v4().to_string(),
         slug,
+        asset_type: asset_type.clone(),
         title: title.clone(),
         subject,
-        grade: req.grade.trim().to_string(),
+        grade: grade_level.clone(),
+        grade_level,
         description: req.description.trim().to_string(),
-        keywords: req.keywords,
+        keywords,
         normalized_keywords,
+        content_markdown,
         html_content: safe_html,
+        lab_html_code,
         creator_id: Some(auth.user.id.clone()),
         creator_name: auth.user.full_name.clone(),
-        is_verified: auth.user.role == Role::Admin,
+        is_verified,
+        verified_by,
+        is_hidden: false,
         usage_count: 0,
         upvotes: 0,
         upvoted_by: vec![],
@@ -378,11 +830,204 @@ pub async fn create_library_item(
     state.cache.invalidate_library().await;
     state.worker.try_send(BgJob::RecordAuditEvent {
         kind: "LAB_CREATED".to_string(),
-        message: format!("Thêm mô phỏng '{}' vào thư viện", title),
+        message: format!("Thêm {asset_type} '{title}' vào thư viện"),
         actor: Some(auth.user.username.clone()),
     });
 
-    Ok(Json(item))
+    Ok(Json(sanitize_item_for_response(item, true)))
+}
+
+pub async fn update_library_item(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id_or_slug): Path<String>,
+    Json(req): Json<UpdateLibraryItemRequest>,
+) -> AppResult<Json<SharedLabItem>> {
+    auth.require_teacher_or_admin()?;
+    let db = state.db.get().await?;
+    let col = db.collection::<SharedLabItem>("shared_library");
+    let existing = col
+        .find_one(doc! { "$or": [{ "id": id_or_slug.trim() }, { "slug": id_or_slug.trim() }] })
+        .await?
+        .ok_or_else(|| AppError::not_found("Không tìm thấy tài nguyên."))?;
+
+    let title = req
+        .title
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| existing.title.clone());
+    let subject = req
+        .subject
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| existing.subject.clone());
+    let grade_level = req
+        .grade_level
+        .or(req.grade)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| {
+            if existing.grade_level.trim().is_empty() {
+                existing.grade.clone()
+            } else {
+                existing.grade_level.clone()
+            }
+        });
+    let description = req
+        .description
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| existing.description.clone());
+    let asset_type = req
+        .asset_type
+        .as_deref()
+        .map(|t| normalize_asset_type(Some(t)))
+        .unwrap_or_else(|| existing.asset_type.clone());
+    let keywords = req.keywords.unwrap_or_else(|| existing.keywords.clone());
+    let normalized_keywords = extract_keywords(&format!(
+        "{title} {subject} {grade_level} {description} {}",
+        keywords.join(" ")
+    ));
+
+    let mut set_doc = doc! {
+        "title": &title,
+        "subject": &subject,
+        "grade": &grade_level,
+        "grade_level": &grade_level,
+        "description": &description,
+        "asset_type": &asset_type,
+        "keywords": &keywords,
+        "normalized_keywords": &normalized_keywords,
+        "updated_at": now_iso(),
+    };
+
+    if let Some(md) = req.content_markdown {
+        if asset_type == "LESSON" && md.trim().is_empty() {
+            return Err(AppError::bad_request("Nội dung bài giảng (content_markdown) không được để trống."));
+        }
+        set_doc.insert("content_markdown", md);
+    }
+
+    if let Some(raw_html) = req.lab_html_code.or(req.html_content) {
+        if asset_type == "INTERACTIVE_LAB" && raw_html.trim().is_empty() {
+            return Err(AppError::bad_request("Nội dung HTML mô phỏng không được để trống."));
+        }
+        if !raw_html.trim().is_empty() {
+            let safe_html = sanitize_virtual_lab_html(&raw_html);
+            set_doc.insert("html_content", &safe_html);
+            set_doc.insert("lab_html_code", &safe_html);
+        }
+    }
+
+    if let Some(hidden) = req.is_hidden {
+        set_doc.insert("is_hidden", hidden);
+    }
+
+    col.update_one(doc! { "id": &existing.id }, doc! { "$set": set_doc })
+        .await?;
+
+    let updated = col
+        .find_one(doc! { "id": &existing.id })
+        .await?
+        .ok_or_else(|| AppError::not_found("Không tìm thấy tài nguyên."))?;
+
+    state.cache.invalidate_library().await;
+    state.worker.try_send(BgJob::RecordAuditEvent {
+        kind: "LIBRARY_UPDATED".to_string(),
+        message: format!("Cập nhật tài nguyên '{title}'"),
+        actor: Some(auth.user.username.clone()),
+    });
+
+    Ok(Json(sanitize_item_for_response(updated, true)))
+}
+
+pub async fn verify_library_item(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id_or_slug): Path<String>,
+    body: Option<Json<VerifyLibraryItemRequest>>,
+) -> AppResult<Json<SharedLabItem>> {
+    auth.require_teacher_or_admin()?;
+    let db = state.db.get().await?;
+    let col = db.collection::<SharedLabItem>("shared_library");
+    let existing = col
+        .find_one(doc! { "$or": [{ "id": id_or_slug.trim() }, { "slug": id_or_slug.trim() }] })
+        .await?
+        .ok_or_else(|| AppError::not_found("Không tìm thấy tài nguyên."))?;
+
+    let next_verified = body
+        .and_then(|b| b.verified)
+        .unwrap_or(!existing.is_verified);
+
+    let set_doc = if next_verified {
+        doc! {
+            "is_verified": true,
+            "verified_by": &auth.user.username,
+            "updated_at": now_iso(),
+        }
+    } else {
+        doc! {
+            "is_verified": false,
+            "verified_by": mongodb::bson::Bson::Null,
+            "updated_at": now_iso(),
+        }
+    };
+
+    col.update_one(doc! { "id": &existing.id }, doc! { "$set": set_doc })
+        .await?;
+    let updated = col
+        .find_one(doc! { "id": &existing.id })
+        .await?
+        .ok_or_else(|| AppError::not_found("Không tìm thấy tài nguyên."))?;
+
+    state.cache.invalidate_library().await;
+    state.worker.try_send(BgJob::RecordAuditEvent {
+        kind: if next_verified { "LIBRARY_VERIFIED" } else { "LIBRARY_UNVERIFIED" }.to_string(),
+        message: format!(
+            "{} xác thực chuẩn kiến thức '{}'",
+            if next_verified { "Đã" } else { "Bỏ" },
+            existing.title
+        ),
+        actor: Some(auth.user.username.clone()),
+    });
+
+    Ok(Json(sanitize_item_for_response(updated, true)))
+}
+
+pub async fn hide_library_item(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id_or_slug): Path<String>,
+    Json(req): Json<HideLibraryItemRequest>,
+) -> AppResult<Json<SharedLabItem>> {
+    auth.require_teacher_or_admin()?;
+    let db = state.db.get().await?;
+    let col = db.collection::<SharedLabItem>("shared_library");
+    let existing = col
+        .find_one(doc! { "$or": [{ "id": id_or_slug.trim() }, { "slug": id_or_slug.trim() }] })
+        .await?
+        .ok_or_else(|| AppError::not_found("Không tìm thấy tài nguyên."))?;
+
+    col.update_one(
+        doc! { "id": &existing.id },
+        doc! { "$set": { "is_hidden": req.hidden, "updated_at": now_iso() } },
+    )
+    .await?;
+    let updated = col
+        .find_one(doc! { "id": &existing.id })
+        .await?
+        .ok_or_else(|| AppError::not_found("Không tìm thấy tài nguyên."))?;
+
+    state.cache.invalidate_library().await;
+    state.worker.try_send(BgJob::RecordAuditEvent {
+        kind: if req.hidden { "LIBRARY_HIDDEN" } else { "LIBRARY_SHOWN" }.to_string(),
+        message: format!(
+            "{} tài nguyên '{}'",
+            if req.hidden { "Ẩn" } else { "Hiện lại" },
+            existing.title
+        ),
+        actor: Some(auth.user.username.clone()),
+    });
+
+    Ok(Json(sanitize_item_for_response(updated, true)))
 }
 
 pub async fn delete_library_item(
@@ -396,17 +1041,121 @@ pub async fn delete_library_item(
     let item = col
         .find_one(doc! { "$or": [{ "id": id_or_slug.trim() }, { "slug": id_or_slug.trim() }] })
         .await?
-        .ok_or_else(|| AppError::not_found("Không tìm thấy mô phỏng."))?;
+        .ok_or_else(|| AppError::not_found("Không tìm thấy tài nguyên."))?;
 
     let is_owner = item.creator_id.as_deref() == Some(&auth.user.id);
     if !is_owner && auth.user.role != Role::Admin {
         return Err(AppError::forbidden(
             "FORBIDDEN",
-            "Chỉ tác giả hoặc ADMIN mới được xóa mô phỏng này.",
+            "Chỉ tác giả hoặc ADMIN mới được xóa tài nguyên này.",
         ));
     }
 
     col.delete_one(doc! { "id": &item.id }).await?;
     state.cache.invalidate_library().await;
     Ok(Json(json!({ "ok": true })))
+}
+
+fn normalize_item_mirrors(mut item: SharedLabItem) -> SharedLabItem {
+    if item.grade_level.trim().is_empty() {
+        item.grade_level = item.grade.clone();
+    }
+    if item.grade.trim().is_empty() {
+        item.grade = item.grade_level.clone();
+    }
+    if item.lab_html_code.is_none() && !item.html_content.trim().is_empty() {
+        item.lab_html_code = Some(item.html_content.clone());
+    }
+    if item.html_content.trim().is_empty() {
+        if let Some(code) = &item.lab_html_code {
+            item.html_content = code.clone();
+        }
+    }
+    item
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::seed_labs::build_all_seed_assets;
+
+    #[test]
+    fn sanitizes_responses_and_masks_guest_reporters() {
+        let mut item = build_all_seed_assets().into_iter().next().expect("seed item");
+        item.upvoted_by = vec!["guest:secret-session-123456".to_string(), "user:u1".to_string()];
+        item.flags = vec![LabFlagEntry {
+            reason: "Lỗi hiển thị".to_string(),
+            reporter: mask_guest_reporter("guest_abcdef9876"),
+            created_at: now_iso(),
+        }];
+
+        assert_eq!(item.flags[0].reporter, "Khách (…9876)");
+        assert!(!item.flags[0].reporter.contains("abcdef"));
+
+        let public_view = sanitize_item_for_response(item.clone(), false);
+        assert!(public_view.upvoted_by.is_empty());
+        assert!(public_view.flags.is_empty());
+
+        let mod_view = sanitize_item_for_response(item, true);
+        assert!(mod_view.upvoted_by.is_empty());
+        assert_eq!(mod_view.flags.len(), 1);
+    }
+
+    #[test]
+    fn computes_can_delete_and_upvoted_per_actor() {
+        let mut owned = build_all_seed_assets().into_iter().next().expect("seed item");
+        owned.creator_id = Some("teacher-1".to_string());
+        owned.upvoted_by = vec!["user:teacher-1".to_string()];
+
+        let mut other = build_all_seed_assets().into_iter().nth(1).expect("seed item 2");
+        other.creator_id = None;
+
+        let teacher = crate::models::User {
+            id: "teacher-1".to_string(),
+            username: "gv1".to_string(),
+            email: "gv1@x.local".to_string(),
+            full_name: "GV 1".to_string(),
+            role: Role::Teacher,
+            password_hash: "x".to_string(),
+            is_active: true,
+            created_at: now_iso(),
+            updated_at: now_iso(),
+        };
+        let manifest = vec![SharedLabManifestItem::from(&owned), SharedLabManifestItem::from(&other)];
+        let res = attach_user_meta(manifest, Some("user:teacher-1"), Some(&teacher), &[owned, other]);
+        assert!(res[0].upvoted);
+        assert!(res[0].can_delete);
+        assert!(!res[1].upvoted);
+        assert!(!res[1].can_delete);
+    }
+
+    #[test]
+    fn library_list_filter_normalizes_physics_and_uses_token_boundaries() {
+        assert_eq!(subject_filter_regex("Vật lý"), subject_filter_regex("Vật lí"));
+        let phys_re = regex::RegexBuilder::new(&subject_filter_regex("Vật lý"))
+            .case_insensitive(true)
+            .build()
+            .expect("valid physics regex");
+        assert!(phys_re.is_match("Vật lí"));
+        assert!(phys_re.is_match("Vật lý"));
+        assert!(phys_re.is_match("vat li"));
+        assert!(phys_re.is_match("vat ly"));
+        assert!(!phys_re.is_match("Hóa học"));
+
+        let om_re = regex::RegexBuilder::new(&token_word_boundary_regex("om"))
+            .case_insensitive(true)
+            .build()
+            .expect("valid om regex");
+        assert!(om_re.is_match("om"));
+        assert!(om_re.is_match("dinh luat om"));
+        assert!(!om_re.is_match("nhom"));
+        assert!(!om_re.is_match("gom"));
+
+        let f = build_library_list_filter("INTERACTIVE_LAB", "Vật lý", "11", "định luật ôm", Some(true), false);
+        assert_eq!(f.get_document("is_hidden").unwrap().get_bool("$ne").unwrap(), true);
+        assert_eq!(f.get_str("asset_type").unwrap(), "INTERACTIVE_LAB");
+        assert_eq!(f.get_bool("is_verified").unwrap(), true);
+        assert!(f.get_array("$and").is_ok(), "grade + query $or must compose under $and");
+        assert!(f.get("$or").is_none());
+    }
 }

@@ -54,6 +54,27 @@ fn fold_norm(s: &str) -> String {
     normalize_ws(&fold_vietnamese(s))
 }
 
+fn normalize_subject_vi(s: &str) -> String {
+    let folded = fold_norm(s);
+    let words: Vec<&str> = folded.split_whitespace().collect();
+    if words.len() < 2 {
+        return folded;
+    }
+    let mut out = Vec::with_capacity(words.len());
+    let mut i = 0;
+    while i < words.len() {
+        if i + 1 < words.len() && words[i] == "vat" && words[i + 1] == "ly" {
+            out.push("vat");
+            out.push("li");
+            i += 2;
+        } else {
+            out.push(words[i]);
+            i += 1;
+        }
+    }
+    out.join(" ")
+}
+
 fn compact(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).collect()
 }
@@ -91,7 +112,11 @@ fn extract_digits(s: &str) -> String {
 }
 
 fn matches_filter(item_val: &str, filter_raw: &str, numeric_grade: bool) -> bool {
-    let f = fold_norm(filter_raw);
+    let f = if numeric_grade {
+        fold_norm(filter_raw)
+    } else {
+        normalize_subject_vi(filter_raw)
+    };
     if f.is_empty() || f == "all" || f == "tat ca" {
         return true;
     }
@@ -233,6 +258,286 @@ fn now_us() -> f64 {
     }
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct NormalizeKeywordsResult {
+    pub normalized_text: String,
+    pub keywords: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct LibraryMatchCandidate {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub subject: String,
+    #[serde(default)]
+    pub grade_level: Option<Value>,
+    #[serde(default)]
+    pub grade: Option<Value>,
+    #[serde(default)]
+    pub normalized_keywords: Option<Value>,
+    #[serde(default)]
+    pub keywords: Option<Value>,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct LibraryMatchScoreResult {
+    pub score: f64,
+    pub tier: String,
+    pub matched_keywords: Vec<String>,
+}
+
+const VN_STOP_WORDS: &[&str] = &[
+    "la", "cua", "va", "trong", "cho", "cac", "nhung", "mot", "duoc", "ve", "voi", "tu", "theo",
+    "bai", "hoc", "em", "muon", "hay", "tao", "giai", "thich", "toi", "minh", "ban", "anh", "chi",
+    "nay", "kia", "do", "khi", "thi", "ma", "neu", "vi", "nen", "can", "giup", "lam", "xem",
+    "biet", "hieu", "nhu", "the", "nao", "sao", "tai", "gi", "co", "khong", "den", "len", "xuong",
+    "tren", "duoi", "ra", "vao", "hay", "hoac", "rat", "qua", "nhieu", "it", "bang", "cach", "phan",
+    "muc", "noi", "dung", "mo", "phong", "thi", "nghiem", "tuong", "tac", "de", "tai", "ve",
+    "hien", "tai", "su", "dung", "viec", "nha", "on", "tap", "ly", "thuyet", "minh", "hoa",
+    "truc", "quan", "choi", "thu",
+];
+
+fn is_stop_word(tok: &str) -> bool {
+    VN_STOP_WORDS.contains(&tok)
+}
+
+fn push_unique_str(out: &mut Vec<String>, val: String) {
+    if !val.is_empty() && !out.iter().any(|existing| existing == &val) {
+        out.push(val);
+    }
+}
+
+/// Normalizes Vietnamese text (strips diacritics incl. `đ`/`Đ` -> `d`), removes common stop words,
+/// and deduplicates meaningful tokens (preserving short domain symbols like `ph`, `u`, `i`, `r`, `2d`, `11`).
+pub fn normalize_vn_keywords_impl(text: &str) -> NormalizeKeywordsResult {
+    let normalized_text = fold_norm(text);
+    let mut keywords: Vec<String> = Vec::new();
+    for tok in normalized_text.split_whitespace() {
+        let len = tok.chars().count();
+        if len == 0 || is_stop_word(tok) {
+            continue;
+        }
+        if len == 1 {
+            // Preserve meaningful physics/math/chem single-char variables & digits only
+            let ch = tok.chars().next().unwrap_or(' ');
+            if ch.is_ascii_digit() || matches!(ch, 'u' | 'i' | 'r' | 'f' | 'v' | 'x' | 'y' | 'a' | 'b' | 'c' | 'm' | 'p' | 'g' | 't') {
+                push_unique_str(&mut keywords, tok.to_string());
+            }
+            continue;
+        }
+        push_unique_str(&mut keywords, tok.to_string());
+    }
+    NormalizeKeywordsResult {
+        normalized_text,
+        keywords,
+    }
+}
+
+fn collect_keyword_tokens(val: &Option<Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    for phrase in extract_keywords(val) {
+        for tok in normalize_vn_keywords_impl(&phrase).keywords {
+            push_unique_str(&mut out, tok);
+        }
+    }
+    out
+}
+
+/// Scores similarity (0..100) between a query and a library candidate asset.
+/// Tiers: `high` (>= 80), `medium` (50..79), `low` (< 50).
+pub fn score_library_match_impl(
+    query: &str,
+    candidate_json: &str,
+) -> Result<LibraryMatchScoreResult, String> {
+    let candidate: LibraryMatchCandidate = serde_json::from_str(candidate_json)
+        .map_err(|e| format!("candidate_json không hợp lệ: {}", e))?;
+
+    let q_norm = normalize_vn_keywords_impl(query);
+    if q_norm.normalized_text.is_empty() {
+        return Ok(LibraryMatchScoreResult {
+            score: 0.0,
+            tier: "low".to_string(),
+            matched_keywords: Vec::new(),
+        });
+    }
+
+    let q_full = &q_norm.normalized_text;
+    let q_kws = if q_norm.keywords.is_empty() {
+        q_full
+            .split_whitespace()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    } else {
+        q_norm.keywords.clone()
+    };
+
+    let title_norm = normalize_subject_vi(&candidate.title);
+    let title_kws = normalize_vn_keywords_impl(&title_norm).keywords;
+    let subject_norm = normalize_subject_vi(&candidate.subject);
+    let subject_kws = normalize_vn_keywords_impl(&subject_norm).keywords;
+    let grade_raw = candidate
+        .grade_level
+        .as_ref()
+        .or(candidate.grade.as_ref())
+        .cloned();
+    let grade_str = extract_grade_str(&grade_raw);
+    let grade_digits = extract_digits(&grade_str);
+    let desc_kws = normalize_vn_keywords_impl(&candidate.description).keywords;
+
+    let mut cand_kws = collect_keyword_tokens(&candidate.normalized_keywords);
+    for t in collect_keyword_tokens(&candidate.keywords) {
+        push_unique_str(&mut cand_kws, t);
+    }
+
+    let mut all_cand_kws = title_kws.clone();
+    for t in &cand_kws {
+        push_unique_str(&mut all_cand_kws, t.clone());
+    }
+    for t in &subject_kws {
+        push_unique_str(&mut all_cand_kws, t.clone());
+    }
+    if !grade_digits.is_empty() {
+        push_unique_str(&mut all_cand_kws, grade_digits.clone());
+    }
+    for t in &desc_kws {
+        push_unique_str(&mut all_cand_kws, t.clone());
+    }
+
+    let q_compact = compact(q_full);
+    let title_compact = compact(&title_norm);
+    let q_kw_compact = compact(&q_kws.join(" "));
+    let title_kw_compact = compact(&title_kws.join(" "));
+
+    // Direct exact / near-exact title match -> high tier immediately
+    if title_norm == *q_full
+        || (!q_kw_compact.is_empty() && q_kw_compact == title_kw_compact)
+        || (!q_compact.is_empty() && q_compact == title_compact)
+    {
+        return Ok(LibraryMatchScoreResult {
+            score: 100.0,
+            tier: "high".to_string(),
+            matched_keywords: q_kws,
+        });
+    }
+
+    let mut matched_keywords: Vec<String> = Vec::new();
+    let mut weighted_hit_sum = 0.0f64;
+
+    for qk in &q_kws {
+        let len = qk.chars().count();
+        let in_title = title_kws.iter().any(|tk| tk == qk || (len >= 4 && tk.contains(qk)));
+        let in_kw = cand_kws.iter().any(|ck| ck == qk || (len >= 4 && ck.contains(qk)));
+        let in_subject = subject_kws.iter().any(|sk| sk == qk);
+        let in_grade = !grade_digits.is_empty() && *qk == grade_digits;
+        let in_desc = desc_kws.iter().any(|dk| dk == qk);
+
+        let typo_title = !in_title
+            && len >= 4
+            && title_kws
+                .iter()
+                .any(|tk| levenshtein_bounded(qk, tk, if len >= 6 { 2 } else { 1 }).is_some());
+        let typo_kw = !in_kw
+            && len >= 4
+            && cand_kws
+                .iter()
+                .any(|ck| levenshtein_bounded(qk, ck, if len >= 6 { 2 } else { 1 }).is_some());
+
+        let token_credit = if in_title {
+            1.0
+        } else if in_kw {
+            0.95
+        } else if typo_title || typo_kw {
+            0.78
+        } else if in_subject || in_grade {
+            0.70
+        } else if in_desc {
+            0.55
+        } else {
+            0.0
+        };
+
+        if token_credit > 0.0 {
+            weighted_hit_sum += token_credit;
+            push_unique_str(&mut matched_keywords, qk.clone());
+        }
+    }
+
+    let q_coverage = if q_kws.is_empty() {
+        0.0
+    } else {
+        weighted_hit_sum / q_kws.len() as f64
+    };
+
+    // Title-keyword coverage helps boost concise queries like "dinh luat om" matching "Định luật Ôm & mạch điện"
+    let title_hits = title_kws
+        .iter()
+        .filter(|tk| matched_keywords.contains(tk))
+        .count();
+    let title_coverage = if title_kws.is_empty() {
+        0.0
+    } else {
+        title_hits as f64 / title_kws.len() as f64
+    };
+
+    let core_union_len = {
+        let mut union = title_kws.clone();
+        for qk in &q_kws {
+            push_unique_str(&mut union, qk.clone());
+        }
+        union.len().max(1)
+    };
+    let core_jaccard = title_hits as f64 / core_union_len as f64;
+
+    let mut raw_score = q_coverage * 68.0 + title_coverage * 20.0 + core_jaccard * 12.0;
+
+    // Bonus when full keyword phrase sits contiguously inside title or normalized keywords
+    let q_kw_phrase = q_kws.join(" ");
+    let raw_kw_phrases = {
+        let mut ps = extract_keywords(&candidate.normalized_keywords);
+        ps.extend(extract_keywords(&candidate.keywords));
+        ps
+    };
+    let phrase_in_title = !q_kw_phrase.is_empty()
+        && (title_norm.contains(q_full) || title_kws.join(" ").contains(&q_kw_phrase));
+    let phrase_in_kw = !q_kw_phrase.is_empty()
+        && raw_kw_phrases
+            .iter()
+            .any(|p| p == q_full || p == &q_kw_phrase || p.contains(&q_kw_phrase));
+
+    if phrase_in_title {
+        raw_score += 18.0;
+    } else if phrase_in_kw {
+        raw_score += 14.0;
+    }
+
+    // Small bonus when query includes matching subject/grade context
+    if !subject_kws.is_empty() && subject_kws.iter().all(|sk| q_kws.contains(sk)) {
+        raw_score += 6.0;
+    }
+    if !grade_digits.is_empty() && q_kws.contains(&grade_digits) {
+        raw_score += 4.0;
+    }
+
+    let score = (raw_score.clamp(0.0, 100.0) * 100.0).round() / 100.0;
+    let tier = if score >= 80.0 {
+        "high"
+    } else if score >= 50.0 {
+        "medium"
+    } else {
+        "low"
+    }
+    .to_string();
+
+    Ok(LibraryMatchScoreResult {
+        score,
+        tier,
+        matched_keywords,
+    })
+}
+
 pub fn fuzzy_search_library_impl(
     items_json: &str,
     query: &str,
@@ -243,17 +548,17 @@ pub fn fuzzy_search_library_impl(
     let items: Vec<LibraryItemInput> =
         serde_json::from_str(items_json).map_err(|e| format!("items_json không hợp lệ: {}", e))?;
 
-    let q_fold = fold_norm(query);
+    let q_fold = normalize_subject_vi(query);
     let q_compact = compact(&q_fold);
     let q_tokens: Vec<&str> = q_fold.split_whitespace().collect();
 
     let mut scored: Vec<(FuzzySearchMatch, String)> = Vec::new();
 
     for item in items {
-        let title_fold = fold_norm(&item.title);
-        let subject_fold = fold_norm(&item.subject);
+        let title_fold = normalize_subject_vi(&item.title);
+        let subject_fold = normalize_subject_vi(&item.subject);
         let grade_fold = extract_grade_str(&item.grade);
-        let desc_fold = fold_norm(&item.description);
+        let desc_fold = normalize_subject_vi(&item.description);
 
         if !matches_filter(&subject_fold, subject_filter, false) {
             continue;
@@ -482,6 +787,25 @@ mod tests {
         let phys = fuzzy_search_library_impl(sample_items(), "", "vat li", "11").unwrap();
         assert_eq!(phys.total, 1);
         assert_eq!(phys.results[0].id, "lab-ohm");
+
+        // Vietnamese i/y spelling equivalence: "Vật lý" filter and query match "Vật lí"
+        let phys_y = fuzzy_search_library_impl(sample_items(), "", "Vật lý", "11").unwrap();
+        assert_eq!(phys_y.total, 1);
+        assert_eq!(phys_y.results[0].id, "lab-ohm");
+
+        let phys_q = fuzzy_search_library_impl(sample_items(), "vat ly", "", "").unwrap();
+        assert_eq!(phys_q.total, 1);
+        assert_eq!(phys_q.results[0].id, "lab-ohm");
+    }
+
+    #[test]
+    fn handles_legacy_string_and_array_normalized_keywords() {
+        let legacy_items = r#"[
+            {"id":"legacy-1","title":"Định luật Ôm","subject":"Vật lí","grade":"11","normalized_keywords":"dinh luat om, mach dien"}
+        ]"#;
+        let res = fuzzy_search_library_impl(legacy_items, "mach dien", "Vật lý", "").unwrap();
+        assert_eq!(res.total, 1);
+        assert_eq!(res.results[0].id, "legacy-1");
     }
 
     #[test]
@@ -489,5 +813,56 @@ mod tests {
         let res = fuzzy_search_library_impl(sample_items(), "zzzzqqqq", "", "").unwrap();
         assert_eq!(res.total, 0);
         assert!(res.results.is_empty());
+    }
+
+    #[test]
+    fn normalizes_vietnamese_keywords_and_removes_stopwords() {
+        let res = normalize_vn_keywords_impl(
+            "Em muốn tạo bài học giải thích về Định luật Ôm và mạch điện trong Vật lí 11",
+        );
+        assert!(res.normalized_text.contains("dinh luat om"));
+        assert!(res.keywords.contains(&"dinh".to_string()));
+        assert!(res.keywords.contains(&"luat".to_string()));
+        assert!(res.keywords.contains(&"om".to_string()));
+        assert!(res.keywords.contains(&"mach".to_string()));
+        assert!(res.keywords.contains(&"dien".to_string()));
+        assert!(res.keywords.contains(&"vat".to_string()));
+        assert!(res.keywords.contains(&"li".to_string()));
+        assert!(res.keywords.contains(&"11".to_string()));
+        for stop in ["em", "muon", "tao", "bai", "hoc", "giai", "thich", "ve", "va", "trong"] {
+            assert!(!res.keywords.contains(&stop.to_string()), "stopword leaked: {}", stop);
+        }
+        // Deduplication check
+        let dup = normalize_vn_keywords_impl("Định luật Ôm - định luật Ôm của mạch");
+        assert_eq!(dup.keywords.iter().filter(|k| *k == "dinh").count(), 1);
+    }
+
+    #[test]
+    fn scores_library_match_across_high_medium_low_tiers() {
+        let ohm = r#"{
+            "title": "Định luật Ôm & mạch điện song song",
+            "subject": "Vật lí",
+            "grade_level": "11",
+            "normalized_keywords": ["dinh luat om", "mach dien song song", "dien tro"],
+            "description": "Mô phỏng cường độ dòng điện I = U / R"
+        }"#;
+
+        let high = score_library_match_impl("dinh luat om va mach dien song song", ohm).unwrap();
+        assert!(high.score >= 80.0, "expected high >= 80, got {}", high.score);
+        assert_eq!(high.tier, "high");
+        assert!(high.matched_keywords.contains(&"dinh".to_string()));
+
+        let med = score_library_match_impl("mach dien dien tro", ohm).unwrap();
+        assert!(
+            med.score >= 50.0 && med.score < 80.0,
+            "expected medium 50..79.99, got {} (matched: {:?})",
+            med.score,
+            med.matched_keywords
+        );
+        assert_eq!(med.tier, "medium");
+
+        let low = score_library_match_impl("cân bằng pH dung dịch axit bazo", ohm).unwrap();
+        assert!(low.score < 50.0, "expected low < 50, got {}", low.score);
+        assert_eq!(low.tier, "low");
     }
 }

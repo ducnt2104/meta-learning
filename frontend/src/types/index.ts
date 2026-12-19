@@ -61,6 +61,15 @@ export interface AdminStats {
   exams?: number;
   submissions?: number;
   learning_paths?: number;
+  // Upgrade Module 3 Reuse-First & Tokens-Saved telemetry
+  total_library_labs?: number;
+  total_library_usage?: number;
+  lesson_library_usage?: number;
+  lab_library_usage?: number;
+  verified_library_assets?: number;
+  hidden_library_assets?: number;
+  estimated_tokens_saved?: number;
+  cache_stats?: CacheStats;
   gemini_pool: {
     total: number;
     healthy: number;
@@ -307,8 +316,17 @@ export interface LearningModule {
   key_formulas?: string[];
   virtual_lab_topic?: string | null;
   virtual_lab_html?: string | null;
-  virtual_lab_source?: 'ai' | 'template_fallback' | string | null;
+  virtual_lab_source?: 'ai' | 'template_fallback' | 'library_reuse' | string | null;
   virtual_lab_title?: string | null;
+  reused_from_library?: boolean;
+  library_asset_id?: string | null;
+  match_score?: number | null;
+  badge?: string | null;
+  lesson_source?: string | null;
+  lab_reused_from_library?: boolean;
+  lab_library_asset_id?: string | null;
+  lab_match_score?: number | null;
+  lab_badge?: string | null;
   mini_check: Question[];
   completed_at?: string | null;
   mini_check_score?: number | null;
@@ -330,6 +348,7 @@ export interface LearningPath {
   diagnostic_questions: DiagnosticQuestion[];
   diagnostic_report?: DiagnosticReport | null;
   modules: LearningModule[];
+  related_library_assets?: LibraryMatchItem[];
   progress_percent?: number;
   created_at?: string;
   updated_at?: string;
@@ -427,19 +446,26 @@ export interface CacheStats {
   hit_rate: number;
 }
 
+export type LibraryAssetType = 'LESSON' | 'INTERACTIVE_LAB';
+
 export interface LibraryManifestItem {
   id: string;
   slug: string;
   title: string;
+  asset_type?: LibraryAssetType;
   subject: string;
   grade?: string;
+  grade_level?: string;
   description?: string;
   keywords?: string[];
-  normalized_keywords?: string;
+  normalized_keywords?: string[] | string;
   is_verified?: boolean;
+  verified_by?: string | null;
+  is_hidden?: boolean;
   upvotes?: number;
   usage_count?: number;
   upvoted?: boolean;
+  can_delete?: boolean;
   creator_id?: string;
   creator_name?: string;
   created_by?: string;
@@ -448,8 +474,51 @@ export interface LibraryManifestItem {
   created_at?: string;
 }
 
+export interface LibraryFlagEntry {
+  reason: string;
+  reporter: string;
+  created_at: string;
+}
+
 export interface LibraryItem extends LibraryManifestItem {
-  html_content: string;
+  html_content?: string;
+  lab_html_code?: string | null;
+  content_markdown?: string | null;
+  flags?: LibraryFlagEntry[];
+}
+
+export interface LibraryMatchItem {
+  id: string;
+  slug: string;
+  title: string;
+  asset_type: LibraryAssetType;
+  subject: string;
+  grade_level?: string;
+  score: number;
+  tier: 'high' | 'medium' | 'low';
+  is_verified?: boolean;
+  usage_count?: number;
+  upvotes?: number;
+  badge?: string;
+}
+
+export interface LibraryMatchResponse {
+  query: string;
+  best_match?: LibraryMatchItem | null;
+  best_score?: number;
+  tier?: 'high' | 'medium' | 'low';
+  matches: LibraryMatchItem[];
+}
+
+export interface NormalizeKeywordsResult {
+  normalized_text: string;
+  keywords: string[];
+}
+
+export interface ScoreLibraryMatchResult {
+  score: number;
+  tier: 'high' | 'medium' | 'low';
+  matched_keywords: string[];
 }
 
 export interface FuzzySearchHit {

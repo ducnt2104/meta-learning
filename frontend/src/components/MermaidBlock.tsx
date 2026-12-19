@@ -8,7 +8,7 @@ interface MermaidBlockProps {
 }
 
 export function MermaidBlock({ chart, className = '' }: MermaidBlockProps) {
-  const { theme } = useTheme();
+  const { isDark } = useTheme();
   const rawId = useId();
   const elementId = `mmd_${rawId.replace(/[^a-zA-Z0-9]/g, '')}`;
   const [svg, setSvg] = useState<string>('');
@@ -24,7 +24,7 @@ export function MermaidBlock({ chart, className = '' }: MermaidBlockProps) {
         mermaid.initialize({
           startOnLoad: false,
           securityLevel: 'strict',
-          theme: theme === 'dark' ? 'dark' : 'default',
+          theme: isDark ? 'dark' : 'default',
           fontFamily: 'Inter, system-ui, sans-serif',
         });
         const uniqueId = `${elementId}_${Date.now()}`;
@@ -44,7 +44,7 @@ export function MermaidBlock({ chart, className = '' }: MermaidBlockProps) {
     return () => {
       active = false;
     };
-  }, [chart, theme, elementId]);
+  }, [chart, isDark, elementId]);
 
   if (error) {
     return (
@@ -70,7 +70,7 @@ export function MermaidBlock({ chart, className = '' }: MermaidBlockProps) {
 
   return (
     <div
-      className={`overflow-x-auto rounded-xl border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-950 [&_svg]:mx-auto [&_svg]:max-w-full ${className}`}
+      className={`mermaid-wrap overflow-x-auto rounded-xl border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-950 [&_svg]:mx-auto [&_svg]:max-w-full ${className}`}
       dangerouslySetInnerHTML={{ __html: svg }}
     />
   );

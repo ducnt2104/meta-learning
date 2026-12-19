@@ -26,7 +26,13 @@ export function ConfirmModal({
   if (!open) return null;
 
   return (
-    <div className="fixed inset-0 z-[85] flex items-center justify-center bg-zinc-950/50 p-4" onClick={onClose}>
+    <div
+      className="no-print fixed inset-0 z-[85] flex items-center justify-center bg-zinc-950/50 p-4"
+      onClick={onClose}
+      role="dialog"
+      aria-modal="true"
+      aria-label={title}
+    >
       <div
         className="w-full max-w-md rounded-2xl border border-zinc-200 bg-white p-6 shadow-xl animate-scale-in dark:border-zinc-800 dark:bg-zinc-900"
         onClick={(e) => e.stopPropagation()}

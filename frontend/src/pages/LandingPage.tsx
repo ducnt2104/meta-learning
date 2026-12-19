@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import {
   ArrowRight,
   Cpu,
+  Flame,
   FlaskConical,
   GraduationCap,
   KeyRound,
@@ -12,25 +13,29 @@ import {
   Sparkles,
   Sun,
   Timer,
+  TreePine,
   FileUp,
   BarChart3,
 } from 'lucide-react';
 import { BrandLogo } from '@/components/BrandLogo';
 import { EngineBadge } from '@/components/EngineBadge';
 import { CommandPalette } from '@/components/CommandPalette';
+import { SettingsDrawer } from '@/components/SettingsDrawer';
+import { SeasonalEffects } from '@/components/SeasonalEffects';
 import { useTheme } from '@/contexts/ThemeContext';
 import { useAuth } from '@/contexts/AuthContext';
 import { api } from '@/lib/api';
 import type { FeaturedExam, HealthResponse } from '@/types';
-import { Search } from 'lucide-react';
+import { Search, SlidersHorizontal } from 'lucide-react';
 
 export function LandingPage() {
-  const { theme, toggleTheme } = useTheme();
+  const { isDark, toggleTheme, settings } = useTheme();
   const { isAuthenticated, user, homePathForRole } = useAuth();
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [healthError, setHealthError] = useState(false);
   const [featuredExams, setFeaturedExams] = useState<FeaturedExam[]>([]);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -72,17 +77,24 @@ export function LandingPage() {
   const isOnline = health?.status === 'ok';
 
   return (
-    <div className="min-h-screen bg-zinc-50 text-zinc-900 dark:bg-zinc-950 dark:text-zinc-100">
+    <div className="app-shell min-h-screen bg-[rgb(var(--color-canvas))] text-[rgb(var(--color-text))]">
+      {settings.themePack !== 'default' && <div className="festive-ribbon no-print" aria-hidden="true" />}
       {/* Top Header */}
       <header className="sticky top-0 z-30 border-b border-zinc-200 bg-white/95 dark:border-zinc-800 dark:bg-zinc-950/95">
         <div className="mx-auto flex h-16 max-w-6xl items-center justify-between px-4 sm:px-6">
           <Link to="/" className="flex items-center gap-2.5">
             <BrandLogo className="h-8 w-8" />
-            <div>
+            <div className="flex items-center gap-1.5">
               <span className="text-sm font-semibold tracking-tight">
                 MetaLearn <span className="text-accent-600 dark:text-accent-400">AI</span>
               </span>
-              <span className="ml-2 hidden rounded-full border border-zinc-200 px-2 py-0.5 text-[10px] font-medium text-zinc-500 sm:inline-block dark:border-zinc-800 dark:text-zinc-400">
+              {settings.themePack === 'xmas' && (
+                <TreePine className="h-4 w-4 text-emerald-700 dark:text-emerald-400" aria-hidden="true" />
+              )}
+              {settings.themePack === 'tet' && (
+                <Flame className="h-4 w-4 text-amber-500" aria-hidden="true" />
+              )}
+              <span className="ml-0.5 hidden rounded-full border border-zinc-200 px-2 py-0.5 text-[10px] font-medium text-zinc-500 sm:inline-block dark:border-zinc-800 dark:text-zinc-400">
                 Azota-Plus & Adaptive
               </span>
             </div>
@@ -134,11 +146,21 @@ export function LandingPage() {
 
             <button
               type="button"
+              onClick={() => setSettingsOpen(true)}
+              className="rounded-lg border border-zinc-200 bg-white p-2 text-zinc-600 hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800"
+              aria-label="Cài đặt giao diện"
+              title="Cài đặt giao diện & phông chữ"
+            >
+              <SlidersHorizontal className="h-4 w-4" />
+            </button>
+
+            <button
+              type="button"
               onClick={toggleTheme}
               className="rounded-lg border border-zinc-200 bg-white p-2 text-zinc-600 hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800"
               aria-label="Đổi giao diện sáng/tối"
             >
-              {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+              {isDark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
             </button>
 
             {isAuthenticated && user ? (
@@ -337,7 +359,9 @@ export function LandingPage() {
           </div>
         </div>
       </footer>
-      <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} />
+      <SeasonalEffects />
+      <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} onOpenSettings={() => setSettingsOpen(true)} />
+      <SettingsDrawer open={settingsOpen} onClose={() => setSettingsOpen(false)} />
     </div>
   );
 }

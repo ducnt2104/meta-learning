@@ -1,28 +1,7 @@
 use crate::models::{now_iso, SharedLabItem};
 use uuid::Uuid;
 
-/// Folds Vietnamese diacritics (including đ/Đ -> d) to ASCII lowercase for search indexing.
-pub fn normalize_vn(input: &str) -> String {
-    input
-        .chars()
-        .map(|c| match c {
-            'à' | 'á' | 'ạ' | 'ả' | 'ã' | 'â' | 'ầ' | 'ấ' | 'ậ' | 'ẩ' | 'ẫ' | 'ă' | 'ằ' | 'ắ'
-            | 'ặ' | 'ẳ' | 'ẵ' | 'À' | 'Á' | 'Ạ' | 'Ả' | 'Ã' | 'Â' | 'Ầ' | 'Ấ' | 'Ậ' | 'Ẩ' | 'Ẫ'
-            | 'Ă' | 'Ằ' | 'Ắ' | 'Ặ' | 'Ẳ' | 'Ẵ' => 'a',
-            'è' | 'é' | 'ẹ' | 'ẻ' | 'ẽ' | 'ê' | 'ề' | 'ế' | 'ệ' | 'ể' | 'ễ' | 'È' | 'É' | 'Ẹ'
-            | 'Ẻ' | 'Ẽ' | 'Ê' | 'Ề' | 'Ế' | 'Ệ' | 'Ể' | 'Ễ' => 'e',
-            'ì' | 'í' | 'ị' | 'ỉ' | 'ĩ' | 'Ì' | 'Í' | 'Ị' | 'Ỉ' | 'Ĩ' => 'i',
-            'ò' | 'ó' | 'ọ' | 'ỏ' | 'õ' | 'ô' | 'ồ' | 'ố' | 'ộ' | 'ổ' | 'ỗ' | 'ơ' | 'ờ' | 'ớ'
-            | 'ợ' | 'ở' | 'ỡ' | 'Ò' | 'Ó' | 'Ọ' | 'Ỏ' | 'Õ' | 'Ô' | 'Ồ' | 'Ố' | 'Ộ' | 'Ổ' | 'Ỗ'
-            | 'Ơ' | 'Ờ' | 'Ớ' | 'Ợ' | 'Ở' | 'Ỡ' => 'o',
-            'ù' | 'ú' | 'ụ' | 'ủ' | 'ũ' | 'ư' | 'ừ' | 'ứ' | 'ự' | 'ử' | 'ữ' | 'Ù' | 'Ú' | 'Ụ'
-            | 'Ủ' | 'Ũ' | 'Ư' | 'Ừ' | 'Ứ' | 'Ự' | 'Ử' | 'Ữ' => 'u',
-            'ỳ' | 'ý' | 'ỵ' | 'ỷ' | 'ỹ' | 'Ỳ' | 'Ý' | 'Ỵ' | 'Ỷ' | 'Ỹ' => 'y',
-            'đ' | 'Đ' => 'd',
-            other => other.to_ascii_lowercase(),
-        })
-        .collect::<String>()
-}
+use crate::matching::extract_keywords;
 
 fn wrap_lab(title: &str, subtitle: &str, body_html: &str, script_js: &str) -> String {
     format!(
@@ -53,7 +32,7 @@ fn wrap_lab(title: &str, subtitle: &str, body_html: &str, script_js: &str) -> St
   input[type=range] {{ width: 100%; accent-color: #38bdf8; cursor: pointer; }}
   .metrics {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; margin-top: 10px; }}
   .m {{ background: #0b1220; border: 1px solid #1e293b; border-radius: 10px; padding: 8px; text-align: center; }}
-  .m .v {{ font-size: 15px; font-weight: 700; color: #38bdf8; }}
+  .m .v {{ font-size: 15px; font-weight: 700; color: #38bdf8; overflow-wrap: break-word; }}
   .m .k {{ font-size: 11px; color: #94a3b8; margin-top: 2px; }}
   @media (max-width: 520px) {{ canvas {{ height: 225px; }} .wrap {{ padding: 8px; }} .card {{ padding: 10px; }} }}
 </style>
@@ -106,21 +85,27 @@ fn make_lab(
     upvotes: u64,
 ) -> SharedLabItem {
     let kw_vec: Vec<String> = keywords.iter().map(|s| (*s).to_string()).collect();
-    let normalized = normalize_vn(&format!("{title} {subject} {grade} {description} {}", kw_vec.join(" ")));
+    let normalized = extract_keywords(&format!("{title} {subject} {grade} {description} {}", kw_vec.join(" ")));
     let now = now_iso();
     SharedLabItem {
         id: Uuid::new_v4().to_string(),
         slug: slug.to_string(),
+        asset_type: "INTERACTIVE_LAB".to_string(),
         title: title.to_string(),
         subject: subject.to_string(),
         grade: grade.to_string(),
+        grade_level: grade.to_string(),
         description: description.to_string(),
         keywords: kw_vec,
         normalized_keywords: normalized,
+        content_markdown: None,
+        lab_html_code: Some(html_content.clone()),
         html_content,
         creator_id: None,
         creator_name: "MetaLearn AI Lab".to_string(),
         is_verified: true,
+        verified_by: Some("MetaLearn AI".to_string()),
+        is_hidden: false,
         usage_count,
         upvotes,
         upvoted_by: vec![],
@@ -753,7 +738,7 @@ function draw(){
     ctx.fillStyle='#cbd5e1';ctx.font='10px system-ui';ctx.textAlign='center';ctx.fillText(v,x+bw/2,H-10);
   });
 }
-reset(); resize();"#,
+resize(); reset();"#,
             ),
             112,
             34,
@@ -821,12 +806,465 @@ function draw(){
     if(i===R&&!done){ctx.fillStyle='#f97316';ctx.fillText('R',px+bw/2,by-24);}
   });
 }
-newArr(); resize();"#,
+resize(); newArr();"#,
             ),
             104,
             29,
         ),
+        // 11. Biology: Cell Cycle & Mitosis
+        make_lab(
+            "sinh-10-nguyen-phan-chu-ky-te-bao",
+            "Chu kỳ tế bào & Nguyên phân (Mitosis)",
+            "Sinh học",
+            "10",
+            "Mô phỏng trực quan các pha G1, S, G2 và 4 kì nguyên phân (Kì đầu, giữa, sau, cuối) với số lượng nhiễm sắc thể 2n tùy chỉnh.",
+            &["sinh học", "nguyên phân", "mitosis", "chu kỳ tế bào", "nhiễm sắc thể", "adn", "tế bào", "phân bào"],
+            wrap_lab(
+                "Mô phỏng Chu kỳ tế bào & Nguyên phân",
+                "Kéo thanh tiến trình hoặc bật chạy tự động để quan sát NST nhân đôi và tách về hai cực.",
+                r#"<div class="btns" style="margin-bottom:8px">
+  <button id="playBtn" class="primary">Tạm dừng</button>
+  <button id="nextBtn">Pha tiếp theo</button>
+  <button id="resetBtn">Đặt lại</button>
+</div>
+<div class="stage"><canvas id="c"></canvas></div>
+<div class="controls">
+  <div class="ctrl"><label><span>Tiến trình chu kỳ</span><strong id="pV">0%</strong></label><input id="prog" type="range" min="0" max="100" step="0.5" value="0"></div>
+  <div class="ctrl"><label><span>Bộ NST lưỡng bội (2n)</span><strong id="nV">4 NST</strong></label><input id="nCount" type="range" min="2" max="8" step="2" value="4"></div>
+  <div class="ctrl"><label><span>Tốc độ mô phỏng</span><strong id="sV">1.0x</strong></label><input id="spd" type="range" min="0.5" max="3" step="0.25" value="1"></div>
+</div>
+<div class="metrics">
+  <div class="m"><div class="v" id="phaseOut">Pha G1</div><div class="k">Giai đoạn</div></div>
+  <div class="m"><div class="v" id="chrOut">4 đơn</div><div class="k">Nhiễm sắc thể</div></div>
+  <div class="m"><div class="v" id="dnaOut">2C</div><div class="k">Hàm lượng ADN</div></div>
+  <div class="m"><div class="v" id="cellOut">1 tế bào</div><div class="k">Số tế bào</div></div>
+</div>"#,
+                r#"const c=document.getElementById('c');
+const pEl=document.getElementById('prog'),nEl=document.getElementById('nCount'),sEl=document.getElementById('spd');
+let prog=0,running=true,W=600,H=270,ctxRef=c.getContext('2d');
+const PHASES=[
+  {end:18,name:'Pha G1',chr:(n)=>`${n} đơn`,dna:'2C',cells:1},
+  {end:36,name:'Pha S (Nhân đôi)',chr:(n)=>`${n} kép`,dna:'2C → 4C',cells:1},
+  {end:48,name:'Pha G2',chr:(n)=>`${n} kép`,dna:'4C',cells:1},
+  {end:60,name:'Kì đầu',chr:(n)=>`${n} kép`,dna:'4C',cells:1},
+  {end:74,name:'Kì giữa',chr:(n)=>`${n} kép`,dna:'4C',cells:1},
+  {end:88,name:'Kì sau',chr:(n)=>`${n*2} đơn`,dna:'4C',cells:1},
+  {end:100.1,name:'Kì cuối / Phân bào',chr:(n)=>`${n} đơn / TB`,dna:'2C / TB',cells:2}
+];
+const resize=bindResponsiveCanvas(c,(ctx,w,h)=>{ctxRef=ctx;W=w;H=h;draw();});
+function phaseOf(p){return PHASES.find(ph=>p<ph.end)||PHASES[PHASES.length-1];}
+document.getElementById('playBtn').onclick=(e)=>{running=!running;e.target.textContent=running?'Tạm dừng':'Chạy tiếp';};
+document.getElementById('nextBtn').onclick=()=>{
+  const idx=PHASES.findIndex(ph=>prog<ph.end);
+  const next=idx<0||idx===PHASES.length-1?0:PHASES[idx].end+0.5;
+  prog=Math.min(100,next); pEl.value=prog; draw();
+};
+document.getElementById('resetBtn').onclick=()=>{prog=0;pEl.value=0;nEl.value=4;sEl.value=1;running=true;document.getElementById('playBtn').textContent='Tạm dừng';draw();};
+pEl.oninput=()=>{prog=+pEl.value;draw();};
+nEl.oninput=draw;
+sEl.oninput=draw;
+function drawChrom(ctx,x,y,ang,color,paired){
+  ctx.save(); ctx.translate(x,y); ctx.rotate(ang);
+  ctx.strokeStyle=color; ctx.lineWidth=3.5; ctx.lineCap='round';
+  ctx.beginPath(); ctx.moveTo(-7,-9); ctx.lineTo(7,9); ctx.stroke();
+  if(paired){ctx.beginPath(); ctx.moveTo(7,-9); ctx.lineTo(-7,9); ctx.stroke();}
+  ctx.fillStyle='#facc15'; ctx.beginPath(); ctx.arc(0,0,2.2,0,Math.PI*2); ctx.fill();
+  ctx.restore();
+}
+function draw(){
+  const n=+nEl.value, spd=+sEl.value, ph=phaseOf(prog);
+  document.getElementById('pV').textContent=Math.round(prog)+'%';
+  document.getElementById('nV').textContent=n+' NST';
+  document.getElementById('sV').textContent=spd.toFixed(2)+'x';
+  document.getElementById('phaseOut').textContent=ph.name;
+  document.getElementById('chrOut').textContent=ph.chr(n);
+  document.getElementById('dnaOut').textContent=ph.dna;
+  document.getElementById('cellOut').textContent=ph.cells+' tế bào';
+  const ctx=ctxRef; ctx.clearRect(0,0,W,H);
+  const cx=W/2, cy=H/2, R=Math.min(W,H)*0.33;
+  // Timeline strip at bottom
+  const bx=30, bw=W-60, by=H-18;
+  ctx.fillStyle='#1e293b'; ctx.fillRect(bx,by,bw,6);
+  ctx.fillStyle='#34d399'; ctx.fillRect(bx,by,bw*(prog/100),6);
+  // Cell membrane / cytokinesis
+  const splitT=prog>=88?(prog-88)/12:0;
+  const off=splitT*R*0.92;
+  ctx.strokeStyle='#34d399'; ctx.lineWidth=3;
+  ctx.fillStyle='rgba(16,185,129,0.08)';
+  if(splitT>0.15){
+    [-off,off].forEach(dx=>{ctx.beginPath();ctx.ellipse(cx+dx,cy,R*(0.98-splitT*0.2),R*(0.98-splitT*0.18),0,0,Math.PI*2);ctx.fill();ctx.stroke();});
+  } else {
+    const stretch=prog>=60?1+Math.min(0.28,(prog-60)/110):1;
+    ctx.beginPath(); ctx.ellipse(cx,cy,R*stretch,R,0,0,Math.PI*2); ctx.fill(); ctx.stroke();
+  }
+  // Nuclear envelope
+  if(prog<56 || prog>=91){
+    ctx.save();
+    ctx.strokeStyle='#60a5fa'; ctx.lineWidth=2;
+    if(prog>=48 && prog<56) ctx.setLineDash([5,5]);
+    if(prog>=91){
+      [-off,off].forEach(dx=>{ctx.beginPath();ctx.arc(cx+dx,cy,R*0.42,0,Math.PI*2);ctx.stroke();});
+    } else {
+      ctx.beginPath(); ctx.arc(cx,cy,R*0.56,0,Math.PI*2); ctx.stroke();
+    }
+    ctx.restore();
+  }
+  // Centrosomes & spindle fibers during M phase (48..90)
+  if(prog>=48 && prog<90){
+    const pDist=R*1.02;
+    const lx=cx-pDist, rx=cx+pDist;
+    ctx.fillStyle='#facc15';
+    [lx,rx].forEach(px=>{ctx.beginPath();ctx.arc(px,cy,5,0,Math.PI*2);ctx.fill();});
+    ctx.strokeStyle='rgba(148,163,184,0.35)'; ctx.lineWidth=1;
+    for(let i=0;i<n;i++){
+      const sy=cy+((i-(n-1)/2)/(Math.max(1,n-1)))*R*0.95;
+      ctx.beginPath(); ctx.moveTo(lx,cy); ctx.lineTo(cx,sy); ctx.lineTo(rx,cy); ctx.stroke();
+    }
+  }
+  // Chromosomes
+  const colors=['#38bdf8','#f472b6','#a78bfa','#fb923c','#4ade80','#facc15','#2dd4bf','#f87171'];
+  for(let i=0;i<n;i++){
+    const col=colors[i%colors.length];
+    const rowY=cy+(n===1?0:((i-(n-1)/2)/(n-1))*R*0.78);
+    if(prog<18){
+      drawChrom(ctx,cx+Math.cos(i*2.1)*R*0.24,cy+Math.sin(i*2.1)*R*0.24,i*0.9,col,false);
+    } else if(prog<48){
+      const paired=prog>26;
+      drawChrom(ctx,cx+Math.cos(i*2.1)*R*0.26,cy+Math.sin(i*2.1)*R*0.26,i*0.7,col,paired);
+    } else if(prog<60){
+      const t=(prog-48)/12;
+      const sx=cx+Math.cos(i*2.1)*R*0.26, sy=cy+Math.sin(i*2.1)*R*0.26;
+      drawChrom(ctx,sx+(cx-sx)*t*0.6,sy+(rowY-sy)*t*0.6,i*0.5,col,true);
+    } else if(prog<74){
+      drawChrom(ctx,cx,rowY,0.2,col,true);
+    } else if(prog<88){
+      const t=(prog-74)/14, sep=t*R*0.72;
+      drawChrom(ctx,cx-sep,rowY,-0.3,col,false);
+      drawChrom(ctx,cx+sep,rowY,0.3,col,false);
+    } else {
+      const dx=off, ry=cy+(n===1?0:((i-(n-1)/2)/(n-1))*R*0.42);
+      drawChrom(ctx,cx-dx+(i%2===0?-8:8),ry,0.2,col,false);
+      drawChrom(ctx,cx+dx+(i%2===0?-8:8),ry,-0.2,col,false);
+    }
+  }
+}
+function loop(){
+  if(running){prog=(prog+0.18*(+sEl.value))%100;pEl.value=prog;}
+  draw(); requestAnimationFrame(loop);
+}
+resize(); loop();"#,
+            ),
+            64,
+            18,
+        ),
+        // 12. English: 6 Core Verb Tenses Timeline
+        make_lab(
+            "anh-10-truc-thoi-gian-thi",
+            "Trục thời gian 6 thì tiếng Anh cốt lõi (Verb Tenses)",
+            "Tiếng Anh",
+            "10",
+            "Trực quan hóa dòng thời gian của 6 thì tiếng Anh trọng tâm (Past, Present, Future) kèm công thức, dấu hiệu nhận biết và ví dụ.",
+            &["tiếng anh", "english", "thì tiếng anh", "verb tenses", "present simple", "present continuous", "past simple", "present perfect", "future simple", "ngữ pháp"],
+            wrap_lab(
+                "Trực quan hóa Trục thời gian 6 thì tiếng Anh",
+                "Chọn thì cần học và kéo con trỏ thời gian để phân biệt thời điểm & tính chất hành động.",
+                r#"<div class="btns" style="margin-bottom:8px">
+  <button id="t0" class="active">Present Simple</button>
+  <button id="t1">Present Continuous</button>
+  <button id="t2">Past Simple</button>
+  <button id="t3">Past Continuous</button>
+  <button id="t4">Present Perfect</button>
+  <button id="t5">Future Simple</button>
+  <button id="autoBtn" class="primary">Tự chạy</button>
+</div>
+<div class="stage"><canvas id="c"></canvas></div>
+<div class="controls">
+  <div class="ctrl"><label><span>Con trỏ thời gian (t)</span><strong id="tV">NOW (0)</strong></label><input id="tPos" type="range" min="-100" max="100" value="0"></div>
+  <div class="ctrl"><label><span>Độ dài hành động</span><strong id="dV">32 đơn vị</strong></label><input id="span" type="range" min="14" max="56" value="32"></div>
+</div>
+<div class="metrics">
+  <div class="m"><div class="v" id="formulaOut" style="font-size:13px">S + V(s/es)</div><div class="k">Công thức</div></div>
+  <div class="m"><div class="v" id="signalOut" style="font-size:12px">always, usually, every day</div><div class="k">Dấu hiệu</div></div>
+  <div class="m"><div class="v" id="exampleOut" style="font-size:12px;color:#34d399">She studies English every day.</div><div class="k" id="viOut">Cô ấy học tiếng Anh mỗi ngày.</div></div>
+</div>"#,
+                r#"const c=document.getElementById('c');
+const tEl=document.getElementById('tPos'), sEl=document.getElementById('span');
+const TENSES=[
+  {id:'ps',name:'Present Simple',formula:'S + V(s/es)',signal:'always, usually, often, every day',ex:'She studies English every day.',vi:'Cô ấy học tiếng Anh mỗi ngày. (Thói quen / sự thật)',color:'#38bdf8',defT:0},
+  {id:'pc',name:'Present Continuous',formula:'S + am/is/are + V-ing',signal:'now, right now, at the moment',ex:'They are reviewing grammar right now.',vi:'Họ đang ôn ngữ pháp ngay lúc này.',color:'#34d399',defT:0},
+  {id:'pa',name:'Past Simple',formula:'S + V2/ed',signal:'yesterday, last week, ago, in 2022',ex:'We finished the lab yesterday.',vi:'Chúng tôi đã hoàn thành bài thí nghiệm hôm qua.',color:'#f97316',defT:-50},
+  {id:'pac',name:'Past Continuous',formula:'S + was/were + V-ing',signal:'at 8pm yesterday, while, when',ex:'I was reading when she called.',vi:'Tôi đang đọc sách thì cô ấy gọi.',color:'#facc15',defT:-48},
+  {id:'pp',name:'Present Perfect',formula:'S + have/has + V3/ed',signal:'since, for, already, yet, ever',ex:'I have lived here since 2020.',vi:'Tôi đã sống ở đây từ năm 2020 đến nay.',color:'#c084fc',defT:0},
+  {id:'fs',name:'Future Simple',formula:'S + will + V',signal:'tomorrow, next week, soon, I think',ex:'She will pass the exam tomorrow.',vi:'Cô ấy sẽ vượt qua kỳ thi vào ngày mai.',color:'#f472b6',defT:52}
+];
+let idx=0,auto=false,pulse=0,W=600,H=270,ctxRef=c.getContext('2d');
+const resize=bindResponsiveCanvas(c,(ctx,w,h)=>{ctxRef=ctx;W=w;H=h;draw();});
+TENSES.forEach((tn,i)=>{
+  document.getElementById('t'+i).onclick=()=>{
+    idx=i;
+    TENSES.forEach((_,j)=>document.getElementById('t'+j).classList.toggle('active',j===i));
+    tEl.value=tn.defT;
+    draw();
+  };
+});
+document.getElementById('autoBtn').onclick=(e)=>{auto=!auto;e.target.textContent=auto?'Tạm dừng':'Tự chạy';};
+[tEl,sEl].forEach(el=>el.oninput=draw);
+function mapX(val){return 42+((val+100)/200)*(W-84);}
+function drawLabel(ctx,text,cx,y){
+  ctx.font=W<380?'bold 11px system-ui':'bold 13px system-ui';
+  ctx.textAlign='center';
+  const maxW=Math.max(120,W-20);
+  const half=Math.min(maxW,ctx.measureText?ctx.measureText(text).width:text.length*6.5)/2;
+  const x=Math.max(10+half,Math.min(W-10-half,cx));
+  ctx.fillText(text,x,y,maxW);
+}
+function draw(){
+  const tn=TENSES[idx], tVal=+tEl.value, span=+sEl.value;
+  document.getElementById('tV').textContent=tVal===0?'NOW (0)':tVal<0?`PAST (${tVal})`:`FUTURE (+${tVal})`;
+  document.getElementById('dV').textContent=span+' đơn vị';
+  document.getElementById('formulaOut').textContent=tn.formula;
+  document.getElementById('signalOut').textContent=tn.signal;
+  document.getElementById('exampleOut').textContent=tn.ex;
+  document.getElementById('viOut').textContent=tn.vi;
+  const ctx=ctxRef; ctx.clearRect(0,0,W,H);
+  const ay=H*0.56, xNow=mapX(0);
+  // Regions
+  ctx.fillStyle='rgba(249,115,22,0.06)'; ctx.fillRect(28,36,xNow-28,ay-36+52);
+  ctx.fillStyle='rgba(244,114,182,0.06)'; ctx.fillRect(xNow,36,W-28-xNow,ay-36+52);
+  // Main axis
+  ctx.strokeStyle='#64748b'; ctx.lineWidth=2.5;
+  ctx.beginPath(); ctx.moveTo(30,ay); ctx.lineTo(W-30,ay); ctx.stroke();
+  ctx.fillStyle='#94a3b8'; ctx.font='bold 11px system-ui'; ctx.textAlign='left'; ctx.fillText('← PAST',34,ay+24);
+  ctx.textAlign='right'; ctx.fillText('FUTURE →',W-34,ay+24);
+  // NOW divider
+  ctx.strokeStyle='#e2e8f0'; ctx.lineWidth=2; ctx.setLineDash([4,4]);
+  ctx.beginPath(); ctx.moveTo(xNow,42); ctx.lineTo(xNow,ay+32); ctx.stroke(); ctx.setLineDash([]);
+  ctx.fillStyle='#f8fafc'; ctx.textAlign='center'; ctx.fillText('NOW',xNow,32);
+  // Probe marker
+  const xp=mapX(tVal);
+  ctx.strokeStyle='rgba(255,255,255,0.22)'; ctx.lineWidth=1.5;
+  ctx.beginPath(); ctx.moveTo(xp,46); ctx.lineTo(xp,ay+12); ctx.stroke();
+  // Tense visualization
+  ctx.strokeStyle=tn.color; ctx.fillStyle=tn.color;
+  if(tn.id==='ps'){
+    for(let k=-80;k<=80;k+=26){
+      const px=mapX(k);
+      ctx.beginPath(); ctx.arc(px,ay,7+Math.sin(pulse+k*0.1)*1.5,0,Math.PI*2); ctx.fill();
+      ctx.strokeStyle='rgba(56,189,248,0.45)'; ctx.lineWidth=2;
+      ctx.beginPath(); ctx.arc(px,ay,13,0,Math.PI*2); ctx.stroke();
+    }
+    ctx.fillStyle=tn.color; drawLabel(ctx,'Lặp đi lặp lại / Sự thật luôn đúng',W/2,ay-42);
+  } else if(tn.id==='pc'){
+    const x1=mapX(tVal-span/2), x2=mapX(tVal+span/2);
+    ctx.lineWidth=4; ctx.beginPath();
+    for(let x=x1;x<=x2;x+=3){const y=ay-24+Math.sin((x-x1)*0.16+pulse*2)*8;if(x===x1)ctx.moveTo(x,y);else ctx.lineTo(x,y);}
+    ctx.stroke();
+    ctx.fillRect(x1,ay-6,x2-x1,12);
+    drawLabel(ctx,Math.abs(tVal)<=15?'Đang diễn ra quanh NOW':'Hành động đang tiếp diễn tại mốc t',mapX(tVal),ay-50);
+  } else if(tn.id==='pa'){
+    const pt=Math.min(-10,tVal), px=mapX(pt);
+    ctx.beginPath(); ctx.arc(px,ay,11,0,Math.PI*2); ctx.fill();
+    ctx.strokeStyle='#fff'; ctx.lineWidth=2.5;
+    ctx.beginPath(); ctx.moveTo(px-4,ay); ctx.lineTo(px-1,ay+3); ctx.lineTo(px+5,ay-4); ctx.stroke();
+    ctx.fillStyle=tn.color; drawLabel(ctx,'Đã xảy ra & kết thúc hoàn toàn ở quá khứ',px,ay-34);
+  } else if(tn.id==='pac'){
+    const center=Math.min(-24,tVal), x1=mapX(center-span/2), x2=mapX(center+span/2), xm=mapX(center);
+    ctx.lineWidth=5; ctx.beginPath(); ctx.moveTo(x1,ay-14); ctx.lineTo(x2,ay-14); ctx.stroke();
+    ctx.fillStyle='#ef4444'; ctx.beginPath(); ctx.arc(xm,ay,8,0,Math.PI*2); ctx.fill();
+    ctx.fillStyle=tn.color; drawLabel(ctx,'Đang diễn ra tại mốc quá khứ / bị xen vào',xm,ay-38);
+  } else if(tn.id==='pp'){
+    const x1=mapX(-Math.max(20,span+24)), x2=xNow;
+    ctx.lineWidth=5; ctx.beginPath(); ctx.moveTo(x1,ay-18); ctx.lineTo(x2,ay-18); ctx.stroke();
+    ctx.beginPath(); ctx.arc(x1,ay-18,7,0,Math.PI*2); ctx.fill();
+    ctx.beginPath(); ctx.arc(x2,ay-18,9,0,Math.PI*2); ctx.fill();
+    ctx.strokeStyle='rgba(192,132,252,0.5)'; ctx.lineWidth=2; ctx.setLineDash([4,3]);
+    ctx.beginPath(); ctx.moveTo(x1,ay-18); ctx.lineTo(x1,ay); ctx.moveTo(x2,ay-18); ctx.lineTo(x2,ay); ctx.stroke(); ctx.setLineDash([]);
+    ctx.fillStyle=tn.color; drawLabel(ctx,'Bắt đầu ở quá khứ → ảnh hưởng tới NOW',(x1+x2)/2,ay-42);
+  } else {
+    const pt=Math.max(12,tVal), px=mapX(pt);
+    ctx.lineWidth=3.5; ctx.setLineDash([6,5]);
+    ctx.beginPath(); ctx.moveTo(xNow,ay-16); ctx.lineTo(px,ay-16); ctx.stroke(); ctx.setLineDash([]);
+    ctx.beginPath(); ctx.arc(px,ay,10,0,Math.PI*2); ctx.fill();
+    drawLabel(ctx,'Hành động sẽ xảy ra trong tương lai',px,ay-36);
+  }
+}
+function loop(){
+  pulse+=0.08;
+  if(auto){const next=((+tEl.value)+100+0.6)%200-100;tEl.value=Math.round(next);}
+  draw(); requestAnimationFrame(loop);
+}
+resize(); loop();"#,
+            ),
+            57,
+            19,
+        ),
     ]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_lesson(
+    slug: &str,
+    title: &str,
+    subject: &str,
+    grade: &str,
+    description: &str,
+    keywords: &[&str],
+    content_markdown: &str,
+    usage_count: u64,
+    upvotes: u64,
+) -> SharedLabItem {
+    let kw_vec: Vec<String> = keywords.iter().map(|s| (*s).to_string()).collect();
+    let normalized = extract_keywords(&format!("{title} {subject} {grade} {description} {}", kw_vec.join(" ")));
+    let now = now_iso();
+    SharedLabItem {
+        id: Uuid::new_v4().to_string(),
+        slug: slug.to_string(),
+        asset_type: "LESSON".to_string(),
+        title: title.to_string(),
+        subject: subject.to_string(),
+        grade: grade.to_string(),
+        grade_level: grade.to_string(),
+        description: description.to_string(),
+        keywords: kw_vec,
+        normalized_keywords: normalized,
+        content_markdown: Some(content_markdown.to_string()),
+        html_content: String::new(),
+        lab_html_code: None,
+        creator_id: None,
+        creator_name: "Hội đồng Học thuật MetaLearn".to_string(),
+        is_verified: true,
+        verified_by: Some("MetaLearn AI".to_string()),
+        is_hidden: false,
+        usage_count,
+        upvotes,
+        upvoted_by: vec![],
+        flag_count: 0,
+        flags: vec![],
+        created_at: now.clone(),
+        updated_at: now,
+    }
+}
+
+pub fn build_seed_lessons() -> Vec<SharedLabItem> {
+    vec![
+        make_lesson(
+            "toan-10-bai-giang-parabol",
+            "Hàm số bậc hai & Đồ thị Parabol",
+            "Toán học",
+            "10",
+            "Bài giảng trực quan về đỉnh I, trục đối xứng, biệt thức Δ và cách đọc đồ thị Parabol y = ax² + bx + c.",
+            &["hàm số bậc hai", "parabol", "bậc 2", "delta", "đỉnh parabol", "trục đối xứng", "ax2 bx c"],
+            r#"### 1. Dạng tổng quát của hàm số bậc hai
+
+Hàm số bậc hai có dạng:
+
+$$y = ax^2 + bx + c \quad (a \neq 0)$$
+
+- Khi $a > 0$: Parabol **bề lõm hướng lên**, đạt giá trị nhỏ nhất tại đỉnh.
+- Khi $a < 0$: Parabol **bề lõm hướng xuống**, đạt giá trị lớn nhất tại đỉnh.
+
+### 2. Tọa độ đỉnh & Trục đối xứng
+
+- Trục đối xứng: $x = -\frac{b}{2a}$
+- Tọa độ đỉnh: $I\left(-\frac{b}{2a}; -\frac{\Delta}{4a}\right)$ với $\Delta = b^2 - 4ac$.
+
+### 3. Mối quan hệ giữa $\Delta$ và giao điểm với trục hoành $Ox$
+
+- $\Delta > 0$: cắt $Ox$ tại **2 điểm phân biệt** $x_{1,2} = \frac{-b \pm \sqrt{\Delta}}{2a}$.
+- $\Delta = 0$: **tiếp xúc** $Ox$ tại đúng đỉnh $I$.
+- $\Delta < 0$: **không cắt** $Ox$ (vô nghiệm thực).
+
+```mermaid
+flowchart LR
+A["Xác định hệ số a, b, c"] --> B["Tính x_I = -b/(2a)"]
+B --> C["Tính Δ = b² - 4ac"]
+C --> D["Suy ra số nghiệm & bề lõm"]
+```
+
+> **Mẹo chống nhầm:** Luôn kiểm tra dấu của $a$ trước khi kết luận cực đại hay cực tiểu của hàm số!"#,
+            64,
+            22,
+        ),
+        make_lesson(
+            "vat-li-11-bai-giang-dinh-luat-om",
+            "Định luật Ôm & Mạch điện nối tiếp / song song",
+            "Vật lí",
+            "11",
+            "Tóm tắt bản chất cường độ dòng điện I = U/R, công suất tỏa nhiệt và quy tắc giải nhanh mạch nối tiếp – song song.",
+            &["định luật ôm", "ohm", "mạch điện", "nối tiếp", "song song", "điện trở tương đương", "công suất điện"],
+            r#"### 1. Biểu thức Định luật Ôm
+
+Đối với đoạn mạch chỉ có điện trở thuần $R$:
+
+$$I = \frac{U}{R} \quad \Longleftrightarrow \quad U = I \cdot R$$
+
+Trong đó $I$ đo bằng Ampe ($\text{A}$), $U$ đo bằng Vôn ($\text{V}$), và $R$ đo bằng Ôm ($\Omega$).
+
+### 2. So sánh Mạch nối tiếp vs. Mạch song song
+
+| Đặc điểm | Mắc nối tiếp | Mắc song song |
+|---|---|---|
+| Cường độ dòng điện | $I = I_1 = I_2$ | $I = I_1 + I_2$ |
+| Hiệu điện thế | $U = U_1 + U_2$ | $U = U_1 = U_2$ |
+| Điện trở tương đương | $R_{td} = R_1 + R_2$ | $\frac{1}{R_{td}} = \frac{1}{R_1} + \frac{1}{R_2}$ |
+
+### 3. Công suất điện tiêu thụ
+
+$$P = U \cdot I = I^2 R = \frac{U^2}{R}$$
+
+```mermaid
+flowchart TD
+S["Sơ đồ mạch điện"] --> N{"Cách mắc?"}
+N -->|Nối tiếp| S1["I chung · R_td = R₁ + R₂"]
+N -->|Song song| S2["U chung · R_td = R₁R₂/(R₁+R₂)"]
+S1 --> P["Áp dụng I = U/R_td & P = UI"]
+S2 --> P
+```
+
+> **Lỗi thường gặp:** Cộng trực tiếp $R_1 + R_2$ cho mạch song song. Hãy nhớ mắc song song luôn làm $R_{td}$ **nhỏ hơn** cả $R_1$ lẫn $R_2$!"#,
+            78,
+            28,
+        ),
+        make_lesson(
+            "hoa-10-bai-giang-toc-do-phan-ung",
+            "Tốc độ phản ứng & Thuyết va chạm hiệu quả",
+            "Hóa học",
+            "10",
+            "Giải thích bản chất ảnh hưởng của nồng độ, nhiệt độ, diện tích bề mặt và chất xúc tác lên tốc độ phản ứng hóa học.",
+            &["tốc độ phản ứng", "hóa học", "va chạm hiệu quả", "nhiệt độ", "nồng độ", "chất xúc tác", "năng lượng hoạt hóa"],
+            r#"### 1. Khái niệm tốc độ phản ứng
+
+Với phản ứng tổng quát $aA + bB \to cC$:
+
+$$\bar{v} = -\frac{1}{a}\frac{\Delta C_A}{\Delta t} = \frac{1}{c}\frac{\Delta C_C}{\Delta t}$$
+
+### 2. Điều kiện để xảy ra va chạm hiệu quả
+
+1. Các phân tử va chạm với **định hướng không gian phù hợp**.
+2. Năng lượng va chạm đạt tối thiểu bằng **năng lượng hoạt hóa ($E_a$)**.
+
+### 3. 4 yếu tố làm tăng tốc độ phản ứng
+
+- **Tăng nồng độ** (hoặc áp suất chất khí): tăng mật độ phân tử → tăng tần suất va chạm.
+- **Tăng nhiệt độ**: phân tử chuyển động nhanh hơn và nhiều phân tử vượt ngưỡng $E_a$ hơn. (Quy tắc Van't Hoff: $\frac{v_{T_2}}{v_{T_1}} = \gamma^{\frac{T_2 - T_1}{10}}$)
+- **Tăng diện tích bề mặt** (nghiền nhỏ chất rắn).
+- **Dùng chất xúc tác**: mở con đường phản ứng mới có $E_a$ thấp hơn (không bị tiêu hao sau phản ứng).
+
+```mermaid
+flowchart LR
+F["Tăng T / Nồng độ / Xúc tác"] --> C["Tăng va chạm hiệu quả"]
+C --> R["Tăng tốc độ phản ứng v"]
+```"#,
+            53,
+            19,
+        ),
+    ]
+}
+
+pub fn build_all_seed_assets() -> Vec<SharedLabItem> {
+    let mut all = build_seed_labs();
+    all.extend(build_seed_lessons());
+    all
 }
 
 #[cfg(test)]
@@ -834,10 +1272,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_10_seed_labs_are_self_contained_responsive_and_safe() {
-        let labs = build_seed_labs();
-        assert_eq!(labs.len(), 10);
-        for lab in &labs {
+    fn all_15_seed_assets_are_self_contained_responsive_and_safe() {
+        let all = build_all_seed_assets();
+        let labs: Vec<_> = all.iter().filter(|a| a.asset_type == "INTERACTIVE_LAB").collect();
+        let lessons: Vec<_> = all.iter().filter(|a| a.asset_type == "LESSON").collect();
+        assert_eq!(labs.len(), 12);
+        assert_eq!(lessons.len(), 3);
+        assert_eq!(all.len(), 15);
+
+        // Every subject filter chip in LibraryPage must have at least one seeded lab
+        for subj in ["Toán học", "Vật lí", "Hóa học", "Sinh học", "Tin học", "Tiếng Anh"] {
+            assert!(
+                labs.iter().any(|l| l.subject == subj),
+                "Missing seeded interactive lab for subject: {subj}"
+            );
+        }
+
+        for lab in labs {
             let lower = lab.html_content.to_ascii_lowercase();
             assert!(!lower.contains("<script src="), "External script in {}", lab.slug);
             assert!(!lower.contains("http://"), "http URL in {}", lab.slug);
@@ -848,6 +1299,21 @@ mod tests {
             assert!(lower.contains("type=\"range\""), "No slider in {}", lab.slug);
             assert!(lower.contains("resizeobserver"), "No ResizeObserver in {}", lab.slug);
             assert!(!lab.normalized_keywords.is_empty());
+            assert!(lab.normalized_keywords.iter().all(|k| !k.trim().is_empty()));
+            assert_eq!(lab.lab_html_code.as_deref(), Some(lab.html_content.as_str()));
+        }
+
+        for lesson in lessons {
+            let md = lesson.content_markdown.as_deref().unwrap_or("");
+            assert!(md.len() > 120, "Lesson too short: {}", lesson.slug);
+            let lower = md.to_ascii_lowercase();
+            assert!(!lower.contains("<script"), "Script tag in lesson {}", lesson.slug);
+            assert!(!lower.contains("http://"), "http URL in lesson {}", lesson.slug);
+            assert!(!lower.contains("https://"), "https URL in lesson {}", lesson.slug);
+            assert!(!lower.contains("<iframe"), "iframe in lesson {}", lesson.slug);
+            assert!(!lower.contains("<svg"), "raw svg in lesson {}", lesson.slug);
+            assert!(!lesson.normalized_keywords.is_empty());
+            assert!(lesson.normalized_keywords.iter().all(|k| !k.trim().is_empty()));
         }
     }
 }

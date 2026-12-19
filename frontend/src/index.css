@@ -4,15 +4,61 @@
 @tailwind components;
 @tailwind utilities;
 
+:root {
+  --app-font-family: 'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --app-line-height: 1.6;
+
+  /* Modern Clean (Indigo / Slate) */
+  --color-canvas: 248 250 252;
+  --color-surface: 255 255 255;
+  --color-border: 226 232 240;
+  --color-text: 15 23 42;
+
+  --accent-50: 238 242 255;
+  --accent-100: 224 231 255;
+  --accent-200: 199 210 254;
+  --accent-300: 165 180 252;
+  --accent-400: 129 140 248;
+  --accent-500: 99 102 241;
+  --accent-600: 79 70 229;
+  --accent-700: 67 56 202;
+  --accent-800: 55 48 163;
+  --accent-900: 49 46 129;
+  --accent-950: 30 27 75;
+}
+
+html.dark {
+  --color-canvas: 9 9 11;
+  --color-surface: 24 24 27;
+  --color-border: 39 39 42;
+  --color-text: 244 244 245;
+}
+
 @layer base {
   html {
     font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
+    font-family: var(--app-font-family);
     scroll-behavior: smooth;
   }
 
   body {
     @apply bg-zinc-50 text-zinc-900 dark:bg-zinc-950 dark:text-zinc-100;
-    line-height: 1.5;
+    font-family: var(--app-font-family);
+    line-height: var(--app-line-height);
+  }
+
+  /* Ensure Typography Line Height setting visibly overrides Tailwind's fixed text-sm/leading-relaxed inside reading areas */
+  html[data-line-height='compact'] main p,
+  html[data-line-height='compact'] main li,
+  html[data-line-height='compact'] .print-modal-body p,
+  html[data-line-height='compact'] .print-modal-body li,
+  html[data-line-height='compact'] .leading-relaxed,
+  html[data-line-height='relaxed'] main p,
+  html[data-line-height='relaxed'] main li,
+  html[data-line-height='relaxed'] .print-modal-body p,
+  html[data-line-height='relaxed'] .print-modal-body li,
+  html[data-line-height='relaxed'] .leading-relaxed {
+    line-height: var(--app-line-height) !important;
   }
 
   h1,
@@ -120,6 +166,16 @@
   @apply bg-zinc-400 dark:bg-zinc-600;
 }
 
+/* ================= Explicit Reduce Motion ================= */
+html[data-reduce-motion='true'] *,
+html[data-reduce-motion='true'] *::before,
+html[data-reduce-motion='true'] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
@@ -131,20 +187,54 @@
   }
 }
 
-/* ================= Seasonal High-Contrast Themes ================= */
-/* Tết Theme: Warm Crimson & Amber-Gold accents */
+/* ================= Festive Theme Packs (Light + Dark CSS Variables!) ================= */
+/* Tết Holiday Pack: Warm Vermilion / Apricot Gold / Cream */
+html.theme-tet {
+  --color-canvas: 255 250 243;
+  --color-surface: 255 253 248;
+  --color-border: 240 208 184;
+  --color-text: 43 21 16;
+
+  --accent-50: 254 242 242;
+  --accent-100: 254 226 226;
+  --accent-200: 254 202 202;
+  --accent-300: 252 165 165;
+  --accent-400: 248 113 113;
+  --accent-500: 220 38 38;
+  --accent-600: 185 28 28;
+  --accent-700: 153 27 27;
+  --accent-800: 127 29 29;
+  --accent-900: 112 26 26;
+  --accent-950: 69 10 10;
+}
+html.theme-tet.dark {
+  --color-canvas: 22 12 10;
+  --color-surface: 33 18 14;
+  --color-border: 79 38 29;
+  --color-text: 253 242 233;
+}
+html.theme-tet .app-shell,
 html.theme-tet body {
-  background-color: #fffaf5;
-  color: #2b1612;
+  background-color: rgb(var(--color-canvas));
+  color: rgb(var(--color-text));
 }
 html.theme-tet .card {
-  border-color: #f3d5c1;
-  background-color: #ffffff;
+  border-color: #f0d0b8;
+  background-color: #fffefb;
+}
+html.theme-tet.dark .card {
+  border-color: #4f261d;
+  background-color: #21120e;
 }
 html.theme-tet header,
 html.theme-tet aside {
-  border-color: #f3d5c1;
-  background-color: #fffdf9;
+  border-color: #f0d0b8;
+  background-color: #fffaf0;
+}
+html.theme-tet.dark header,
+html.theme-tet.dark aside {
+  border-color: #4f261d;
+  background-color: #1b0e0b;
 }
 html.theme-tet .btn-accent {
   background-color: #b91c1c;
@@ -158,20 +248,74 @@ html.theme-tet .badge-accent {
   background-color: #fffbeb;
   color: #9a3412;
 }
+html.theme-tet.dark .badge-accent {
+  border-color: #b45309;
+  background-color: #3f1d0b;
+  color: #fde68a;
+}
+/* Minimal East-Asian border ribbon (Tết) */
+html.theme-tet .festive-ribbon {
+  height: 3px;
+  background: repeating-linear-gradient(
+    90deg,
+    #b91c1c 0px,
+    #b91c1c 28px,
+    #f59e0b 28px,
+    #f59e0b 36px,
+    #dc2626 36px,
+    #dc2626 44px,
+    #fde047 44px,
+    #fde047 48px
+  );
+}
 
-/* Giáng sinh (Xmas) Theme: Crisp Pine Green & Berry Red accents */
+/* Christmas Pack: Pine Green / Deep Cranberry / Crisp Snow */
+html.theme-xmas {
+  --color-canvas: 243 250 246;
+  --color-surface: 255 255 255;
+  --color-border: 194 223 208;
+  --color-text: 14 36 27;
+
+  --accent-50: 240 253 244;
+  --accent-100: 220 252 231;
+  --accent-200: 187 247 208;
+  --accent-300: 134 239 172;
+  --accent-400: 74 222 128;
+  --accent-500: 22 163 74;
+  --accent-600: 22 101 52;
+  --accent-700: 20 83 45;
+  --accent-800: 22 101 52;
+  --accent-900: 20 83 45;
+  --accent-950: 5 46 22;
+}
+html.theme-xmas.dark {
+  --color-canvas: 8 21 16;
+  --color-surface: 15 33 26;
+  --color-border: 31 68 52;
+  --color-text: 236 253 245;
+}
+html.theme-xmas .app-shell,
 html.theme-xmas body {
-  background-color: #f4fbf7;
-  color: #0e241b;
+  background-color: rgb(var(--color-canvas));
+  color: rgb(var(--color-text));
 }
 html.theme-xmas .card {
-  border-color: #c7e2d3;
+  border-color: #c2dfd0;
   background-color: #ffffff;
+}
+html.theme-xmas.dark .card {
+  border-color: #1f4434;
+  background-color: #0f211a;
 }
 html.theme-xmas header,
 html.theme-xmas aside {
-  border-color: #c7e2d3;
-  background-color: #fafffc;
+  border-color: #c2dfd0;
+  background-color: #f9fffb;
+}
+html.theme-xmas.dark header,
+html.theme-xmas.dark aside {
+  border-color: #1f4434;
+  background-color: #0b1a14;
 }
 html.theme-xmas .btn-accent {
   background-color: #166534;
@@ -181,9 +325,26 @@ html.theme-xmas .btn-accent:hover {
   background-color: #14532d;
 }
 html.theme-xmas .badge-accent {
-  border-color: #fca5a5;
+  border-color: #f87171;
   background-color: #fef2f2;
   color: #991b1b;
+}
+html.theme-xmas.dark .badge-accent {
+  border-color: #991b1b;
+  background-color: #350f12;
+  color: #fecaca;
+}
+html.theme-xmas .festive-ribbon {
+  height: 3px;
+  background: repeating-linear-gradient(
+    90deg,
+    #166534 0px,
+    #166534 24px,
+    #991b1b 24px,
+    #991b1b 36px,
+    #f1f5f9 36px,
+    #f1f5f9 44px
+  );
 }
 
 /* Mobile bottom-sheet safe slide animation */
@@ -201,3 +362,171 @@ html.theme-xmas .badge-accent {
   animation: sheet-up 0.22s cubic-bezier(0.23, 1, 0.32, 1);
 }
 
+.print-only {
+  display: none;
+}
+
+/* ================= Print-Friendly Study Mode ================= */
+@page {
+  margin: 1.5cm;
+}
+
+@media print {
+  html,
+  body,
+  .app-shell,
+  .print-shell-col,
+  html.dark,
+  html.dark body,
+  html.theme-tet,
+  html.theme-tet body,
+  html.theme-xmas,
+  html.theme-xmas body {
+    display: block !important;
+    min-height: 0 !important;
+    height: auto !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+    font-size: 11.5pt !important;
+    line-height: 1.5 !important;
+  }
+
+  aside,
+  header,
+  footer,
+  nav,
+  button,
+  .no-print,
+  .festive-ribbon,
+  [data-no-print='true'],
+  [aria-live='polite'],
+  canvas.seasonal-canvas {
+    display: none !important;
+  }
+
+  .print-only {
+    display: block !important;
+  }
+
+  main {
+    display: block !important;
+    max-width: 100% !important;
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+
+  /* Strip dark/festive backgrounds and force crisp black ink on white paper */
+  main *,
+  .print-modal-body * {
+    background-color: transparent !important;
+    background-image: none !important;
+    color: #000000 !important;
+    box-shadow: none !important;
+    text-shadow: none !important;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    break-after: avoid;
+    page-break-after: avoid;
+  }
+
+  /* Keep whole lesson modules splittable across pages; only avoid breaking compact blocks */
+  .card,
+  .card-muted {
+    background: #ffffff !important;
+    color: #000000 !important;
+    border-color: #d4d4d8 !important;
+    box-shadow: none !important;
+  }
+
+  .print-avoid-break,
+  li,
+  tr {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  table {
+    border-collapse: collapse !important;
+    width: 100% !important;
+  }
+
+  th,
+  td {
+    border: 1px solid #a1a1aa !important;
+  }
+
+  .badge,
+  .badge-neutral,
+  .badge-accent,
+  .badge-success,
+  .badge-warning,
+  .badge-danger {
+    background: #ffffff !important;
+    color: #000000 !important;
+    border-color: #a1a1aa !important;
+  }
+
+  /* When printing a Lesson modal, hide page background and unclamp modal scroll container */
+  html.print-modal-active .library-page-body,
+  html.print-modal-active .learning-path-body {
+    display: none !important;
+  }
+
+  .print-modal-overlay {
+    position: static !important;
+    inset: auto !important;
+    display: block !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+  }
+
+  .print-modal-dialog {
+    display: block !important;
+    height: auto !important;
+    max-height: none !important;
+    max-width: 100% !important;
+    border: none !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+  }
+
+  .print-modal-body {
+    display: block !important;
+    overflow: visible !important;
+    padding: 0 !important;
+  }
+
+  /* Keep KaTeX formulas razor-sharp pure black (fraction bars, roots, matrices) */
+  .katex,
+  .dark .katex,
+  .katex *,
+  .dark .katex * {
+    color: #000000 !important;
+    border-color: #000000 !important;
+  }
+
+  .mermaid-wrap svg text,
+  .mermaid-wrap svg .nodeLabel,
+  .mermaid-wrap svg .edgeLabel {
+    fill: #000000 !important;
+    color: #000000 !important;
+  }
+
+  a {
+    color: #000000 !important;
+    text-decoration: none !important;
+  }
+
+  img,
+  svg {
+    max-width: 100% !important;
+    break-inside: avoid;
+  }
+}

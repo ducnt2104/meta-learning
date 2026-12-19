@@ -11,9 +11,13 @@ Nền tảng học tập cá nhân hóa và tổ chức thi trắc nghiệm tr�
 - **Bài kiểm tra chẩn đoán 5 phút** (8–10 câu phân tầng, đo thời gian làm từng câu để phát hiện **đoán mò** `< 3000ms` ở câu trung bình/khó hoặc `< 1500ms` ở mọi câu).
 - **Báo cáo chẩn đoán 4 tầng**: Kiến thức nền (đã vững), Lỗ hổng kiến thức, Hiểu nhầm (*misconceptions* theo từng phương án nhiễu), và Cảnh báo đoán mò.
 - **Lộ trình học theo Module** kết hợp KaTeX, sơ đồ SVG (được lọc qua `DOMParser` strict allowlist) / Mermaid, **Mini-Check** mở khóa bài tiếp theo và **Phòng thí nghiệm ảo tương tác (Virtual Lab)** được cache trong MongoDB (fallback về bộ template HTML5 Canvas/SVG chuẩn khi Key Pool rỗng hoặc cạn quota).
-- **Thư viện Virtual Lab dùng chung (`/library`)**:
-  - Có sẵn **10 mô phỏng HTML5 Canvas/SVG xác minh** (tự chứa 100%, không gọi URL ngoài, hỗ trợ `ResizeObserver` & cảm ứng).
-  - **Tìm kiếm mờ tiếng Việt không dấu độ trễ ~0ms** chạy off-main-thread qua **Rust/WASM Web Worker** (`fuzzy_search_library` gộp dấu Unicode + `đ/Đ`, chịu lỗi chính tả nhẹ).
+- **Thư viện Virtual Lab & Bài giảng dùng chung (`/library`) — Zero-Token Reuse Engine (Module 3)**:
+  - Có sẵn **15 học liệu xác minh**: **12 mô phỏng HTML5 Canvas/SVG (`INTERACTIVE_LAB`)** + **3 bài giảng chuẩn KaTeX/Mermaid (`LESSON`)** bao phủ đủ 6 môn (Toán, Lý, Hóa, Sinh, Tin, Anh) — tự chứa 100%, không gọi URL ngoài, hỗ trợ `ResizeObserver` & cảm ứng.
+  - **Tìm kiếm mờ & khớp tái sử dụng tiếng Việt không dấu** chạy off-main-thread qua **Rust/WASM Web Worker** (**11 exports**, gồm `fuzzy_search_library`, `normalize_vn_keywords`, `score_library_match` với ngưỡng `>= 80` cao / `50–79` trung bình / `< 50` thấp).
+  - **Tái sử dụng trước khi gọi AI (Reuse-First) & Tự động lưu trữ (Auto-Archiving)**:
+    - Khi sinh bài giảng hoặc thí nghiệm ảo, backend đối chiếu `shared_library` trước bằng bộ matcher tiếng Việt (`src/matching.rs`): **`>= 80%`** trả ngay học liệu có sẵn (**0 Gemini token**, gắn nhãn **`⚡ Tải tức thì từ Thư viện`**); **`50–79%`** gọi AI (Singleflight) đồng thời trả ngay thanh **`Thí nghiệm tương tác liên quan có sẵn`** để học sinh xem trước trong lúc chờ; **`< 50%`** tạo mới bằng AI. Học sinh vẫn luôn có nút **`Tạo phiên bản AI mới`** (`force_regenerate: true`).
+    - Nội dung tươi do AI tạo (`source: "ai"`) được enqueue nền qua `BgJob::ArchiveLibraryAsset` (chống trùng lặp theo slug/normalized title, sanitize HTML trước khi lưu) để bồi đắp dần thư viện dùng chung.
+  - **Kiểm duyệt & Xếp hạng (Teacher/Admin)**: lọc theo loại (`INTERACTIVE_LAB`/`LESSON`), môn học, khối lớp, trạng thái xác thực, sắp xếp (`recommended` ưu tiên bài đã `is_verified`), xem bài ẩn (`include_hidden`), nút **Xác thực chuẩn kiến thức** (`POST /api/library/{id}/verify`), **Sửa trực tiếp có live preview** (`PATCH /api/library/{id}`), **Ẩn/Hiện** (`POST /api/library/{id}/hide`), và **Xóa**.
   - **Offline Ready**: Mở Lab một lần sẽ cache toàn bộ HTML vào IndexedDB (`library_items`) để tương tác **100% ngoại tuyến**.
   - **Optimistic Upvote & Flag** (cập nhật giao diện tức thì, tự hoàn tác kèm toast báo lỗi nếu API thất bại).
 
@@ -23,15 +27,21 @@ Nền tảng học tập cá nhân hóa và tổ chức thi trắc nghiệm tr�
 - **Phòng thi Mobile-First & Chống mất bài Offline**:
   - Thanh chọn câu hỏi thu gọn thành **Bottom Sheet vuốt cảm ứng** dưới màn hình `lg`; nút chọn `A/B/C/D` đạt chuẩn chạm `min-h-[48px]`.
   - Đồng bộ đồng hồ server, đảo thứ tự câu/đáp án riêng cho từng thí sinh, chống chuyển tab (`visibilitychange` / `fullscreenchange`), phân tích nhịp làm bài cục bộ bằng WASM (`analyze_timing_local`).
+  - **Phím tắt phòng thi (Keyboard Shortcuts)**: khi đang làm bài (tự động bỏ qua khi đang gõ trong `input`/`textarea`/`select`/`contenteditable` hoặc mở modal/Command Palette): **`1`–`4`** hoặc **`A`–`D`** chọn đáp án, **`←`/`→`** chuyển câu trước/sau, **`F`** cắm cờ/đánh dấu câu hỏi.
   - **Auto-save 0ms** vào IndexedDB; khi mất mạng lúc nộp bài, payload được nén không mất mát (`compress_json_payload`) và đưa vào **Offline Submission Queue** (`submission_queue`), tự động gửi lại khi có mạng (`online` event + Background Sync trong `sw.js`).
 - **Phân tích sâu & Xuất điểm**: Bảng xếp hạng (`X-Cache: HIT|MISS`), Histogram, Item Analysis (`correct_rate` chuẩn `0..1`), hỏi AI giải thích câu hỏi (có Singleflight chống gọi trùng), và xuất **CSV/Excel UTF-8 BOM chống Formula Injection**.
 
-### Trải nghiệm người dùng toàn cục (Upgrade Module 2)
-- **Command Palette (`Ctrl + K` / `Cmd + K`)**: Tìm nhanh Virtual Lab bằng WASM Worker, nhập mã phòng thi (`TOAN11`, `LY11PRO`, `ENG2026`, `TIN2026`) để vào thẳng phòng thi, điều hướng nhanh và chuyển giao diện.
-- **4 giao diện (Themes)**: `Sáng (Light)`, `Tối (Dark)`, `Tết (đỏ–vàng ấm)`, và `Giáng sinh (xanh thông–đỏ tuyết)` — tương phản cao, lưu vào `localStorage`.
+### Trải nghiệm người dùng toàn cục, Tập trung học tập & In ấn (Module 2 & 3)
+- **Command Palette (`Ctrl + K` / `Cmd + K`)**: Tìm nhanh Virtual Lab bằng WASM Worker, nhập mã phòng thi (`TOAN11`, `LY11PRO`, `ENG2026`, `TIN2026`) để vào thẳng phòng thi, mở Cài đặt giao diện và chuyển theme/giảm chuyển động.
+- **Settings Drawer & Seasonal Theme Engine (`localStorage`, hỗ trợ cả Khách)**:
+  - **Chế độ màu (`colorMode`)**: `Sáng (light)`, `Tối (dark)`, hoặc `Theo hệ thống (system)`.
+  - **Gói chủ đề (`themePack`)**: `Modern Clean (default)`, `Christmas (xmas)` (đỏ trầm–xanh thông–tuyết rơi nhẹ), và `Tet Holiday (tet)` (đỏ son–vàng hoa mai–cánh hoa rơi nhẹ) qua canvas `SeasonalEffects` siêu nhẹ (`pointer-events-none`, ~28–36 hạt, tự tạm dừng khi ẩn tab hoặc in ấn).
+  - **Khả năng tiếp cận & Typography**: công tắc **Tắt hiệu ứng động (`reduceMotion`)** mặc định tuân theo `prefers-reduced-motion`; chọn font **`Inter` / `Lexend` / `Merriweather` (Serif) / `JetBrains Mono`**, cỡ chữ gốc **`14–22px`**, và giãn dòng **`compact` (`1.4`) / `normal` (`1.6`) / `relaxed` (`1.85`)**.
+- **Study Focus Bar (`src/components/StudyFocusBar.tsx`)**: Tiện ích góc màn hình có thể thu gọn trên `/learn`, `/learn/:pathId`, `/library` (hoặc bật toàn cục từ Settings Drawer): **Pomodoro Timer** (mặc định `25/5` phút, tùy chỉnh, đếm chu kỳ, chuông báo êm) + **Âm thanh tập trung tổng hợp 100% bằng Web Audio API** (không file ngoài, mặc định TẮT: *Tiếng mưa nhẹ*, *White Noise*, *Lo-fi êm dịu*, thanh âm lượng, giải phóng sạch `AudioContext` khi tắt/unmount).
+- **Chế độ In / Lưu PDF ôn tập (`@media print`)**: Nút **"In / Lưu PDF ôn tập"** trên từng bài giảng (`LESSON`), module học và báo cáo chẩn đoán 4 tầng. Tự động ẩn thanh điều hướng, sidebar, particles, Focus Bar, nút bấm; ép chữ đen `#000` trên nền trắng `#fff` (bỏ nền Dark/Tet/Xmas); giữ sắc nét công thức KaTeX & sơ đồ SVG/Mermaid.
 - **Skeleton Loading & Undo Toast**: Khung xương loading đồng bộ bố cục (thay spinner toàn trang) và Toast hỗ trợ nút hành động hoàn tác (`action`).
 - **PWA (`manifest.webmanifest`, `icon.svg`, `sw.js`)**: Cài đặt như ứng dụng native, cache App Shell / `.wasm` / `.js` / `.css` và đồng bộ bài nộp nền.
-- **Chế độ Khách (Local-First)** & **Quản trị Admin (`/admin`)**: KPI hệ thống, **Cache Stats** (`hits`, `misses`, `hit_rate`), **Nạp lại dữ liệu mẫu** (`POST /api/admin/seed-demo`), CRUD/import người dùng hàng loạt, và Live Monitor Gemini API Key Pool.
+- **Chế độ Khách (Local-First)** & **Quản trị Admin (`/admin`)**: KPI hệ thống, thẻ **"Token tiết kiệm được nhờ Thư viện"** (`estimated_tokens_saved = lesson_library_usage * 1200 + lab_library_usage * 2500`, ước tính), **Cache Stats** (`hits`, `misses`, `hit_rate`), **Nạp lại dữ liệu mẫu** (`POST /api/admin/seed-demo`), CRUD/import người dùng hàng loạt, và Live Monitor Gemini API Key Pool.
 
 ---
 
@@ -42,7 +52,7 @@ flowchart LR
     U["Người dùng (Desktop / Mobile PWA)"]
     FE["Frontend SPA (React 18 + Vite)\nCtrl+K Palette / 4 Themes / Bottom Sheet\nSkeletons / Undo Toast / Optimistic UI"]
     SW["Service Worker (sw.js)\nApp Shell + WASM Cache\nBackground Sync Queue"]
-    WW["WASM Web Worker\nwasm-core (9 Rust->WASM exports)\nParse / Fuzzy Search / Compress / Timing"]
+    WW["WASM Web Worker\nwasm-core (11 Rust->WASM exports)\nParse / Fuzzy & Match / Compress / Timing"]
     IDB["IndexedDB (Local-First)\nlibrary_manifest / library_items\nsubmission_queue / question_flags"]
     LAB["Virtual Lab Iframe\n(sandbox='allow-scripts')"]
     BE["Backend API (Rust / Axum + Tokio)\nBrotli + Gzip / Rate Limit / Argon2 + JWT\nGraceful SIGTERM Shutdown"]
@@ -82,7 +92,9 @@ flowchart LR
 
 Khi khởi động với DB trống, `src/seed.rs` tự động nạp dữ liệu mẫu đúng 1 lần (không bao giờ nhân bản). Admin có thể nạp/reset lại bất kỳ lúc nào qua nút **"Nạp lại dữ liệu mẫu"** (`POST /api/admin/seed-demo`).
 
-- **10 Virtual Labs xác minh** trong `shared_library`: Vật lí (Định luật Ôm, Ném xiên, Con lắc đơn, Sóng cơ & giao thoa), Toán học (Parabol `y = ax^2 + bx + c`, Vòng tròn lượng giác), Hóa học (Tốc độ phản ứng, Chuẩn độ pH Axit–Bazơ), Tin học (Bubble/Quick Sort, Binary Search).
+- **15 học liệu xác minh** trong `shared_library`:
+  - **12 Virtual Labs (`INTERACTIVE_LAB`)**: Vật lí (Định luật Ôm, Ném xiên, Con lắc đơn, Sóng cơ & giao thoa), Toán học (Parabol `y = ax^2 + bx + c`, Vòng tròn lượng giác), Hóa học (Tốc độ phản ứng, Chuẩn độ pH Axit–Bazơ), Sinh học (Chu kỳ tế bào & Nguyên phân), Tin học (Bubble/Quick Sort, Binary Search), Tiếng Anh (Trục thời gian 6 thì cốt lõi).
+  - **3 bài giảng chuẩn (`LESSON`)**: Toán 10 (Hàm số bậc hai Parabol), Vật lí 11 (Định luật Ôm & mạch song song), Hóa học 10 (Tốc độ phản ứng) — kèm KaTeX & sơ đồ Mermaid/SVG.
 - **4 đề thi mẫu đầy đủ KaTeX + lời giải**: `TOAN11` (12 câu), `LY11PRO` (12 câu), `ENG2026` (12 câu), `TIN2026` (10 câu).
 - **38 bài nộp thực tế** (phân bố điểm tự nhiên ~4.5–10.0, thời gian & log chuyển tab thực tế để biểu đồ Histogram / Item Analysis hoạt động ngay).
 - **2 lớp học mẫu**: `11A1 — Chuyên Toán Tin` (`join_code`: **`11A1PRO`**) và `11A9 — Nâng cao Vật lí` (`join_code`: **`11A9VIP`**).
@@ -104,7 +116,7 @@ Khi khởi động với DB trống, `src/seed.rs` tự động nạp dữ liệ
 
 ```text
 metalearn-ai/
-├── wasm-core/          # Crate Rust -> WASM (9 exports, unit test 22/22)
+├── wasm-core/          # Crate Rust -> WASM (11 exports, unit test 24/24)
 │   ├── Cargo.toml
 │   └── src/
 ├── backend-rs/         # Rust Axum + Tokio + moka + Singleflight + MongoDB (rustls, không cần OpenSSL)
@@ -114,8 +126,9 @@ metalearn-ai/
 │       ├── config.rs       # Đọc env (pool size, ENABLE_DEMO_LOGIN, Gemini, JWT...)
 │       ├── cache.rs        # Multi-layer moka cache + hit/miss metrics
 │       ├── singleflight.rs # Broadcast request coalescing + RAII Drop guard
-│       ├── worker.rs       # Bounded tokio::mpsc background worker + audit ring buffer
-│       ├── seed.rs         # Idempotent auto-seed (users, classes, 4 exams, 38 submissions)
+│       ├── worker.rs       # Bounded tokio::mpsc worker (ArchiveLibraryAsset, audit ring buffer 50)
+│       ├── matching.rs     # Vietnamese diacritic folding & Reuse-First score_match (0..100)
+│       ├── seed.rs         # Idempotent auto-seed (users, classes, 4 exams, 38 submissions, 3 lessons)
 │       ├── seed_labs.rs    # 10 verified self-contained HTML5 Canvas/SVG Virtual Labs
 │       ├── db.rs / auth.rs / gemini.rs / labs.rs / extract.rs / analytics.rs
 │       └── routes/         # health, auth, admin, teacher, exams, learning, library
@@ -125,7 +138,7 @@ metalearn-ai/
 │   └── src/
 │       ├── workers/    # wasm.worker.ts (off-main-thread WASM engine)
 │       ├── lib/        # wasmClient.ts, indexedDb.ts, offlineQueue.ts, api.ts, export.ts
-│       ├── components/ # CommandPalette, VirtualLabSandbox, QrModal, Skeleton, MarkdownRichBlock...
+│       ├── components/ # CommandPalette, SettingsDrawer, SeasonalEffects, StudyFocusBar, VirtualLabSandbox, QrModal, Skeleton, MarkdownRichBlock...
 │       └── pages/      # Landing, Library, Learn, LearningPath, ExamRoom, ExamCreator, Admin...
 ├── Dockerfile          # Multi-stage build (wasm-builder -> frontend-builder -> backend-builder -> debian-slim)
 ├── render.yaml         # Render Blueprint triển khai 1-click
@@ -150,7 +163,7 @@ cp .env.example .env
 ```
 Điền `MONGODB_URI`, `GEMINI_API_KEYS` (tùy chọn), `JWT_SECRET`, `ADMIN_INIT_PASSWORD`.
 
-### Bước 2: Build Rust WebAssembly (`wasm-core` — 9 exports)
+### Bước 2: Build Rust WebAssembly (`wasm-core` — 11 exports)
 ```bash
 cd wasm-core
 cargo test
@@ -184,15 +197,17 @@ npm run dev
 | **Auth** | `POST /api/auth/register`, `POST /api/auth/login` | Public | Đăng ký (ép `STUDENT`), đăng nhập (JWT 24h) |
 | | `GET /api/auth/demo-accounts` | Public | Trả danh sách tài khoản Demo khi `ENABLE_DEMO_LOGIN=true` (ngược lại trả `[]`) |
 | | `GET /api/auth/me`, `POST /api/auth/change-password`, `POST /api/auth/sync-guest` | Auth | Thông tin user, đổi mật khẩu, đồng bộ dữ liệu IndexedDB khách |
-| **Admin** | `GET /api/admin/stats` | `ADMIN` | KPI, `total_library_labs`, `cache_stats`, `recent_events` (ring buffer 50) |
+| **Admin** | `GET /api/admin/stats` | `ADMIN` | KPI, `total_library_labs`, `total_library_usage`, `lesson_library_usage`, `lab_library_usage`, `verified_library_assets`, `hidden_library_assets`, `estimated_tokens_saved`, `cache_stats`, `recent_events` |
 | | `POST /api/admin/seed-demo` | `ADMIN` | Nạp/reset dữ liệu mẫu (`{ reset?: bool }`) và xóa cache |
 | | `GET/POST /api/admin/users`, `POST /api/admin/users/bulk`, `PATCH/DELETE /api/admin/users/:id`, `POST .../reset-password` | `ADMIN` | Quản lý & import người dùng hàng loạt |
 | | `GET/POST /api/admin/keys`, `DELETE /api/admin/keys/:id`, `POST .../test`, `POST .../reset` | `ADMIN` | Quản lý nóng Gemini API Key Pool |
-| **Thư viện Lab** | `GET /api/library/manifest` | Public | Metadata nhẹ cho IndexedDB + WASM fuzzy search (`X-Cache: HIT\|MISS`) |
-| | `GET /api/library?subject=&grade=&q=&verified=` | Public | Danh sách Virtual Labs có lọc (`X-Cache: HIT\|MISS`) |
-| | `GET /api/library/:id` | Public | Chi tiết Lab + `html_content` theo `id` hoặc `slug` (`X-Cache: HIT\|MISS`, tăng lượt dùng nền) |
+| **Thư viện Lab & Bài giảng** | `GET /api/library/manifest?include_hidden=` | Public | Metadata nhẹ cho IndexedDB + WASM fuzzy search (`X-Cache: HIT\|MISS`) |
+| | `GET /api/library?asset_type=&subject=&grade_level=&q=&verified=&sort=&include_hidden=` | Public | Danh sách học liệu có lọc & xếp hạng (`recommended` ưu tiên `is_verified`) |
+| | `GET /api/library/match?q=&asset_type=&subject=&grade_level=&limit=` | Public | Khớp Reuse-First 0-token (`high >= 80` / `medium 50–79` / `low < 50`) |
+| | `GET /api/library/:id` | Public | Chi tiết học liệu (`html_content` / `content_markdown`) theo `id` hoặc `slug` |
 | | `POST /api/library/:id/upvote`, `POST /api/library/:id/flag` | Public/Auth | Bình chọn & báo lỗi (hỗ trợ `guest_session_id` / `X-Guest-Session-Id`) |
-| | `POST /api/library`, `DELETE /api/library/:id` | `TEACHER` / `ADMIN` | Tạo mới & xóa Virtual Lab |
+| | `POST /api/library`, `PATCH /api/library/:id`, `DELETE /api/library/:id` | `TEACHER` / `ADMIN` | Tạo, sửa (sanitize HTML/SVG server-side) & xóa học liệu |
+| | `POST /api/library/:id/verify`, `POST /api/library/:id/hide` | `TEACHER` / `ADMIN` | Xác thực chuẩn kiến thức (`verified_by`) & Ẩn/Hiện học liệu |
 | **Lớp học & Ngân hàng** | `GET/POST /api/classes`, `GET/PATCH/DELETE /api/classes/:id`, `POST /api/classes/join` | Auth / `TEACHER` | Quản lý lớp & mã `join_code` |
 | | `DELETE /api/classes/:id/students/:student_id`, `POST .../reset-password` | `TEACHER` / `ADMIN` | Quản lý học sinh trong lớp (kiểm tra quyền sở hữu) |
 | | `GET/POST /api/question-bank`, `PATCH/DELETE /api/question-bank/:id` | `TEACHER` / `ADMIN` | CRUD ngân hàng câu hỏi |

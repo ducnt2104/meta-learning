@@ -404,6 +404,24 @@ pub struct LearningModule {
     #[serde(default)]
     pub virtual_lab_source: Option<String>,
     #[serde(default)]
+    pub reused_from_library: bool,
+    #[serde(default)]
+    pub library_asset_id: Option<String>,
+    #[serde(default)]
+    pub match_score: Option<f64>,
+    #[serde(default)]
+    pub badge: Option<String>,
+    #[serde(default)]
+    pub lesson_source: Option<String>,
+    #[serde(default)]
+    pub lab_reused_from_library: bool,
+    #[serde(default)]
+    pub lab_library_asset_id: Option<String>,
+    #[serde(default)]
+    pub lab_match_score: Option<f64>,
+    #[serde(default)]
+    pub lab_badge: Option<String>,
+    #[serde(default)]
     pub mini_check: Vec<MiniCheckQuestion>,
     #[serde(default)]
     pub completed: bool,
@@ -440,6 +458,8 @@ pub struct LearningPath {
     #[serde(default)]
     pub modules: Vec<LearningModule>,
     #[serde(default)]
+    pub related_library_assets: Vec<RelatedLibraryAsset>,
+    #[serde(default)]
     pub progress_percent: u32,
     #[serde(default)]
     pub source: String,
@@ -463,26 +483,61 @@ pub struct LabFlagEntry {
     pub created_at: String,
 }
 
+pub fn default_asset_type() -> String {
+    "INTERACTIVE_LAB".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelatedLibraryAsset {
+    pub id: String,
+    pub slug: String,
+    pub title: String,
+    pub asset_type: String,
+    pub subject: String,
+    pub grade_level: String,
+    pub score: f64,
+    pub tier: String,
+    pub is_verified: bool,
+    pub usage_count: u64,
+    pub upvotes: u64,
+    #[serde(default)]
+    pub badge: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SharedLabItem {
     pub id: String,
     pub slug: String,
+    #[serde(default = "default_asset_type")]
+    pub asset_type: String,
     pub title: String,
     pub subject: String,
+    #[serde(default)]
     pub grade: String,
+    #[serde(default)]
+    pub grade_level: String,
     #[serde(default)]
     pub description: String,
     #[serde(default)]
     pub keywords: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_normalized_keywords")]
+    pub normalized_keywords: Vec<String>,
     #[serde(default)]
-    pub normalized_keywords: String,
+    pub content_markdown: Option<String>,
+    #[serde(default)]
     pub html_content: String,
+    #[serde(default)]
+    pub lab_html_code: Option<String>,
     #[serde(default)]
     pub creator_id: Option<String>,
     #[serde(default)]
     pub creator_name: String,
     #[serde(default)]
     pub is_verified: bool,
+    #[serde(default)]
+    pub verified_by: Option<String>,
+    #[serde(default)]
+    pub is_hidden: bool,
     #[serde(default)]
     pub usage_count: u64,
     #[serde(default)]
@@ -503,15 +558,24 @@ pub struct SharedLabItem {
 pub struct SharedLabManifestItem {
     pub id: String,
     pub slug: String,
+    pub asset_type: String,
     pub title: String,
     pub subject: String,
     pub grade: String,
+    pub grade_level: String,
     pub description: String,
     pub keywords: Vec<String>,
-    pub normalized_keywords: String,
+    #[serde(default, deserialize_with = "deserialize_normalized_keywords")]
+    pub normalized_keywords: Vec<String>,
     pub is_verified: bool,
+    pub verified_by: Option<String>,
+    pub is_hidden: bool,
     pub usage_count: u64,
     pub upvotes: u64,
+    #[serde(default)]
+    pub upvoted: bool,
+    #[serde(default)]
+    pub can_delete: bool,
     pub flag_count: u64,
     pub creator_name: String,
     pub updated_at: String,
@@ -519,18 +583,38 @@ pub struct SharedLabManifestItem {
 
 impl From<&SharedLabItem> for SharedLabManifestItem {
     fn from(item: &SharedLabItem) -> Self {
+        let grade_level = if item.grade_level.trim().is_empty() {
+            item.grade.clone()
+        } else {
+            item.grade_level.clone()
+        };
+        let grade = if item.grade.trim().is_empty() {
+            grade_level.clone()
+        } else {
+            item.grade.clone()
+        };
         Self {
             id: item.id.clone(),
             slug: item.slug.clone(),
+            asset_type: if item.asset_type.trim().is_empty() {
+                default_asset_type()
+            } else {
+                item.asset_type.clone()
+            },
             title: item.title.clone(),
             subject: item.subject.clone(),
-            grade: item.grade.clone(),
+            grade,
+            grade_level,
             description: item.description.clone(),
             keywords: item.keywords.clone(),
             normalized_keywords: item.normalized_keywords.clone(),
             is_verified: item.is_verified,
+            verified_by: item.verified_by.clone(),
+            is_hidden: item.is_hidden,
             usage_count: item.usage_count,
             upvotes: item.upvotes,
+            upvoted: false,
+            can_delete: false,
             flag_count: item.flag_count,
             creator_name: item.creator_name.clone(),
             updated_at: item.updated_at.clone(),
@@ -569,4 +653,188 @@ pub fn default_15() -> u32 {
 
 pub fn now_iso() -> String {
     chrono::Utc::now().to_rfc3339()
+}
+
+fn split_legacy_keywords(raw: &str) -> Vec<String> {
+    raw.split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+pub fn deserialize_normalized_keywords<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct NormalizedKeywordsVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for NormalizedKeywordsVisitor {
+        type Value = Vec<String>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("an array of keyword strings, a legacy space-separated string, or null")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+            Ok(split_legacy_keywords(value))
+        }
+
+        fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+            Ok(split_legacy_keywords(&value))
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut out = Vec::new();
+            while let Some(elem) = seq.next_element::<Option<String>>()? {
+                if let Some(s) = elem {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        out.push(trimmed.to_string());
+                    }
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    deserializer.deserialize_any(NormalizedKeywordsVisitor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mongodb::bson::{doc, from_document, to_bson, Bson};
+
+    fn sample_manifest_json(kw_val: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "id": "lib-1",
+            "slug": "dinh-luat-om",
+            "asset_type": "INTERACTIVE_LAB",
+            "title": "Định luật Ôm",
+            "subject": "Vật lí",
+            "grade": "11",
+            "grade_level": "11",
+            "description": "Mô phỏng",
+            "keywords": ["ohm"],
+            "normalized_keywords": kw_val,
+            "is_verified": true,
+            "verified_by": "admin",
+            "is_hidden": false,
+            "usage_count": 10,
+            "upvotes": 5,
+            "flag_count": 0,
+            "creator_name": "MetaLearn",
+            "updated_at": "2026-01-01T00:00:00Z"
+        })
+    }
+
+    #[test]
+    fn normalized_keywords_deserializes_json_array_legacy_string_and_null() {
+        let from_arr: SharedLabManifestItem = serde_json::from_value(sample_manifest_json(
+            serde_json::json!(["dinh", "luat", "om", "  "]),
+        ))
+        .expect("array json");
+        assert_eq!(from_arr.normalized_keywords, vec!["dinh", "luat", "om"]);
+        let serialized = serde_json::to_value(&from_arr).expect("serialize");
+        assert_eq!(
+            serialized["normalized_keywords"],
+            serde_json::json!(["dinh", "luat", "om"])
+        );
+
+        let from_str: SharedLabManifestItem = serde_json::from_value(sample_manifest_json(
+            serde_json::json!("dinh luat om  mach dien"),
+        ))
+        .expect("legacy string json");
+        assert_eq!(
+            from_str.normalized_keywords,
+            vec!["dinh", "luat", "om", "mach", "dien"]
+        );
+
+        let from_null: SharedLabManifestItem =
+            serde_json::from_value(sample_manifest_json(serde_json::Value::Null))
+                .expect("null json");
+        assert!(from_null.normalized_keywords.is_empty());
+
+        let mut missing = sample_manifest_json(serde_json::Value::Null);
+        missing.as_object_mut().unwrap().remove("normalized_keywords");
+        let from_missing: SharedLabManifestItem =
+            serde_json::from_value(missing).expect("missing json");
+        assert!(from_missing.normalized_keywords.is_empty());
+    }
+
+    #[test]
+    fn normalized_keywords_deserializes_bson_array_and_legacy_string() {
+        let base_doc = |kw: Bson| {
+            doc! {
+                "id": "lab-1",
+                "slug": "parabol",
+                "asset_type": "INTERACTIVE_LAB",
+                "title": "Parabol",
+                "subject": "Toán học",
+                "grade": "10",
+                "grade_level": "10",
+                "description": "Đồ thị",
+                "keywords": ["parabol"],
+                "normalized_keywords": kw,
+            }
+        };
+
+        let item_arr: SharedLabItem = from_document(base_doc(Bson::Array(vec![
+            Bson::String("parabol".to_string()),
+            Bson::String("ham so bac hai".to_string()),
+            Bson::Null,
+        ])))
+        .expect("bson array");
+        assert_eq!(item_arr.normalized_keywords, vec!["parabol", "ham so bac hai"]);
+        assert!(matches!(
+            to_bson(&item_arr.normalized_keywords).expect("to_bson"),
+            Bson::Array(_)
+        ));
+
+        let item_str: SharedLabItem =
+            from_document(base_doc(Bson::String("toan 10 parabol delta".to_string())))
+                .expect("bson legacy string");
+        assert_eq!(
+            item_str.normalized_keywords,
+            vec!["toan", "10", "parabol", "delta"]
+        );
+
+        let item_null: SharedLabItem = from_document(base_doc(Bson::Null)).expect("bson null");
+        assert!(item_null.normalized_keywords.is_empty());
+
+        let manifest_str: SharedLabManifestItem = from_document(doc! {
+            "id": "lab-1",
+            "slug": "parabol",
+            "asset_type": "INTERACTIVE_LAB",
+            "title": "Parabol",
+            "subject": "Toán học",
+            "grade": "10",
+            "grade_level": "10",
+            "description": "Đồ thị",
+            "keywords": ["parabol"],
+            "normalized_keywords": "parabol bac 2",
+            "is_verified": true,
+            "verified_by": "admin",
+            "is_hidden": false,
+            "usage_count": 1_i64,
+            "upvotes": 2_i64,
+            "flag_count": 0_i64,
+            "creator_name": "MetaLearn",
+            "updated_at": "2026-01-01T00:00:00Z"
+        })
+        .expect("manifest bson legacy string");
+        assert_eq!(manifest_str.normalized_keywords, vec!["parabol", "bac", "2"]);
+    }
 }
