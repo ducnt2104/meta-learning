@@ -4,6 +4,91 @@ export type CognitiveLevel = 'REMEMBER' | 'UNDERSTAND' | 'APPLY' | 'HIGH_APPLY';
 export type Visibility = 'PRIVATE' | 'LINK_ONLY' | 'CLASS_ASSIGNED' | 'PUBLIC_COMMUNITY';
 export type ReviewPolicy = 'IMMEDIATE_FULL' | 'SCORE_ONLY' | 'AFTER_DEADLINE' | 'DISABLED';
 export type LeaderboardMode = 'BEST_ATTEMPT' | 'FIRST_ATTEMPT' | 'LATEST_ATTEMPT';
+export type LeaderboardCriterion = 'highest' | 'first' | 'latest';
+export type LeaderboardTieBreaker = 'duration_asc' | 'submitted_asc';
+export type SubExamMode = 'total' | 'by_group';
+export type ShuffleGroupsMode = 'none' | 'all' | 'by_set';
+
+export interface LeaderboardConfig {
+  enabled: boolean;
+  priority_order: LeaderboardCriterion[];
+  tie_breaker: LeaderboardTieBreaker;
+}
+
+export const DEFAULT_PRIORITY_ORDER: LeaderboardCriterion[] = ['highest', 'first', 'latest'];
+
+export const DEFAULT_LEADERBOARD_CONFIG: LeaderboardConfig = {
+  enabled: true,
+  priority_order: ['highest', 'first', 'latest'],
+  tie_breaker: 'duration_asc',
+};
+
+export function normalizePriorityOrder(raw?: LeaderboardCriterion[]): LeaderboardCriterion[] {
+  const out: LeaderboardCriterion[] = [];
+  for (const c of raw || []) {
+    if ((c === 'highest' || c === 'first' || c === 'latest') && !out.includes(c)) {
+      out.push(c);
+    }
+  }
+  for (const c of DEFAULT_PRIORITY_ORDER) {
+    if (!out.includes(c)) out.push(c);
+  }
+  return out;
+}
+
+export function legacyModeToLeaderboardConfig(
+  mode?: LeaderboardMode,
+  enabled = true
+): LeaderboardConfig {
+  const map: Record<LeaderboardMode, LeaderboardCriterion> = {
+    BEST_ATTEMPT: 'highest',
+    FIRST_ATTEMPT: 'first',
+    LATEST_ATTEMPT: 'latest',
+  };
+  const primary = mode ? map[mode] || 'highest' : 'highest';
+  return {
+    enabled,
+    priority_order: normalizePriorityOrder([primary]),
+    tie_breaker: 'duration_asc',
+  };
+}
+
+export function criterionToLegacyMode(c: LeaderboardCriterion): LeaderboardMode {
+  if (c === 'first') return 'FIRST_ATTEMPT';
+  if (c === 'latest') return 'LATEST_ATTEMPT';
+  return 'BEST_ATTEMPT';
+}
+
+export interface GroupCountRule {
+  group_id: ExamSection;
+  count: number;
+}
+
+export interface SubExamConfig {
+  enabled: boolean;
+  mode: SubExamMode;
+  question_count: number;
+  group_counts: GroupCountRule[];
+  total_score: number;
+  fixed_questions: boolean;
+  fixed_question_ids: string[];
+  shuffle_groups: ShuffleGroupsMode;
+  hide_group_titles: boolean;
+  restart_numbering_per_part: boolean;
+}
+
+export const DEFAULT_SUB_EXAM_CONFIG: SubExamConfig = {
+  enabled: false,
+  mode: 'total',
+  question_count: 0,
+  group_counts: [],
+  total_score: 10,
+  fixed_questions: false,
+  fixed_question_ids: [],
+  shuffle_groups: 'none',
+  hide_group_titles: false,
+  restart_numbering_per_part: false,
+};
 export type ExamMode = 'EXAM' | 'PRACTICE';
 export type GradingStatus = 'PENDING_AI' | 'GRADING_AI' | 'GRADED' | 'PENDING_MANUAL_REVIEW' | 'FAILED_AI';
 export type GradedBy = 'AUTO' | 'AI' | 'TEACHER' | 'HYBRID';
@@ -143,10 +228,26 @@ export interface AzotaLeaderboardEntry {
   status: GradingStatus;
   sub_exam_code?: string | null;
   is_viewer: boolean;
+  highest_score: number;
+  highest_score_centi: number;
+  highest_duration_seconds: number;
+  highest_submitted_at: string;
+  first_score: number;
+  first_score_centi: number;
+  first_duration_seconds: number;
+  first_submitted_at: string;
+  latest_score: number;
+  latest_score_centi: number;
+  latest_duration_seconds: number;
+  latest_submitted_at: string;
+  attempt_count: number;
 }
 
 export interface AzotaLeaderboardResponse {
   mode: LeaderboardMode;
+  enabled: boolean;
+  priority_order: LeaderboardCriterion[];
+  tie_breaker: LeaderboardTieBreaker;
   total_participants: number;
   viewer_rank?: number | null;
   entries: AzotaLeaderboardEntry[];
@@ -296,6 +397,23 @@ export const LEADERBOARD_MODE_LABELS: Record<LeaderboardMode, string> = {
   BEST_ATTEMPT: 'Lượt điểm cao nhất',
   FIRST_ATTEMPT: 'Lượt đầu tiên',
   LATEST_ATTEMPT: 'Lượt gần nhất',
+};
+
+export const LEADERBOARD_CRITERION_LABELS: Record<LeaderboardCriterion, string> = {
+  highest: 'Cao nhất',
+  first: 'Đầu tiên',
+  latest: 'Gần nhất',
+};
+
+export const LEADERBOARD_TIE_BREAKER_LABELS: Record<LeaderboardTieBreaker, string> = {
+  duration_asc: 'Thời gian làm ngắn hơn',
+  submitted_asc: 'Nộp bài sớm hơn',
+};
+
+export const SHUFFLE_GROUPS_LABELS: Record<ShuffleGroupsMode, string> = {
+  none: 'Không đảo',
+  all: 'Đảo tất cả các nhóm',
+  by_set: 'Đảo theo bộ nhóm',
 };
 
 export function formatCenti(centi: number | null | undefined): string {

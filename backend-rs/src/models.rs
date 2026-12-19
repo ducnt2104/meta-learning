@@ -401,6 +401,12 @@ pub struct Exam {
     pub leaderboard_mode: LeaderboardMode,
     #[serde(default = "default_true")]
     pub leaderboard_public: bool,
+    /// v2.6 Azota 3-metric priority leaderboard config (optional for legacy Mongo docs).
+    #[serde(default)]
+    pub leaderboard_config: Option<LeaderboardConfig>,
+    /// v2.6 Azota random sub-exam & group shuffle config (optional for legacy Mongo docs).
+    #[serde(default)]
+    pub sub_exam_config: Option<SubExamConfig>,
     /// NEVER serialized into any JSON API response!
     #[serde(default, skip_serializing)]
     pub access_password_hash: Option<String>,
@@ -424,6 +430,19 @@ pub struct Exam {
     pub dynamic_matrix_enabled: bool,
     pub created_at: String,
     pub updated_at: String,
+}
+
+impl Exam {
+    pub fn effective_leaderboard_config(&self) -> LeaderboardConfig {
+        match self.leaderboard_config.clone() {
+            Some(cfg) => cfg.normalized(),
+            None => LeaderboardConfig::from_legacy(self.leaderboard_mode, self.leaderboard_public),
+        }
+    }
+
+    pub fn effective_sub_exam_config(&self) -> SubExamConfig {
+        self.sub_exam_config.clone().unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -612,6 +631,12 @@ pub struct Submission {
     pub sub_exam_code: Option<String>,
     #[serde(default)]
     pub snapshot_id: Option<String>,
+    /// v2.6 snapshot of exact question IDs the student received (immutable after submit).
+    #[serde(default)]
+    pub question_ids: Vec<String>,
+    /// v2.6 snapshot of total possible score at submission time (e.g., 10.0).
+    #[serde(default)]
+    pub total_score_snapshot: Option<f64>,
     #[serde(default)]
     pub section_scores: Vec<SectionScoreSummary>,
     #[serde(default)]
