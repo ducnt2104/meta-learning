@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 pub use crate::models_v2::*;
+pub use crate::models_v25::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
@@ -118,6 +119,17 @@ pub struct Classroom {
     pub join_code: String,
     #[serde(default)]
     pub student_ids: Vec<String>,
+    // Classroom LMS v2.5 (defaulted for 100% backward compatibility)
+    #[serde(default)]
+    pub school_year: String,
+    #[serde(default)]
+    pub join_mode: ClassJoinMode,
+    #[serde(default)]
+    pub co_teacher_ids: Vec<String>,
+    #[serde(default)]
+    pub pending_student_ids: Vec<String>,
+    #[serde(default)]
+    pub banned_student_ids: Vec<String>,
     pub created_at: String,
     pub updated_at: String,
 }

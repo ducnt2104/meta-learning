@@ -15,7 +15,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 mongodb = { version = "3.2", default-features = false, features = ["rustls-tls", "dns-resolver", "compat-3-0-0"] }
 futures-util = "0.3"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart", "stream"] }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["cors", "fs", "compression-gzip", "compression-br", "trace"] }
 moka = { version = "0.12", features = ["future"] }

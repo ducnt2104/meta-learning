@@ -22,6 +22,7 @@ pub struct AppCache {
     pub shared_library_item: Cache<String, SharedLabItem>,
     pub shared_library_all_items: Cache<String, Vec<SharedLabItem>>,
     pub ai_cache: Cache<String, (String, String)>,
+    pub ai_diagnostic_cache: Cache<String, String>,
     hits: AtomicU64,
     misses: AtomicU64,
 }
@@ -60,6 +61,10 @@ impl AppCache {
             ai_cache: Cache::builder()
                 .max_capacity(200)
                 .time_to_live(Duration::from_secs(900))
+                .build(),
+            ai_diagnostic_cache: Cache::builder()
+                .max_capacity(300)
+                .time_to_live(Duration::from_secs(3600))
                 .build(),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -117,6 +122,7 @@ impl AppCache {
         self.shared_library_item.invalidate_all();
         self.shared_library_all_items.invalidate_all();
         self.ai_cache.invalidate_all();
+        self.ai_diagnostic_cache.invalidate_all();
     }
 }
 

@@ -390,6 +390,119 @@ async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
         ])
         .await?;
 
+    // ai_content_cache (v2.5 TTL 14 days for fast repeated diagnostics & roadmaps)
+    let ai_cache_col = db.collection::<mongodb::bson::Document>("ai_content_cache");
+    ai_cache_col
+        .create_indexes([
+            IndexModel::builder()
+                .keys(doc! { "cache_key": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "created_at": 1 })
+                .options(
+                    IndexOptions::builder()
+                        .expire_after(Duration::from_secs(14 * 86_400))
+                        .build(),
+                )
+                .build(),
+        ])
+        .await?;
+
+    // focus_sessions (Deep Focus Pomodoro history)
+    let focus_col = db.collection::<mongodb::bson::Document>("focus_sessions");
+    focus_col
+        .create_indexes([
+            IndexModel::builder()
+                .keys(doc! { "id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "user_id": 1, "started_at": -1 })
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "guest_session_id": 1, "started_at": -1 })
+                .build(),
+        ])
+        .await?;
+
+    // notifications (In-app notification center)
+    let notif_col = db.collection::<mongodb::bson::Document>("notifications");
+    notif_col
+        .create_indexes([
+            IndexModel::builder()
+                .keys(doc! { "id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "user_id": 1, "is_read": 1, "created_at": -1 })
+                .build(),
+        ])
+        .await?;
+
+    // class_posts (LMS announcements / directives / materials)
+    let posts_col = db.collection::<mongodb::bson::Document>("class_posts");
+    posts_col
+        .create_indexes([
+            IndexModel::builder()
+                .keys(doc! { "id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "class_id": 1, "is_pinned": -1, "created_at": -1 })
+                .build(),
+        ])
+        .await?;
+
+    // class_assignments & class_submissions
+    let asg_col = db.collection::<mongodb::bson::Document>("class_assignments");
+    asg_col
+        .create_indexes([
+            IndexModel::builder()
+                .keys(doc! { "id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "class_id": 1, "due_at": 1 })
+                .build(),
+        ])
+        .await?;
+
+    let csub_col = db.collection::<mongodb::bson::Document>("class_submissions");
+    csub_col
+        .create_indexes([
+            IndexModel::builder()
+                .keys(doc! { "id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "assignment_id": 1, "student_id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "class_id": 1, "student_id": 1 })
+                .build(),
+        ])
+        .await?;
+
+    // sm2_reviews (Spaced repetition queue)
+    let sm2_col = db.collection::<mongodb::bson::Document>("sm2_reviews");
+    sm2_col
+        .create_indexes([
+            IndexModel::builder()
+                .keys(doc! { "id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "user_id": 1, "concept": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "user_id": 1, "next_review_at_ms": 1 })
+                .build(),
+        ])
+        .await?;
+
     Ok(())
 }
 
