@@ -1,3 +1,25 @@
+export * from './v2';
+import type {
+  AntiCheatConfig,
+  BreakdownEntry,
+  CheatLogEntry,
+  CognitiveLevel,
+  EssayGradingResult,
+  ExamMode,
+  ExamSection,
+  GradingStatus,
+  GradedBy,
+  InteractiveGraphSpec,
+  LeaderboardMode,
+  QuestionType,
+  ReviewPolicy,
+  RubricCriterion,
+  ScoringRule,
+  SectionScoreSummary,
+  TrueFalseSubItem,
+  Visibility,
+} from './v2';
+
 export type UserRole = 'ADMIN' | 'TEACHER' | 'STUDENT';
 export type Difficulty = 'easy' | 'medium' | 'hard';
 export type KeyStatus = 'HEALTHY' | 'COOLDOWN' | 'DEAD';
@@ -101,20 +123,52 @@ export interface Question {
   explanation?: string;
   topic_tag?: string;
   difficulty?: Difficulty;
-  image_url?: string;
+  image_url?: string | null;
   distractor_misconceptions?: Record<string, string>;
   subject?: string;
+  // Exam Engine v2 fields
+  question_type?: QuestionType;
+  section?: ExamSection;
+  points_centi?: number | null;
+  scoring_rule?: ScoringRule | null;
+  pinned_option_indices?: number[];
+  true_false_items?: TrueFalseSubItem[];
+  sub_item_order?: number[];
+  accepted_answers?: string[];
+  numeric_tolerance?: number | null;
+  unit?: string | null;
+  sample_answer?: string | null;
+  rubric_criteria?: RubricCriterion[];
+  rounding_step_centi?: number | null;
+  allow_essay_images?: boolean;
+  cognitive_level?: CognitiveLevel;
+  chapter?: string;
+  tags?: string[];
+  hint?: string;
+  mermaid_diagram?: string | null;
+  interactive_graph?: InteractiveGraphSpec | null;
 }
 
 export interface ExamSettings {
   duration_minutes: number;
   shuffle_questions: boolean;
   shuffle_options: boolean;
+  shuffle_true_false_items?: boolean;
   show_result_immediately: boolean;
   require_login: boolean;
   require_class_name: boolean;
-  max_attempts: number;
+  max_attempts: number; // 0 = unlimited
   anti_cheat_enabled?: boolean;
+  visibility?: Visibility;
+  exam_mode?: ExamMode;
+  review_policy?: ReviewPolicy;
+  leaderboard_mode?: LeaderboardMode;
+  leaderboard_public?: boolean;
+  access_password?: string;
+  available_from?: string;
+  available_to?: string;
+  anti_cheat_config?: AntiCheatConfig;
+  scoring_rule?: ScoringRule;
 }
 
 export interface Exam {
@@ -131,6 +185,7 @@ export interface Exam {
   duration_minutes?: number;
   shuffle_questions?: boolean;
   shuffle_options?: boolean;
+  shuffle_true_false_items?: boolean;
   require_login?: boolean;
   show_result_immediately?: boolean;
   ask_class_name?: boolean;
@@ -140,6 +195,20 @@ export interface Exam {
   question_count?: number;
   submission_count?: number;
   is_published?: boolean;
+  schema_version?: number;
+  visibility?: Visibility;
+  exam_mode?: ExamMode;
+  review_policy?: ReviewPolicy;
+  leaderboard_mode?: LeaderboardMode;
+  leaderboard_public?: boolean;
+  available_from?: string | null;
+  available_to?: string | null;
+  anti_cheat_config?: AntiCheatConfig;
+  scoring_rule?: ScoringRule;
+  matrix_id?: string | null;
+  parent_exam_id?: string | null;
+  sub_exam_code?: string | null;
+  dynamic_matrix_enabled?: boolean;
   created_at?: string;
   updated_at?: string;
 }
@@ -154,6 +223,7 @@ export interface PublicExamResponse {
   duration_minutes?: number;
   shuffle_questions?: boolean;
   shuffle_options?: boolean;
+  shuffle_true_false_items?: boolean;
   require_login?: boolean;
   show_result_immediately?: boolean;
   ask_class_name?: boolean;
@@ -162,6 +232,20 @@ export interface PublicExamResponse {
   settings?: ExamSettings;
   question_count: number;
   questions?: Question[];
+  schema_version?: number;
+  visibility?: Visibility;
+  exam_mode?: ExamMode;
+  review_policy?: ReviewPolicy;
+  leaderboard_mode?: LeaderboardMode;
+  leaderboard_public?: boolean;
+  has_password?: boolean;
+  available_from?: string | null;
+  available_to?: string | null;
+  server_time_ms?: number;
+  anti_cheat_config?: AntiCheatConfig;
+  scoring_rule?: ScoringRule;
+  dynamic_matrix_enabled?: boolean;
+  creator_name?: string;
 }
 
 export interface ExamStartResponse {
@@ -174,6 +258,10 @@ export interface ExamStartResponse {
   server_time_ms: number;
   duration_minutes: number;
   show_result_immediately?: boolean;
+  exam_mode?: ExamMode;
+  review_policy?: ReviewPolicy;
+  sub_exam_code?: string | null;
+  anti_cheat_config?: AntiCheatConfig;
   questions: Question[];
   question_order?: string[];
   option_orders?: Record<string, number[]>;
@@ -181,7 +269,11 @@ export interface ExamStartResponse {
 
 export interface ExamAnswerInput {
   question_id: string;
-  selected_index: number | null;
+  selected_index?: number | null;
+  tf_answers?: Record<string, boolean> | null;
+  short_answer?: string | null;
+  essay_text?: string | null;
+  essay_media_ids?: string[];
   time_spent_ms?: number;
 }
 
@@ -193,6 +285,25 @@ export interface SubmissionDetail {
   correct_index: number | null;
   is_correct: boolean;
   explanation?: string;
+  question_type?: QuestionType;
+  section?: ExamSection;
+  cognitive_level?: CognitiveLevel;
+  topic_tag?: string;
+  awarded_points_centi?: number;
+  max_points_centi?: number;
+  tf_answers?: Record<string, boolean> | null;
+  tf_correct_map?: Record<string, boolean> | null;
+  tf_correct_count?: number | null;
+  true_false_items?: TrueFalseSubItem[];
+  short_answer?: string | null;
+  accepted_answers?: string[];
+  essay_text?: string | null;
+  essay_media_ids?: string[];
+  sample_answer?: string | null;
+  essay_grading?: EssayGradingResult | null;
+  image_url?: string | null;
+  mermaid_diagram?: string | null;
+  interactive_graph?: InteractiveGraphSpec | null;
 }
 
 export interface SubmissionResult {
@@ -205,12 +316,24 @@ export interface SubmissionResult {
   student_name: string;
   class_name?: string;
   score: number | null;
+  total_score_centi?: number | null;
+  max_score_centi?: number | null;
   correct_count?: number | null;
   total_questions: number;
   time_spent_seconds: number;
+  duration_ms?: number;
   tab_switch_count: number;
   show_result_immediately?: boolean;
+  review_policy?: ReviewPolicy;
+  review_access?: 'FULL' | 'SCORE_ONLY' | 'DISABLED' | string;
+  review_available_at?: string | null;
+  status?: GradingStatus;
+  graded_by?: GradedBy;
+  message?: string;
+  section_scores?: SectionScoreSummary[];
+  question_results?: SubmissionDetail[];
   details?: SubmissionDetail[];
+  cheat_logs?: CheatLogEntry[];
   submitted_at?: string;
   created_at?: string;
 }
@@ -246,6 +369,7 @@ export interface ExamAnalytics {
   title?: string;
   exam_title?: string;
   share_code?: string;
+  leaderboard_mode?: LeaderboardMode;
   total_submissions: number;
   mean: number;
   median: number;
@@ -254,6 +378,9 @@ export interface ExamAnalytics {
   histogram: HistogramBin[];
   item_analysis: ItemAnalysisEntry[];
   leaderboard: LeaderboardEntry[];
+  cognitive_breakdown?: BreakdownEntry[];
+  topic_breakdown?: BreakdownEntry[];
+  cheat_logs?: CheatLogEntry[];
   submissions?: SubmissionResult[];
 }
 
@@ -415,6 +542,10 @@ export interface ExamDraft {
   student_name?: string;
   class_name?: string;
   answers: Record<string, number>;
+  tf_answers?: Record<string, Record<string, boolean>>;
+  short_answers?: Record<string, string>;
+  essay_texts?: Record<string, string>;
+  essay_media?: Record<string, Array<{ id: string; url: string; file_name?: string }>>;
   question_timings?: Record<string, number>;
   tab_switch_count: number;
   updated_at: number;

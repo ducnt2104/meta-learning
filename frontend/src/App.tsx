@@ -17,6 +17,8 @@ import { ExamAnalyticsPage } from '@/pages/ExamAnalyticsPage';
 import { AdminDashboardPage } from '@/pages/AdminDashboardPage';
 import { NotFoundPage } from '@/pages/NotFoundPage';
 import { LibraryPage } from '@/pages/LibraryPage';
+import { QuestionBankPage } from '@/pages/QuestionBankPage';
+import { MistakeNotebookPage } from '@/pages/MistakeNotebookPage';
 
 export function App() {
   return (
@@ -46,7 +48,23 @@ export function App() {
                 }
               />
 
-              {/* Teacher & Admin Azota-Plus */}
+              {/* Student & Teacher Exam Engine v2 (strict ownership enforced in Backend) */}
+              <Route
+                path="/banks"
+                element={
+                  <ProtectedRoute>
+                    <QuestionBankPage />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/mistakes"
+                element={
+                  <ProtectedRoute>
+                    <MistakeNotebookPage />
+                  </ProtectedRoute>
+                }
+              />
               <Route
                 path="/teacher"
                 element={
@@ -58,7 +76,7 @@ export function App() {
               <Route
                 path="/exams/new"
                 element={
-                  <ProtectedRoute roles={['TEACHER', 'ADMIN']}>
+                  <ProtectedRoute>
                     <ExamCreatorPage />
                   </ProtectedRoute>
                 }
@@ -66,7 +84,7 @@ export function App() {
               <Route
                 path="/exams/:id/edit"
                 element={
-                  <ProtectedRoute roles={['TEACHER', 'ADMIN']}>
+                  <ProtectedRoute>
                     <ExamCreatorPage />
                   </ProtectedRoute>
                 }
@@ -74,7 +92,7 @@ export function App() {
               <Route
                 path="/exams/:id/analytics"
                 element={
-                  <ProtectedRoute roles={['TEACHER', 'ADMIN']}>
+                  <ProtectedRoute>
                     <ExamAnalyticsPage />
                   </ProtectedRoute>
                 }

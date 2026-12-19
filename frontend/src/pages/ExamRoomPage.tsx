@@ -1,24 +1,32 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import {
   AlertTriangle,
+  ArrowLeft,
   Bookmark,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   Clock,
+  ImagePlus,
+  Lightbulb,
+  Lock,
   Maximize2,
+  PenTool,
+  Save,
   Send,
   ShieldAlert,
+  Sigma,
   Sparkles,
+  Trash2,
   WifiOff,
   XCircle,
-  ArrowLeft,
-  Save,
-  Timer,
 } from 'lucide-react';
 import { Layout } from '@/components/Layout';
 import { MathText } from '@/components/MathText';
+import { RichQuestionContent } from '@/components/RichQuestionContent';
+import { A50AnswerSheet, isQuestionAnswered } from '@/components/A50AnswerSheet';
+import { LeaderboardPanel } from '@/components/LeaderboardPanel';
 import { EmptyState, LoadingSpinner } from '@/components/EmptyState';
 import { ConfirmModal } from '@/components/ConfirmModal';
 import { useAuth } from '@/contexts/AuthContext';
@@ -34,17 +42,57 @@ import {
   setQuestionFlag,
 } from '@/lib/indexedDb';
 import { enqueueOfflineSubmission } from '@/lib/offlineQueue';
-import { analyzeTimingLocal } from '@/lib/wasm';
 import { formatDurationSeconds, formatScore, optionLetter } from '@/lib/format';
 import type {
   ExamStartResponse,
   PublicExamResponse,
   Question,
   SubmissionResult,
-  TimingAnalysisResult,
 } from '@/types';
+import type { AttemptAnswerState, ExamSection } from '@/types/v2';
+import { formatCenti, SECTION_LABELS } from '@/types/v2';
+
+const LazyMathLive = React.lazy(() => import('@/components/MathLiveInput'));
+const LazyScratchpad = React.lazy(() => import('@/components/ScratchpadCanvas'));
 
 type RoomPhase = 'lobby' | 'taking' | 'submitted';
+
+interface PracticeFeedback {
+  is_correct: boolean;
+  awarded_points_centi: number;
+  max_points_centi: number;
+  hint?: string;
+  explanation?: string;
+}
+
+const EMPTY_ANSWERS: AttemptAnswerState = {
+  mcq: {},
+  tf: {},
+  short: {},
+  essayText: {},
+  essayMedia: {},
+};
+
+function buildAnswerPayload(state: AttemptAnswerState, questions: Question[]) {
+  return questions.map((q) => {
+    const qt = q.question_type || 'MCQ_SINGLE';
+    if (qt === 'MCQ_SINGLE') {
+      return { question_id: q.id, selected_index: state.mcq[q.id] ?? null };
+    }
+    if (qt === 'TRUE_FALSE_GROUP') {
+      return { question_id: q.id, selected_index: null, tf_answers: state.tf[q.id] || {} };
+    }
+    if (qt === 'SHORT_ANSWER') {
+      return { question_id: q.id, selected_index: null, short_answer: state.short[q.id] || '' };
+    }
+    return {
+      question_id: q.id,
+      selected_index: null,
+      essay_text: state.essayText[q.id] || '',
+      essay_media_ids: (state.essayMedia[q.id] || []).map((m) => m.id),
+    };
+  });
+}
 
 export function ExamRoomPage() {
   const { shareCode = '' } = useParams<{ shareCode: string }>();
@@ -57,17 +105,20 @@ export function ExamRoomPage() {
   const [exam, setExam] = useState<PublicExamResponse | null>(null);
   const [loadError, setLoadError] = useState('');
 
-  // Lobby inputs
+  // Lobby state
   const [studentName, setStudentName] = useState('');
   const [className, setClassName] = useState('');
+  const [passwordInput, setPasswordInput] = useState('');
+  const [roomToken, setRoomToken] = useState<string | null>(null);
+  const [openCountdownSec, setOpenCountdownSec] = useState<number>(0);
   const [starting, setStarting] = useState(false);
 
-  // Active exam state
-  const [attemptId, setAttemptId] = useState<string>('');
+  // Active attempt state
+  const [attemptId, setAttemptId] = useState('');
+  const [subExamCode, setSubExamCode] = useState<string | null>(null);
+  const [examMode, setExamMode] = useState<'EXAM' | 'PRACTICE'>('EXAM');
   const [questions, setQuestions] = useState<Question[]>([]);
-  const [optionOrders, setOptionOrders] = useState<Record<string, number[]>>({});
-  // Answers map stores ORIGINAL option index keyed by question_id
-  const [answers, setAnswers] = useState<Record<string, number>>({});
+  const [answerState, setAnswerState] = useState<AttemptAnswerState>(EMPTY_ANSWERS);
   const [timingsMs, setTimingsMs] = useState<Record<string, number>>({});
   const [tabSwitches, setTabSwitches] = useState(0);
   const [antiCheatWarning, setAntiCheatWarning] = useState<string | null>(null);
@@ -76,37 +127,29 @@ export function ExamRoomPage() {
   const [lastSavedAt, setLastSavedAt] = useState<number | null>(null);
   const [confirmSubmitOpen, setConfirmSubmitOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const autoSubmitRef = useRef(false);
-  const startedAtClientRef = useRef<number>(Date.now());
-  const qFocusedAtRef = useRef<{ id: string; t: number } | null>(null);
-
-  // Result state & mobile bottom sheet & optimistic flags
-  const [result, setResult] = useState<SubmissionResult | null>(null);
-  const [queuedOfflineMeta, setQueuedOfflineMeta] = useState<{ origBytes: number; compBytes: number } | null>(null);
-  const [timingSummary, setTimingSummary] = useState<TimingAnalysisResult | null>(null);
+  const [scratchpadOpen, setScratchpadOpen] = useState(false);
+  const [mathPadOpen, setMathPadOpen] = useState<Record<string, boolean>>({});
+  const [uploadingEssayImg, setUploadingEssayImg] = useState<string | null>(null);
+  const [practiceFeedback, setPracticeFeedback] = useState<Record<string, PracticeFeedback>>({});
   const [flaggedMap, setFlaggedMap] = useState<Record<string, boolean>>({});
   const [focusedIdx, setFocusedIdx] = useState(0);
   const [sheetOpen, setSheetOpen] = useState(false);
-  const sheetStartYRef = useRef<number | null>(null);
+  const autoSubmitRef = useRef(false);
+  const startedAtClientRef = useRef<number>(Date.now());
+  const autosaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Result state
+  const [result, setResult] = useState<SubmissionResult | null>(null);
+  const [queuedOfflineMeta, setQueuedOfflineMeta] = useState<{ origBytes: number; compBytes: number } | null>(null);
   const [aiExplanations, setAiExplanations] = useState<Record<string, string>>({});
   const [explainingId, setExplainingId] = useState<string | null>(null);
+
+  const draftKey = attemptId ? `${normalizedCode}:${attemptId}` : normalizedCode;
 
   useEffect(() => {
     if (!normalizedCode) return;
     getQuestionFlags(normalizedCode).then(setFlaggedMap).catch(() => {});
   }, [normalizedCode]);
-
-  const toggleFlag = useCallback(
-    (qId: string) => {
-      const prev = Boolean(flaggedMap[qId]);
-      const next = !prev;
-      setFlaggedMap((m) => ({ ...m, [qId]: next }));
-      setQuestionFlag(normalizedCode, qId, next).catch(() => {
-        setFlaggedMap((m) => ({ ...m, [qId]: prev }));
-      });
-    },
-    [flaggedMap, normalizedCode]
-  );
 
   useEffect(() => {
     if (user?.full_name && !studentName) {
@@ -124,17 +167,55 @@ export function ExamRoomPage() {
         const res = await api.get<PublicExamResponse>(`/api/public/exams/${normalizedCode}`);
         if (!active) return;
         setExam(res);
-        const draft = await loadExamDraft(normalizedCode);
-        if (draft && draft.student_name && !studentName) {
-          setStudentName(draft.student_name);
-        }
-        if (draft && draft.class_name) {
-          setClassName(draft.class_name);
+        setExamMode(res.exam_mode || 'EXAM');
+
+        // Resume active server attempt across F5 / device reload if stored locally
+        const savedAttemptId = sessionStorage.getItem(`ml_active_attempt_${normalizedCode}`);
+        if (savedAttemptId) {
+          try {
+            const resumed = await api.get<ExamStartResponse & { draft_answers?: Array<{ question_id: string; selected_index?: number | null; tf_answers?: Record<string, boolean>; short_answer?: string; essay_text?: string; essay_media_ids?: string[] }>; cheat_violation_count?: number }>(
+              `/api/attempts/${savedAttemptId}/resume`
+            );
+            if (!active) return;
+            const deltaMs = resumed.expires_at_ms - resumed.server_time_ms;
+            if (deltaMs > 0) {
+              setAttemptId(resumed.attempt_id);
+              setSubExamCode(resumed.sub_exam_code || null);
+              setExamMode(resumed.exam_mode || 'EXAM');
+              setQuestions(resumed.questions || []);
+              setExpiresAtClientMs(Date.now() + deltaMs);
+              setRemainingSec(Math.ceil(deltaMs / 1000));
+              setTabSwitches(resumed.cheat_violation_count || 0);
+              const restored: AttemptAnswerState = { mcq: {}, tf: {}, short: {}, essayText: {}, essayMedia: {} };
+              for (const d of resumed.draft_answers || []) {
+                if (typeof d.selected_index === 'number') restored.mcq[d.question_id] = d.selected_index;
+                if (d.tf_answers) restored.tf[d.question_id] = d.tf_answers;
+                if (d.short_answer) restored.short[d.question_id] = d.short_answer;
+                if (d.essay_text) restored.essayText[d.question_id] = d.essay_text;
+                if (d.essay_media_ids?.length) {
+                  restored.essayMedia[d.question_id] = d.essay_media_ids.map((id) => ({ id, url: `/api/media/${id}` }));
+                }
+              }
+              const resumedDraftAt = (resumed as { draft_updated_at_ms?: number | null }).draft_updated_at_ms ?? 0;
+              const localDraft = await loadExamDraft(`${normalizedCode}:${resumed.attempt_id}`);
+              if (localDraft && localDraft.updated_at > resumedDraftAt) {
+                restored.mcq = { ...restored.mcq, ...(localDraft.answers || {}) };
+                restored.tf = { ...restored.tf, ...(localDraft.tf_answers || {}) };
+                restored.short = { ...restored.short, ...(localDraft.short_answers || {}) };
+                restored.essayText = { ...restored.essayText, ...(localDraft.essay_texts || {}) };
+                restored.essayMedia = { ...restored.essayMedia, ...(localDraft.essay_media || {}) };
+              }
+              setAnswerState(restored);
+              setPhase('taking');
+              toast.info('Đã khôi phục phiên làm bài và đồng hồ từ máy chủ.');
+              return;
+            }
+          } catch {
+            sessionStorage.removeItem(`ml_active_attempt_${normalizedCode}`);
+          }
         }
       } catch (err) {
-        if (active) {
-          setLoadError(err instanceof Error ? err.message : 'Không tìm thấy đề thi với mã này.');
-        }
+        if (active) setLoadError(err instanceof Error ? err.message : 'Không tìm thấy đề thi.');
       } finally {
         if (active) setLoading(false);
       }
@@ -142,127 +223,104 @@ export function ExamRoomPage() {
     return () => {
       active = false;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [normalizedCode]);
+  }, [normalizedCode, toast]);
 
-  const persistDraft = useCallback(
-    (nextAnswers: Record<string, number>, nextSwitches: number, nextAttempt = attemptId) => {
+  // Countdown until exam opens if `available_from` is in the future
+  useEffect(() => {
+    if (phase !== 'lobby' || !exam?.available_from) {
+      setOpenCountdownSec(0);
+      return;
+    }
+    const openMs = new Date(exam.available_from).getTime();
+    if (Number.isNaN(openMs)) return;
+    const tick = () => {
+      const serverOffset = exam.server_time_ms ? exam.server_time_ms - Date.now() : 0;
+      const left = Math.max(0, Math.ceil((openMs - (Date.now() + serverOffset)) / 1000));
+      setOpenCountdownSec(left);
+    };
+    tick();
+    const t = setInterval(tick, 1000);
+    return () => clearInterval(t);
+  }, [phase, exam]);
+
+  // Save draft to IndexedDB immediately + debounced 1.5s sync to server
+  const scheduleAutosave = useCallback(
+    (nextState: AttemptAnswerState, nextSwitches = tabSwitches) => {
+      if (!attemptId) return;
       saveExamDraft({
-        share_code: normalizedCode,
-        attempt_id: nextAttempt,
+        share_code: draftKey,
+        attempt_id: attemptId,
         student_name: studentName,
         class_name: className,
-        answers: nextAnswers,
+        answers: nextState.mcq,
+        tf_answers: nextState.tf,
+        short_answers: nextState.short,
+        essay_texts: nextState.essayText,
+        essay_media: nextState.essayMedia,
         question_timings: timingsMs,
         tab_switch_count: nextSwitches,
         updated_at: Date.now(),
       }).then(() => setLastSavedAt(Date.now()));
+
+      if (autosaveTimerRef.current) clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = setTimeout(() => {
+        api
+          .post(`/api/attempts/${attemptId}/autosave`, {
+            answers: buildAnswerPayload(nextState, questions),
+            question_timings: Object.entries(timingsMs).map(([question_id, time_ms]) => ({ question_id, time_ms })),
+            tab_switch_count: nextSwitches,
+          })
+          .catch(() => {});
+      }, 1500);
     },
-    [normalizedCode, attemptId, studentName, className, timingsMs]
+    [attemptId, draftKey, studentName, className, timingsMs, tabSwitches, questions]
   );
-
-  // Anti-cheat listeners while taking exam
-  useEffect(() => {
-    if (phase !== 'taking') return;
-
-    const onVisibility = () => {
-      if (document.hidden) {
-        setTabSwitches((prev) => {
-          const next = prev + 1;
-          setAntiCheatWarning(
-            `Cảnh báo: Hệ thống phát hiện bạn vừa rời khỏi màn hình thi (${next} lần). Lượt chuyển tab được ghi nhận cùng bài nộp.`
-          );
-          persistDraft(answers, next);
-          return next;
-        });
-      }
-    };
-
-    const onFullscreen = () => {
-      if (!document.fullscreenElement) {
-        setAntiCheatWarning('Bạn đã thoát chế độ toàn màn hình. Vui lòng quay lại để tiếp tục làm bài tập trung.');
-      }
-    };
-
-    document.addEventListener('visibilitychange', onVisibility);
-    document.addEventListener('fullscreenchange', onFullscreen);
-    return () => {
-      document.removeEventListener('visibilitychange', onVisibility);
-      document.removeEventListener('fullscreenchange', onFullscreen);
-    };
-  }, [phase, answers, persistDraft]);
 
   const handleSubmitExam = useCallback(
     async (isAuto = false) => {
       if (submitting || phase !== 'taking') return;
       setSubmitting(true);
       setConfirmSubmitOpen(false);
-
-      const finalTimings = { ...timingsMs };
-      if (qFocusedAtRef.current) {
-        const { id, t } = qFocusedAtRef.current;
-        finalTimings[id] = (finalTimings[id] || 0) + Math.max(0, Math.round(performance.now() - t));
-      }
+      if (autosaveTimerRef.current) clearTimeout(autosaveTimerRef.current);
 
       const elapsedSec = Math.max(1, Math.round((Date.now() - startedAtClientRef.current) / 1000));
-      const submitPayload = {
+      const payload = {
         attempt_id: attemptId,
         student_name: studentName.trim(),
         class_name: className.trim(),
         guest_session_id: getGuestSessionId(),
-        answers: Object.entries(answers).map(([question_id, selected_index]) => ({
-          question_id,
-          selected_index,
-        })),
-        question_timings: Object.entries(finalTimings).map(([question_id, time_ms]) => ({
-          question_id,
-          time_ms,
-        })),
+        answers: buildAnswerPayload(answerState, questions),
+        question_timings: Object.entries(timingsMs).map(([question_id, time_ms]) => ({ question_id, time_ms })),
         tab_switch_count: tabSwitches,
-        time_spent_seconds: elapsedSec,
       };
 
-      // Local WASM timing analytics shown immediately on result/review
-      analyzeTimingLocal(finalTimings, questions.length)
-        .then(setTimingSummary)
-        .catch(() => {});
-
       try {
-        const res = await api.post<SubmissionResult>(`/api/public/exams/${normalizedCode}/submit`, submitPayload);
-
+        const res = await api.post<SubmissionResult>(`/api/public/exams/${normalizedCode}/submit`, payload);
         setResult(res);
         setQueuedOfflineMeta(null);
         setPhase('submitted');
-        await deleteExamDraft(normalizedCode);
+        sessionStorage.removeItem(`ml_active_attempt_${normalizedCode}`);
+        await deleteExamDraft(draftKey);
         await saveLocalSubmission({
-          id: res.id || res.submission_id || `${normalizedCode}_${Date.now()}`,
-          exam_id: res.exam_id || exam?.id || '',
-          exam_title: res.exam_title || exam?.title || '',
+          id: res.submission_id || res.id || `${normalizedCode}_${Date.now()}`,
+          exam_id: exam?.id || '',
+          exam_title: exam?.title || '',
           share_code: normalizedCode,
           student_name: studentName.trim(),
           class_name: className.trim(),
-          answers: Object.entries(answers).map(([question_id, selected_index]) => ({
-            question_id,
-            selected_index,
-          })),
-          score: res.score ?? 0,
+          score: res.score ?? null,
           correct_count: res.correct_count ?? 0,
           total_questions: res.total_questions || questions.length,
           time_spent_seconds: res.time_spent_seconds ?? elapsedSec,
           tab_switch_count: tabSwitches,
           submitted_at: new Date().toISOString(),
         });
-
-        if (document.fullscreenElement) {
-          document.exitFullscreen().catch(() => {});
-        }
-        toast.success(isAuto ? 'Hết giờ làm bài! Hệ thống đã tự động nộp bài.' : 'Đã nộp bài thi thành công!');
+        if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+        toast.success(isAuto ? 'Hết giờ / vượt ngưỡng vi phạm — đã tự động nộp bài!' : res.message || 'Nộp bài thành công!');
       } catch (err) {
-        const isNetworkFail =
-          (err instanceof ApiError && (err.status === 0 || err.status >= 502)) ||
-          (typeof navigator !== 'undefined' && !navigator.onLine);
-        if (isNetworkFail) {
-          const queued = await enqueueOfflineSubmission(normalizedCode, studentName.trim(), submitPayload);
+        const isNetFail = (err instanceof ApiError && (err.status === 0 || err.status >= 502)) || !navigator.onLine;
+        if (isNetFail) {
+          const queued = await enqueueOfflineSubmission(normalizedCode, studentName.trim(), payload);
           setQueuedOfflineMeta({ origBytes: queued.original_bytes, compBytes: queued.compressed_bytes });
           setResult({
             id: queued.id,
@@ -273,31 +331,18 @@ export function ExamRoomPage() {
             total_questions: questions.length,
             time_spent_seconds: elapsedSec,
             tab_switch_count: tabSwitches,
-            show_result_immediately: false,
+            review_access: 'DISABLED',
           });
           setPhase('submitted');
-          toast.warning('Mất mạng — bài làm đã nén & xếp hàng tự nộp ngay khi có Internet!');
+          toast.warning('Mất mạng — bài làm đã xếp hàng tự đồng bộ khi có Internet!');
         } else {
-          toast.error(err instanceof Error ? err.message : 'Lỗi nộp bài — bản nháp vẫn an toàn trên thiết bị.');
+          toast.error(err instanceof Error ? err.message : 'Lỗi nộp bài — bản nháp vẫn an toàn.');
         }
       } finally {
         setSubmitting(false);
       }
     },
-    [
-      submitting,
-      phase,
-      timingsMs,
-      normalizedCode,
-      attemptId,
-      studentName,
-      className,
-      answers,
-      tabSwitches,
-      exam,
-      questions.length,
-      toast,
-    ]
+    [submitting, phase, attemptId, studentName, className, answerState, questions, timingsMs, tabSwitches, normalizedCode, draftKey, exam, toast]
   );
 
   // Server-synced countdown timer
@@ -317,48 +362,135 @@ export function ExamRoomPage() {
     return () => clearInterval(timer);
   }, [phase, expiresAtClientMs, handleSubmitExam]);
 
+  // Anti-cheat event logging & enforcement
+  useEffect(() => {
+    if (phase !== 'taking' || !attemptId || examMode === 'PRACTICE') return;
+    const cfg = exam?.anti_cheat_config;
+    if (cfg && !cfg.enabled) return;
+
+    const recordViolation = (event_type: string, detail: string) => {
+      setTabSwitches((prev) => prev + 1);
+      setAntiCheatWarning(`Cảnh báo giám sát: ${detail}. Hệ thống đã ghi log gửi người tạo đề.`);
+      api
+        .post<{ violation_count: number; should_auto_submit: boolean }>(`/api/attempts/${attemptId}/cheat-log`, {
+          event_type,
+          detail,
+        })
+        .then((res) => {
+          setTabSwitches(res.violation_count);
+          if (res.should_auto_submit && !autoSubmitRef.current) {
+            autoSubmitRef.current = true;
+            handleSubmitExam(true);
+          }
+        })
+        .catch(() => {});
+    };
+
+    const onVis = () => {
+      if (document.hidden && (cfg?.track_tab_switch ?? true)) {
+        recordViolation('visibility_hidden', 'Chuyển tab hoặc ẩn trình duyệt');
+      }
+    };
+    const onBlur = () => {
+      if (cfg?.track_blur) {
+        recordViolation('window_blur', 'Rời tiêu điểm cửa sổ làm bài');
+      }
+    };
+    const onFs = () => {
+      if (!document.fullscreenElement && cfg?.require_fullscreen) {
+        recordViolation('fullscreen_exit', 'Thoát chế độ toàn màn hình');
+      }
+    };
+    const onCopy = (e: ClipboardEvent) => {
+      if (cfg?.block_copy_context) {
+        e.preventDefault();
+        recordViolation('copy_attempt', 'Cố sao chép nội dung đề thi');
+      }
+    };
+    const onCtx = (e: MouseEvent) => {
+      if (cfg?.block_copy_context) {
+        e.preventDefault();
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('blur', onBlur);
+    document.addEventListener('fullscreenchange', onFs);
+    document.addEventListener('copy', onCopy);
+    document.addEventListener('contextmenu', onCtx);
+    return () => {
+      document.removeEventListener('visibilitychange', onVis);
+      window.removeEventListener('blur', onBlur);
+      document.removeEventListener('fullscreenchange', onFs);
+      document.removeEventListener('copy', onCopy);
+      document.removeEventListener('contextmenu', onCtx);
+    };
+  }, [phase, attemptId, exam, examMode, handleSubmitExam]);
+
   const handleStartExam = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!exam) return;
     if (!studentName.trim()) {
-      toast.warning('Vui lòng nhập họ và tên trước khi bắt đầu.');
+      toast.warning('Vui lòng nhập họ và tên.');
       return;
     }
-    const requireClass = exam.ask_class_name ?? exam.settings?.require_class_name ?? false;
-    if (requireClass && !className.trim()) {
-      toast.warning('Đề thi yêu cầu nhập tên lớp.');
-      return;
-    }
-
     setStarting(true);
     try {
-      const res = await api.post<ExamStartResponse>(`/api/public/exams/${normalizedCode}/start`, {
-        student_name: studentName.trim(),
-        class_name: className.trim(),
-        guest_session_id: getGuestSessionId(),
-      });
-
-      const serverDeltaMs = res.expires_at_ms - res.server_time_ms;
-      const clientExpiry = Date.now() + Math.max(1000, serverDeltaMs);
-      setAttemptId(res.attempt_id);
-      setQuestions(res.questions || []);
-      setOptionOrders(res.option_orders || {});
-      setExpiresAtClientMs(clientExpiry);
-      setRemainingSec(Math.ceil(serverDeltaMs / 1000));
-      startedAtClientRef.current = Date.now();
-
-      // Restore draft answers if matching attempt or fresh reload on same share_code
-      const draft = await loadExamDraft(normalizedCode);
-      if (draft && draft.answers && Object.keys(draft.answers).length > 0) {
-        setAnswers(draft.answers);
-        setTabSwitches(draft.tab_switch_count || 0);
-        toast.info('Đã khôi phục các đáp án đã lưu nháp trước đó.');
-      } else {
-        setAnswers({});
-        setTabSwitches(0);
-        persistDraft({}, 0, res.attempt_id);
+      let token = roomToken;
+      if (exam.has_password && !token) {
+        if (!passwordInput.trim()) {
+          toast.warning('Đề thi yêu cầu mật khẩu phòng thi.');
+          setStarting(false);
+          return;
+        }
+        const pwRes = await api.post<{ room_token: string }>(`/api/public/exams/${normalizedCode}/verify-password`, {
+          password: passwordInput.trim(),
+        });
+        token = pwRes.room_token;
+        setRoomToken(token);
       }
 
+      const headers: Record<string, string> = {};
+      if (token) headers['X-Exam-Room-Token'] = token;
+
+      const res = await api.post<ExamStartResponse>(
+        `/api/public/exams/${normalizedCode}/start`,
+        {
+          student_name: studentName.trim(),
+          class_name: className.trim(),
+          guest_session_id: getGuestSessionId(),
+          room_token: token,
+        },
+        { headers }
+      );
+
+      const serverDeltaMs = res.expires_at_ms - res.server_time_ms;
+      setAttemptId(res.attempt_id);
+      sessionStorage.setItem(`ml_active_attempt_${normalizedCode}`, res.attempt_id);
+      setSubExamCode(res.sub_exam_code || null);
+      setExamMode(res.exam_mode || exam.exam_mode || 'EXAM');
+      setQuestions(res.questions || []);
+      setExpiresAtClientMs(Date.now() + Math.max(1000, serverDeltaMs));
+      setRemainingSec(Math.ceil(serverDeltaMs / 1000));
+      startedAtClientRef.current = Date.now();
+      setAnswerState(EMPTY_ANSWERS);
+      setTabSwitches(0);
+
+      // Restore local IndexedDB draft if matching attempt
+      const localDraft = await loadExamDraft(`${normalizedCode}:${res.attempt_id}`);
+      if (localDraft) {
+        setAnswerState({
+          mcq: localDraft.answers || {},
+          tf: localDraft.tf_answers || {},
+          short: localDraft.short_answers || {},
+          essayText: localDraft.essay_texts || {},
+          essayMedia: localDraft.essay_media || {},
+        });
+      }
+
+      if (exam.anti_cheat_config?.require_fullscreen && res.exam_mode !== 'PRACTICE') {
+        document.documentElement.requestFullscreen?.().catch(() => {});
+      }
       setPhase('taking');
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Không thể bắt đầu làm bài.');
@@ -367,99 +499,71 @@ export function ExamRoomPage() {
     }
   };
 
-  const handleSelectAnswer = useCallback(
-    (qId: string, originalOptIdx: number) => {
-      const now = performance.now();
-      if (qFocusedAtRef.current) {
-        const { id, t } = qFocusedAtRef.current;
-        const delta = Math.max(0, Math.round(now - t));
-        setTimingsMs((prev) => ({ ...prev, [id]: (prev[id] || 0) + delta }));
-      }
-      qFocusedAtRef.current = { id: qId, t: now };
-
-      setAnswers((prev) => {
-        const next = { ...prev, [qId]: originalOptIdx };
-        persistDraft(next, tabSwitches);
-        return next;
-      });
-    },
-    [persistDraft, tabSwitches]
-  );
-
-  // Exam Keyboard Shortcuts (1-4 / A-D select, Arrows navigate, F bookmark)
-  useEffect(() => {
-    if (phase !== 'taking' || questions.length === 0) return;
-
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (confirmSubmitOpen || e.ctrlKey || e.metaKey || e.altKey) return;
-      if (document.querySelector('[role="dialog"]')) return;
-      const target = e.target as HTMLElement | null;
-      const tag = target?.tagName?.toLowerCase();
-      if (tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable) return;
-
-      const q = questions[focusedIdx];
-      if (!q) return;
-
-      const key = e.key.toLowerCase();
-      let dispIdx = -1;
-      if (key === '1' || key === 'a') dispIdx = 0;
-      else if (key === '2' || key === 'b') dispIdx = 1;
-      else if (key === '3' || key === 'c') dispIdx = 2;
-      else if (key === '4' || key === 'd') dispIdx = 3;
-
-      if (dispIdx >= 0 && dispIdx < q.options.length) {
-        e.preventDefault();
-        const origIdx = q.option_order?.[dispIdx] ?? optionOrders[q.id]?.[dispIdx] ?? dispIdx;
-        handleSelectAnswer(q.id, origIdx);
-        return;
-      }
-
-      if (key === 'f') {
-        e.preventDefault();
-        toggleFlag(q.id);
-        return;
-      }
-
-      if (e.key === 'ArrowRight') {
-        e.preventDefault();
-        const next = Math.min(questions.length - 1, focusedIdx + 1);
-        setFocusedIdx(next);
-        document.getElementById(`exam-q-${next}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        return;
-      }
-
-      if (e.key === 'ArrowLeft') {
-        e.preventDefault();
-        const prev = Math.max(0, focusedIdx - 1);
-        setFocusedIdx(prev);
-        document.getElementById(`exam-q-${prev}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      }
-    };
-
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [phase, questions, focusedIdx, confirmSubmitOpen, optionOrders, handleSelectAnswer, toggleFlag]);
-
-  const requestFullscreen = () => {
-    document.documentElement.requestFullscreen?.().catch(() => {});
+  const toggleFlag = (qId: string) => {
+    const next = !flaggedMap[qId];
+    setFlaggedMap((m) => ({ ...m, [qId]: next }));
+    setQuestionFlag(normalizedCode, qId, next).catch(() => {});
   };
 
-  const handleExplainQuestion = async (questionId: string, content: string, options: string[], selectedIdx: number | null, correctIdx: number | null) => {
+  const handleUploadEssayImage = async (qId: string, file: File) => {
+    setUploadingEssayImg(qId);
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      const res = await api.post<{ id: string; url: string }>('/api/media/upload', fd);
+      setAnswerState((prev) => {
+        const next: AttemptAnswerState = {
+          ...prev,
+          essayMedia: {
+            ...prev.essayMedia,
+            [qId]: [...(prev.essayMedia[qId] || []), { id: res.id, url: res.url, file_name: file.name }],
+          },
+        };
+        scheduleAutosave(next);
+        return next;
+      });
+      toast.success('Đã tải ảnh chụp bài làm!');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Lỗi tải ảnh bài làm.');
+    } finally {
+      setUploadingEssayImg(null);
+    }
+  };
+
+  const handleCheckPractice = async (q: Question) => {
+    if (!attemptId) return;
+    try {
+      const res = await api.post<PracticeFeedback>(`/api/attempts/${attemptId}/check-question`, {
+        question_id: q.id,
+        selected_index: answerState.mcq[q.id] ?? null,
+        tf_answers: answerState.tf[q.id] || {},
+        short_answer: answerState.short[q.id] || '',
+      });
+      setPracticeFeedback((prev) => ({ ...prev, [q.id]: res }));
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Không kiểm tra được câu hỏi.');
+    }
+  };
+
+  const handleExplainQuestion = async (
+    questionId: string,
+    content: string,
+    options: string[],
+    selectedIdx: number | null,
+    correctIdx: number | null
+  ) => {
     setExplainingId(questionId);
     try {
-      const res = await api.post<{ explanation?: string; answer?: string }>('/api/ai/explain-question', {
+      const res = await api.post<{ explanation?: string }>('/api/ai/explain-question', {
         question_content: content,
         options,
         selected_index: selectedIdx,
         correct_index: correctIdx,
         subject: exam?.subject || '',
       });
-      setAiExplanations((prev) => ({
-        ...prev,
-        [questionId]: res.explanation || res.answer || 'Không có giải thích trả về.',
-      }));
+      setAiExplanations((prev) => ({ ...prev, [questionId]: res.explanation || 'Không có giải thích.' }));
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Không thể gọi AI giải thích câu hỏi.');
+      toast.error(err instanceof Error ? err.message : 'Không gọi được AI.');
     } finally {
       setExplainingId(null);
     }
@@ -468,7 +572,7 @@ export function ExamRoomPage() {
   if (loading) {
     return (
       <Layout>
-        <LoadingSpinner label="Đang tải thông tin phòng thi..." />
+        <LoadingSpinner label="Đang tải phòng thi A50..." />
       </Layout>
     );
   }
@@ -479,7 +583,7 @@ export function ExamRoomPage() {
         <EmptyState
           icon={AlertTriangle}
           title="Không thể truy cập phòng thi"
-          description={loadError || 'Mã đề thi không hợp lệ hoặc đã ngừng phát hành.'}
+          description={loadError || 'Mã đề không tồn tại.'}
           action={
             <Link to="/join" className="btn-primary">
               <ArrowLeft className="h-4 w-4" /> Nhập mã khác
@@ -492,29 +596,47 @@ export function ExamRoomPage() {
 
   // ==================== LOBBY ====================
   if (phase === 'lobby') {
-    const requireLogin = exam.require_login ?? exam.settings?.require_login ?? false;
-    const requireClass = exam.ask_class_name ?? exam.settings?.require_class_name ?? false;
-    const durationMin = exam.duration_minutes ?? exam.settings?.duration_minutes ?? 45;
-    const loginRequired = requireLogin && !isAuthenticated;
+    const loginRequired = (exam.require_login ?? false) && !isAuthenticated;
+    const isEnded = exam.available_to ? Date.now() > new Date(exam.available_to).getTime() : false;
     return (
       <Layout>
-        <div className="mx-auto max-w-xl py-4">
+        <div className="mx-auto max-w-2xl space-y-6 py-4">
           <div className="card p-6 sm:p-8">
             <div className="flex flex-wrap items-center gap-2">
               <span className="badge-accent font-mono">Mã đề: {exam.share_code}</span>
+              <span className={exam.exam_mode === 'PRACTICE' ? 'badge-success' : 'badge-neutral'}>
+                {exam.exam_mode === 'PRACTICE' ? 'Chế độ Luyện tập' : 'Chế độ Phòng thi'}
+              </span>
               {exam.subject && <span className="badge-neutral">{exam.subject}</span>}
               <span className="badge-neutral">{exam.question_count} câu hỏi</span>
-              <span className="badge-neutral">{durationMin} phút</span>
+              <span className="badge-neutral">{exam.duration_minutes ?? 45} phút</span>
+              <span className="badge-neutral">
+                {(exam.max_attempts ?? 0) === 0 ? 'Không giới hạn lượt' : `Tối đa ${exam.max_attempts} lượt`}
+              </span>
+              {exam.has_password && (
+                <span className="badge-warning">
+                  <Lock className="h-3 w-3" /> Có mật khẩu
+                </span>
+              )}
             </div>
 
             <h1 className="mt-3 text-2xl font-semibold text-zinc-900 dark:text-zinc-100">{exam.title}</h1>
             {exam.description && <p className="mt-2 text-sm text-zinc-600 dark:text-zinc-400">{exam.description}</p>}
 
-            {loginRequired ? (
-              <div className="mt-6 rounded-xl border border-amber-200 bg-amber-50 p-4 dark:border-amber-900/60 dark:bg-amber-950/40">
-                <p className="text-sm font-medium text-amber-900 dark:text-amber-200">
-                  Đề thi này yêu cầu đăng nhập tài khoản trước khi làm bài.
+            {openCountdownSec > 0 ? (
+              <div className="mt-6 rounded-xl border border-amber-200 bg-amber-50 p-4 text-center dark:border-amber-900/60 dark:bg-amber-950/35">
+                <p className="text-xs font-medium text-amber-800 dark:text-amber-200">Đề thi chưa đến giờ mở — còn lại:</p>
+                <p className="mt-1 font-mono text-2xl font-bold tabular-nums text-amber-900 dark:text-amber-100">
+                  {formatDurationSeconds(openCountdownSec)}
                 </p>
+              </div>
+            ) : isEnded ? (
+              <div className="mt-6 rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800 dark:border-rose-900/60 dark:bg-rose-950/35 dark:text-rose-200">
+                Đề thi đã kết thúc khung thời gian mở bài.
+              </div>
+            ) : loginRequired ? (
+              <div className="mt-6 rounded-xl border border-amber-200 bg-amber-50 p-4 dark:border-amber-900/60 dark:bg-amber-950/40">
+                <p className="text-sm font-medium">Đề thi yêu cầu đăng nhập tài khoản trước khi làm bài.</p>
                 <Link to="/login" state={{ from: `/exam/${normalizedCode}` }} className="btn-primary mt-3 text-xs">
                   Đăng nhập để tiếp tục
                 </Link>
@@ -523,235 +645,232 @@ export function ExamRoomPage() {
               <form onSubmit={handleStartExam} className="mt-6 space-y-4">
                 <div>
                   <label className="label">Họ và tên thí sinh</label>
-                  <input
-                    className="input"
-                    value={studentName}
-                    onChange={(e) => setStudentName(e.target.value)}
-                    placeholder="Nguyễn Minh Khang"
-                    required
-                  />
+                  <input className="input" value={studentName} onChange={(e) => setStudentName(e.target.value)} required />
                 </div>
                 <div>
-                  <label className="label">
-                    Lớp {requireClass ? '(bắt buộc)' : '(tùy chọn)'}
-                  </label>
-                  <input
-                    className="input"
-                    value={className}
-                    onChange={(e) => setClassName(e.target.value)}
-                    placeholder="10A1"
-                    required={requireClass}
-                  />
+                  <label className="label">Lớp {exam.ask_class_name ? '(bắt buộc)' : '(tùy chọn)'}</label>
+                  <input className="input" value={className} onChange={(e) => setClassName(e.target.value)} required={Boolean(exam.ask_class_name)} />
                 </div>
-
-                <div className="rounded-xl border border-zinc-200 bg-zinc-50/70 p-3.5 text-xs leading-relaxed text-zinc-600 dark:border-zinc-800 dark:bg-zinc-950/60 dark:text-zinc-400">
-                  <p className="font-semibold text-zinc-800 dark:text-zinc-200">Lưu ý phòng thi:</p>
-                  <ul className="mt-1 list-disc space-y-0.5 pl-4">
-                    <li>Hệ thống tự lưu nháp vào thiết bị sau mỗi câu trả lời.</li>
-                    <li>Mọi thao tác chuyển tab/rời màn hình sẽ được thống kê gửi giáo viên.</li>
-                    <li>Khi đồng hồ về 00:00, bài làm sẽ tự động nộp.</li>
-                  </ul>
-                </div>
-
+                {exam.has_password && (
+                  <div>
+                    <label className="label flex items-center gap-1">
+                      <Lock className="h-3.5 w-3.5 text-amber-500" /> Mật khẩu vào phòng thi
+                    </label>
+                    <input
+                      type="password"
+                      className="input"
+                      value={passwordInput}
+                      onChange={(e) => setPasswordInput(e.target.value)}
+                      placeholder="Nhập mật khẩu do người tạo đề cấp..."
+                      required
+                    />
+                  </div>
+                )}
                 <button type="submit" disabled={starting} className="btn-accent w-full py-2.5">
-                  {starting ? 'Đang tạo phiên thi...' : 'Bắt đầu làm bài'}
+                  {starting ? 'Đang khởi tạo đề & snapshot...' : 'Bắt đầu làm bài'}
                 </button>
               </form>
             )}
           </div>
+
+          {exam.leaderboard_public && <LeaderboardPanel shareCode={exam.share_code} initialMode={exam.leaderboard_mode} />}
         </div>
       </Layout>
     );
   }
 
-  // ==================== SUBMITTED RESULT ====================
+  // ==================== SUBMITTED ====================
   if (phase === 'submitted' && result) {
-    const examShowResult = exam.show_result_immediately ?? exam.settings?.show_result_immediately ?? true;
-    const showDetails = result.show_result_immediately !== false && examShowResult !== false;
-
+    const access = result.review_access || (result.show_result_immediately ? 'FULL' : 'SCORE_ONLY');
+    const canShowScore = access !== 'DISABLED' && result.score !== null;
+    const canShowFull = access === 'FULL' && (result.details?.length || 0) > 0;
     return (
       <Layout>
         <div className="mx-auto max-w-3xl space-y-6">
-          <div className="card p-6 sm:p-8 text-center">
+          <div className="card p-6 text-center sm:p-8">
             <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-full bg-emerald-50 text-emerald-600 dark:bg-emerald-950/60 dark:text-emerald-400">
               <CheckCircle2 className="h-6 w-6" />
             </div>
-            <h1 className="text-2xl font-semibold text-zinc-900 dark:text-zinc-100">Đã nộp bài thành công!</h1>
-            <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
-              Thí sinh: <strong>{studentName}</strong>
-              {className ? ` • Lớp ${className}` : ''}
+            <h1 className="text-2xl font-semibold">Đã nộp bài thành công!</h1>
+            <p className="mt-1 text-sm text-zinc-500">
+              {result.message || `Thí sinh: ${studentName}`}
             </p>
-
+            {queuedOfflineMeta && (
+              <div className="mt-3 flex items-center justify-center gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">
+                <WifiOff className="h-4 w-4" />
+                Lưu hàng đợi ngoại tuyến ({queuedOfflineMeta.compBytes}/{queuedOfflineMeta.origBytes}B).
+              </div>
+            )}
             <div className="mt-6 grid gap-3 sm:grid-cols-3">
               <div className="rounded-xl border border-zinc-200 bg-zinc-50 p-4 dark:border-zinc-800 dark:bg-zinc-950">
-                <p className="text-xs text-zinc-500">Điểm số</p>
-                <p className="mt-1 font-mono text-3xl font-bold tabular-nums text-zinc-900 dark:text-zinc-100">
-                  {showDetails && result.score !== null ? `${formatScore(result.score)}/10` : 'Đang ẩn'}
+                <p className="text-xs text-zinc-500">Tổng điểm</p>
+                <p className="mt-1 font-mono text-3xl font-bold tabular-nums">
+                  {canShowScore
+                    ? `${formatScore(result.score || 0)}/${formatCenti(result.max_score_centi ?? 1000)}`
+                    : 'Đang ẩn'}
                 </p>
               </div>
               <div className="rounded-xl border border-zinc-200 bg-zinc-50 p-4 dark:border-zinc-800 dark:bg-zinc-950">
-                <p className="text-xs text-zinc-500">Thời gian làm bài</p>
-                <p className="mt-1 font-mono text-2xl font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
+                <p className="text-xs text-zinc-500">Thời gian làm</p>
+                <p className="mt-1 font-mono text-2xl font-semibold tabular-nums">
                   {formatDurationSeconds(result.time_spent_seconds || 0)}
                 </p>
               </div>
               <div className="rounded-xl border border-zinc-200 bg-zinc-50 p-4 dark:border-zinc-800 dark:bg-zinc-950">
-                <p className="text-xs text-zinc-500">Số lần chuyển tab</p>
-                <p
-                  className={`mt-1 font-mono text-2xl font-semibold tabular-nums ${
-                    result.tab_switch_count > 0 ? 'text-amber-600 dark:text-amber-400' : 'text-emerald-600 dark:text-emerald-400'
-                  }`}
-                >
-                  {result.tab_switch_count}
+                <p className="text-xs text-zinc-500">Trạng thái chấm</p>
+                <p className="mt-1 text-sm font-semibold text-accent-600 dark:text-accent-400">
+                  {result.status === 'PENDING_MANUAL_REVIEW'
+                    ? 'Chờ chấm tay'
+                    : result.status === 'GRADING_AI'
+                    ? 'AI đang chấm'
+                    : 'Đã chấm xong'}
                 </p>
               </div>
             </div>
 
-            {queuedOfflineMeta && (
-              <div className="mt-4 flex items-center justify-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
-                <WifiOff className="h-4 w-4 shrink-0" />
-                <span>
-                  Bài nộp đã được lưu an toàn vào hàng đợi ngoại tuyến ({queuedOfflineMeta.compBytes}/{queuedOfflineMeta.origBytes} bytes) và sẽ tự đồng bộ ngay khi có mạng.
-                </span>
+            {access !== 'DISABLED' && result.section_scores && result.section_scores.length > 0 && (
+              <div className="mt-4 grid gap-2 sm:grid-cols-2">
+                {result.section_scores.map((ss) => (
+                  <div key={ss.section} className="flex items-center justify-between rounded-lg border border-zinc-200 px-3 py-2 text-xs dark:border-zinc-800">
+                    <span>{ss.label}</span>
+                    <span className="font-mono font-semibold tabular-nums">
+                      {formatCenti(ss.score_centi)}/{formatCenti(ss.max_score_centi)}đ
+                    </span>
+                  </div>
+                ))}
               </div>
-            )}
-
-            {timingSummary && timingSummary.answered_count > 0 && (
-              <div className="mt-4 rounded-xl border border-zinc-200 bg-zinc-50/70 p-4 text-left text-xs dark:border-zinc-800 dark:bg-zinc-950/60">
-                <p className="mb-1.5 flex items-center gap-1.5 font-semibold text-zinc-900 dark:text-zinc-100">
-                  <Timer className="h-3.5 w-3.5 text-accent-600 dark:text-accent-400" />
-                  Phân tích tốc độ làm bài (WASM Local)
-                </p>
-                <p className="text-zinc-600 dark:text-zinc-300">{timingSummary.summary}</p>
-                <div className="mt-2 flex flex-wrap gap-3 font-mono text-[11px] text-zinc-500">
-                  <span>TB: {(timingSummary.avg_ms / 1000).toFixed(1)}s/câu</span>
-                  <span>Trung vị: {(timingSummary.median_ms / 1000).toFixed(1)}s</span>
-                  <span>Câu &lt;3s: {timingSummary.fast_count}</span>
-                </div>
-              </div>
-            )}
-
-            {!showDetails && !queuedOfflineMeta && (
-              <p className="mt-4 text-xs text-zinc-500">
-                Giáo viên đã cấu hình ẩn điểm và đáp án chi tiết ngay sau khi nộp.
-              </p>
             )}
 
             <div className="mt-6 flex flex-wrap justify-center gap-2">
-              <Link to="/join" className="btn-secondary text-xs">
-                Làm đề khác
-              </Link>
-              <Link to={isAuthenticated ? '/dashboard' : '/learn'} className="btn-primary text-xs">
-                {isAuthenticated ? 'Về bảng học tập' : 'Khám phá Học thích ứng AI'}
-              </Link>
+              <Link to="/mistakes" className="btn-secondary text-xs">Xem Sổ tay câu sai</Link>
+              <Link to="/join" className="btn-primary text-xs">Làm đề khác</Link>
             </div>
           </div>
 
-          {showDetails && result.details && result.details.length > 0 && (
+          {canShowFull && result.details && (
             <div className="space-y-4">
-              <h2 className="text-lg font-semibold text-zinc-900 dark:text-zinc-100">Chi tiết từng câu hỏi</h2>
-              {result.details.map((d, idx) => {
-                const qFallback = questions.find((x) => x.id === d.question_id);
-                const content = d.content || qFallback?.content || `Câu ${idx + 1}`;
-                let options: string[] = d.options || [];
-                if (options.length === 0 && qFallback?.options) {
-                  const unshuffled: string[] = [];
-                  qFallback.options.forEach((opt, dispIdx) => {
-                    const origIdx = qFallback.option_order?.[dispIdx] ?? optionOrders[qFallback.id]?.[dispIdx] ?? dispIdx;
-                    unshuffled[origIdx] = opt;
-                  });
-                  options = unshuffled.map((v, i) => v ?? qFallback.options[i] ?? '');
-                }
-                const aiExp = aiExplanations[d.question_id];
-
-                return (
-                  <div key={d.question_id} className="card p-5">
-                    <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                      <span className="font-mono text-xs font-semibold text-zinc-500">Câu {idx + 1}</span>
-                      {d.is_correct ? (
-                        <span className="badge-success">
-                          <CheckCircle2 className="h-3.5 w-3.5" /> Chính xác
-                        </span>
-                      ) : (
-                        <span className="badge-danger">
-                          <XCircle className="h-3.5 w-3.5" /> Chưa đúng
-                        </span>
-                      )}
-                    </div>
-
-                    <div className="text-sm font-medium text-zinc-900 dark:text-zinc-100">
-                      <MathText text={content} block />
-                    </div>
-
-                    {options.length > 0 && (
-                      <div className="mt-3 grid gap-2 sm:grid-cols-2">
-                        {options.map((opt, oi) => {
-                          const isCorrect = d.correct_index === oi;
-                          const isSelected = d.selected_index === oi;
-                          let cls = 'border-zinc-200 bg-zinc-50/60 text-zinc-600 dark:border-zinc-800 dark:bg-zinc-950/60 dark:text-zinc-400';
-                          if (isCorrect) {
-                            cls = 'border-emerald-300 bg-emerald-50 text-emerald-900 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-200';
-                          } else if (isSelected && !isCorrect) {
-                            cls = 'border-rose-300 bg-rose-50 text-rose-900 dark:border-rose-800 dark:bg-rose-950/50 dark:text-rose-200';
-                          }
-                          return (
-                            <div key={oi} className={`flex items-start gap-2 rounded-lg border px-3 py-2 text-xs ${cls}`}>
-                              <span className="font-mono font-semibold">{optionLetter(oi)}.</span>
-                              <MathText text={opt} className="min-w-0 flex-1" />
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-
-                    {d.explanation && (
-                      <div className="mt-3 rounded-lg border border-zinc-200 bg-zinc-50 p-3 text-xs text-zinc-700 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-300">
-                        <strong className="font-semibold">Lời giải gốc:</strong> <MathText text={d.explanation} />
-                      </div>
-                    )}
-
-                    <div className="mt-3 flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => handleExplainQuestion(d.question_id, content, options, d.selected_index, d.correct_index)}
-                        disabled={explainingId === d.question_id}
-                        className="btn-secondary px-3 py-1.5 text-xs"
-                      >
-                        <Sparkles className="h-3.5 w-3.5 text-accent-600 dark:text-accent-400" />
-                        {explainingId === d.question_id ? 'AI đang phân tích...' : 'Hỏi AI giải thích câu này'}
-                      </button>
-                    </div>
-
-                    {aiExp && (
-                      <div className="mt-3 rounded-xl border border-accent-200 bg-accent-50/70 p-3.5 text-xs leading-relaxed text-zinc-800 dark:border-accent-900/60 dark:bg-accent-950/35 dark:text-zinc-200">
-                        <p className="mb-1 flex items-center gap-1.5 font-semibold text-accent-700 dark:text-accent-300">
-                          <Sparkles className="h-3.5 w-3.5" /> Trợ giảng AI giải thích
-                        </p>
-                        <MathText text={aiExp} block />
-                      </div>
-                    )}
+              <h2 className="text-lg font-semibold">Chi tiết & Chấm điểm từng câu</h2>
+              {result.details.map((d, idx) => (
+                <div key={d.question_id} className="card space-y-3 p-5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-mono text-xs font-semibold text-zinc-500">Câu {idx + 1} · {d.question_type || 'MCQ_SINGLE'}</span>
+                    <span className={d.is_correct ? 'badge-success' : 'badge-danger'}>
+                      {d.is_correct ? <CheckCircle2 className="h-3 w-3" /> : <XCircle className="h-3 w-3" />}
+                      {formatCenti(d.awarded_points_centi ?? 0)}/{formatCenti(d.max_points_centi ?? 25)}đ
+                    </span>
                   </div>
-                );
-              })}
+
+                  <RichQuestionContent
+                    content={d.content || ''}
+                    imageUrl={d.image_url}
+                    mermaidDiagram={d.mermaid_diagram}
+                    interactiveGraph={d.interactive_graph}
+                    className="text-sm font-medium"
+                  />
+
+                  {d.question_type === 'TRUE_FALSE_GROUP' && d.true_false_items && (
+                    <div className="space-y-1 text-xs">
+                      {d.true_false_items.map((it, si) => {
+                        const userAns = d.tf_answers?.[it.id];
+                        const ok = userAns === it.is_true;
+                        return (
+                          <div key={it.id} className={`flex items-center justify-between rounded-lg border px-3 py-1.5 ${ok ? 'border-emerald-300 bg-emerald-50/70 dark:bg-emerald-950/30' : 'border-rose-300 bg-rose-50/70 dark:bg-rose-950/30'}`}>
+                            <span>
+                              <strong className="mr-1 font-mono">{String.fromCharCode(97 + si)})</strong>
+                              <MathText text={it.content} />
+                            </span>
+                            <span className="font-mono text-[11px]">
+                              Chọn: {userAns === undefined ? '—' : userAns ? 'Đ' : 'S'} · Đáp án: {it.is_true ? 'Đ' : 'S'}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {d.question_type === 'SHORT_ANSWER' && (
+                    <div className="rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs dark:border-zinc-800 dark:bg-zinc-950">
+                      Bài làm: <strong className="font-mono">{d.short_answer || '(Trống)'}</strong> · Đáp án đúng:{' '}
+                      <strong className="font-mono text-emerald-700 dark:text-emerald-400">
+                        {(d.accepted_answers || []).join(' | ')}
+                      </strong>
+                    </div>
+                  )}
+
+                  {d.question_type === 'ESSAY' && d.essay_grading && (
+                    <div className="space-y-2 rounded-xl border border-accent-200 bg-accent-50/40 p-3.5 text-xs dark:border-accent-900/60 dark:bg-accent-950/25">
+                      <p className="font-semibold">
+                        Đánh giá Tự luận ({d.essay_grading.status} · {d.essay_grading.graded_by})
+                      </p>
+                      {d.essay_grading.notice && <p className="text-amber-700 dark:text-amber-300">{d.essay_grading.notice}</p>}
+                      {d.essay_grading.criteria_breakdown.map((c, ci) => (
+                        <div key={ci} className="flex justify-between gap-2 border-t border-zinc-200/70 pt-1">
+                          <span>{c.description} — {c.comment}</span>
+                          <span className="font-mono font-semibold">{formatCenti(c.awarded_centi)}/{formatCenti(c.max_centi)}</span>
+                        </div>
+                      ))}
+                      {d.essay_grading.strengths.length > 0 && <p><strong>Điểm mạnh:</strong> {d.essay_grading.strengths.join('; ')}</p>}
+                      {d.essay_grading.mistakes.length > 0 && <p><strong>Lỗi cần sửa:</strong> {d.essay_grading.mistakes.join('; ')}</p>}
+                      {d.essay_grading.improvement_suggestions.length > 0 && <p><strong>Gợi ý cải thiện:</strong> {d.essay_grading.improvement_suggestions.join('; ')}</p>}
+                      {d.essay_grading.teacher_comment && <p><strong>Nhận xét GV:</strong> {d.essay_grading.teacher_comment}</p>}
+                    </div>
+                  )}
+
+                  {d.explanation && (
+                    <div className="rounded-lg border border-zinc-200 bg-zinc-50 p-3 text-xs dark:border-zinc-800 dark:bg-zinc-950">
+                      <strong>Lời giải:</strong> <MathText text={d.explanation} />
+                    </div>
+                  )}
+
+                  {(!d.question_type || d.question_type === 'MCQ_SINGLE') && (
+                    <button
+                      type="button"
+                      onClick={() => handleExplainQuestion(d.question_id, d.content || '', d.options || [], d.selected_index, d.correct_index)}
+                      disabled={explainingId === d.question_id}
+                      className="btn-secondary px-3 py-1.5 text-xs"
+                    >
+                      <Sparkles className="h-3.5 w-3.5 text-accent-600" />
+                      {explainingId === d.question_id ? 'Đang hỏi AI...' : 'Hỏi AI giải thích'}
+                    </button>
+                  )}
+                  {aiExplanations[d.question_id] && (
+                    <div className="rounded-lg border border-accent-200 bg-accent-50/60 p-3 text-xs">
+                      <MathText text={aiExplanations[d.question_id]} block />
+                    </div>
+                  )}
+                </div>
+              ))}
             </div>
           )}
+
+          {exam.leaderboard_public && <LeaderboardPanel shareCode={exam.share_code} initialMode={exam.leaderboard_mode} />}
         </div>
       </Layout>
     );
   }
 
-  // ==================== TAKING EXAM ====================
-  const answeredCount = Object.keys(answers).length;
+  // ==================== TAKING EXAM (A50) ====================
+  const answeredCount = questions.filter((q) => isQuestionAnswered(q, answerState)).length;
   const urgent = remainingSec <= 120;
+  const sections: ExamSection[] = ['PART_I', 'PART_II', 'PART_III', 'PART_IV'];
+
+  const jumpToQuestion = (idx: number) => {
+    setFocusedIdx(idx);
+    setSheetOpen(false);
+    document.getElementById(`exam-q-${idx}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  };
 
   return (
     <Layout>
       <div className="space-y-5 pb-20 lg:pb-0">
-        {/* Sticky Exam Control Bar */}
+        {/* Sticky Top Control Bar */}
         <div className="card sticky top-2 z-30 flex flex-wrap items-center justify-between gap-3 px-4 py-3 shadow-sm">
           <div className="min-w-0">
-            <h1 className="truncate text-sm font-semibold text-zinc-900 dark:text-zinc-100">{exam.title}</h1>
-            <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-zinc-500 dark:text-zinc-400">
+            <h1 className="truncate text-sm font-semibold">
+              {exam.title}
+              {subExamCode && <span className="ml-2 font-mono text-xs text-accent-600">Mã đề {subExamCode}</span>}
+            </h1>
+            <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-zinc-500">
               <span className="tabular-nums">
                 Đã làm: <strong>{answeredCount}/{questions.length}</strong>
               </span>
@@ -761,8 +880,8 @@ export function ExamRoomPage() {
                 </span>
               )}
               {tabSwitches > 0 && (
-                <span className="inline-flex items-center gap-1 font-medium text-amber-600 dark:text-amber-400">
-                  <ShieldAlert className="h-3 w-3" /> Rời tab: {tabSwitches}
+                <span className="inline-flex items-center gap-1 font-medium text-amber-600">
+                  <ShieldAlert className="h-3 w-3" /> Vi phạm: {tabSwitches}
                 </span>
               )}
             </div>
@@ -771,9 +890,17 @@ export function ExamRoomPage() {
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={requestFullscreen}
+              onClick={() => setScratchpadOpen(true)}
+              className="btn-secondary px-2.5 py-1.5 text-xs"
+              title="Mở bảng nháp vẽ tay"
+            >
+              <PenTool className="h-3.5 w-3.5" /> Nháp
+            </button>
+            <button
+              type="button"
+              onClick={() => document.documentElement.requestFullscreen?.().catch(() => {})}
               className="btn-ghost hidden px-2 py-1.5 sm:inline-flex"
-              title="Chế độ toàn màn hình"
+              title="Toàn màn hình"
             >
               <Maximize2 className="h-4 w-4" />
             </button>
@@ -781,255 +908,375 @@ export function ExamRoomPage() {
               className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 font-mono text-sm font-bold tabular-nums ${
                 urgent
                   ? 'border-rose-300 bg-rose-50 text-rose-700 dark:border-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
-                  : 'border-zinc-200 bg-zinc-50 text-zinc-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100'
+                  : 'border-zinc-200 bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-950'
               }`}
             >
               <Clock className="h-4 w-4" />
               {formatDurationSeconds(remainingSec)}
             </div>
-            <button
-              type="button"
-              onClick={() => setConfirmSubmitOpen(true)}
-              disabled={submitting}
-              className="btn-accent text-xs"
-            >
-              <Send className="h-3.5 w-3.5" />
-              Nộp bài
+            <button type="button" onClick={() => setConfirmSubmitOpen(true)} disabled={submitting} className="btn-accent text-xs">
+              <Send className="h-3.5 w-3.5" /> Nộp bài
             </button>
           </div>
         </div>
 
-        {/* Anti-cheat warning banner */}
         {antiCheatWarning && (
           <div className="flex items-start justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-200">
-            <div className="flex items-start gap-2">
-              <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
-              <span>{antiCheatWarning}</span>
-            </div>
-            <button type="button" onClick={() => setAntiCheatWarning(null)} className="shrink-0 font-semibold underline">
+            <span>{antiCheatWarning}</span>
+            <button type="button" onClick={() => setAntiCheatWarning(null)} className="font-semibold underline">
               Đã hiểu
             </button>
           </div>
         )}
 
-        {/* Questions + Side Map */}
-        <div className="no-print hidden items-center gap-2 text-[11px] text-zinc-500 sm:flex">
-          <span className="rounded border border-zinc-200 bg-white px-2 py-0.5 font-mono dark:border-zinc-800 dark:bg-zinc-900">
-            1–4 / A–D: Chọn · ←/→: Chuyển câu · F: Cắm cờ
-          </span>
-        </div>
-        <div className="grid gap-6 lg:grid-cols-[1fr_240px]">
-          <div className="space-y-4">
-            {questions.map((q, qIdx) => {
-              const isFocused = qIdx === focusedIdx;
+        <div className="grid gap-6 lg:grid-cols-[1fr_270px]">
+          <div className={`space-y-6 ${exam.anti_cheat_config?.block_copy_context && examMode !== 'PRACTICE' ? 'select-none' : ''}`}>
+            {sections.map((sec) => {
+              const items = questions
+                .map((q, idx) => ({ q, idx }))
+                .filter(({ q }) => (q.section || 'PART_I') === sec);
+              if (items.length === 0) return null;
               return (
-                <div
-                  key={q.id}
-                  id={`exam-q-${qIdx}`}
-                  onClick={() => setFocusedIdx(qIdx)}
-                  className={`card scroll-mt-24 p-5 transition-colors ${
-                    isFocused ? 'border-accent-400 dark:border-accent-700' : ''
-                  }`}
-                >
-                  <div className="mb-3 flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <span className="inline-flex h-6 items-center rounded-md bg-zinc-900 px-2 font-mono text-xs font-semibold text-white dark:bg-zinc-100 dark:text-zinc-900">
-                        Câu {qIdx + 1}
-                      </span>
-                      {answers[q.id] !== undefined && (
-                        <span className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400">Đã chọn</span>
-                      )}
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => toggleFlag(q.id)}
-                      className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors ${
-                        flaggedMap[q.id]
-                          ? 'border-amber-300 bg-amber-50 text-amber-700 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-300'
-                          : 'border-zinc-200 text-zinc-500 hover:bg-zinc-50 dark:border-zinc-700 dark:text-zinc-400'
-                      }`}
-                      title="Đánh dấu xem lại"
-                    >
-                      <Bookmark className="h-3 w-3" />
-                      {flaggedMap[q.id] ? 'Đã đánh dấu' : 'Đánh dấu'}
-                    </button>
+                <section key={sec} className="space-y-4">
+                  <div className="rounded-xl border border-accent-200 bg-accent-50/70 px-4 py-2.5 text-sm font-semibold text-accent-900 dark:border-accent-900/60 dark:bg-accent-950/35 dark:text-accent-200">
+                    {SECTION_LABELS[sec]} ({items.length} câu)
                   </div>
 
-                  <div className="text-sm font-medium leading-relaxed text-zinc-900 dark:text-zinc-100 sm:text-base">
-                    <MathText text={q.content} block />
-                  </div>
+                  {items.map(({ q, idx }, localIdx) => {
+                    const qt = q.question_type || 'MCQ_SINGLE';
+                    const fb = practiceFeedback[q.id];
+                    return (
+                      <div
+                        key={q.id}
+                        id={`exam-q-${idx}`}
+                        onClick={() => setFocusedIdx(idx)}
+                        className={`card scroll-mt-24 space-y-4 p-5 ${idx === focusedIdx ? 'border-accent-400 dark:border-accent-700' : ''}`}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <span className="inline-flex h-6 items-center rounded-md bg-zinc-900 px-2 font-mono text-xs font-semibold text-white dark:bg-zinc-100 dark:text-zinc-900">
+                              Câu {localIdx + 1}
+                            </span>
+                            {q.points_centi && (
+                              <span className="font-mono text-[11px] text-zinc-500">
+                                ({formatCenti(q.points_centi)}đ)
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            {examMode === 'PRACTICE' && qt !== 'ESSAY' && (
+                              <button
+                                type="button"
+                                onClick={() => handleCheckPractice(q)}
+                                className="btn-secondary px-2 py-1 text-[11px]"
+                              >
+                                <Lightbulb className="h-3 w-3 text-amber-500" /> Kiểm tra / Gợi ý
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => toggleFlag(q.id)}
+                              className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium ${
+                                flaggedMap[q.id]
+                                  ? 'border-amber-300 bg-amber-50 text-amber-700 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-300'
+                                  : 'border-zinc-200 text-zinc-500 dark:border-zinc-700'
+                              }`}
+                            >
+                              <Bookmark className="h-3 w-3" /> {flaggedMap[q.id] ? 'Đã gắn cờ' : 'Gắn cờ'}
+                            </button>
+                          </div>
+                        </div>
 
-                  {q.image_url && (
-                    <img
-                      src={q.image_url}
-                      alt={`Hình minh họa câu ${qIdx + 1}`}
-                      className="mt-3 max-h-64 rounded-lg border border-zinc-200 object-contain dark:border-zinc-800"
-                    />
-                  )}
+                        <RichQuestionContent
+                          content={q.content}
+                          imageUrl={q.image_url}
+                          mermaidDiagram={q.mermaid_diagram}
+                          interactiveGraph={q.interactive_graph}
+                          className="text-sm font-medium sm:text-base"
+                        />
 
-                  <div className="mt-4 grid gap-2 sm:grid-cols-2">
-                    {q.options.map((optText, displayIdx) => {
-                      const originalIdx = q.option_order?.[displayIdx] ?? optionOrders[q.id]?.[displayIdx] ?? displayIdx;
-                      const selected = answers[q.id] === originalIdx;
-                      return (
-                        <button
-                          key={`${q.id}-${displayIdx}`}
-                          type="button"
-                          onClick={() => handleSelectAnswer(q.id, originalIdx)}
-                          className={`flex min-h-[48px] items-start gap-2.5 rounded-xl border px-4 py-3 text-left text-sm transition-colors ${
-                            selected
-                              ? 'border-accent-500 bg-accent-50 text-zinc-950 dark:border-accent-600 dark:bg-accent-950/40 dark:text-white'
-                              : 'border-zinc-200 bg-white text-zinc-700 hover:border-zinc-300 hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800/70'
-                          }`}
-                        >
-                          <span
-                            className={`mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md border font-mono text-xs font-semibold ${
-                              selected
-                                ? 'border-accent-600 bg-accent-600 text-white'
-                                : 'border-zinc-300 bg-zinc-50 text-zinc-600 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300'
-                            }`}
-                          >
-                            {optionLetter(displayIdx)}
-                          </span>
-                          <MathText text={optText} className="min-w-0 flex-1 leading-relaxed" />
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
+                        {qt === 'MCQ_SINGLE' && (
+                          <div className="grid gap-2 sm:grid-cols-2">
+                            {q.options.map((optText, dispIdx) => {
+                              const origIdx = q.option_order?.[dispIdx] ?? dispIdx;
+                              const selected = answerState.mcq[q.id] === origIdx;
+                              return (
+                                <button
+                                  key={`${q.id}-${dispIdx}`}
+                                  type="button"
+                                  onClick={() => {
+                                    setAnswerState((prev) => {
+                                      const next = { ...prev, mcq: { ...prev.mcq, [q.id]: origIdx } };
+                                      scheduleAutosave(next);
+                                      return next;
+                                    });
+                                  }}
+                                  className={`flex min-h-[48px] items-start gap-2.5 rounded-xl border px-4 py-3 text-left text-sm transition-colors ${
+                                    selected
+                                      ? 'border-accent-500 bg-accent-50 text-zinc-950 dark:border-accent-600 dark:bg-accent-950/40 dark:text-white'
+                                      : 'border-zinc-200 bg-white hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900'
+                                  }`}
+                                >
+                                  <span
+                                    className={`mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md border font-mono text-xs font-semibold ${
+                                      selected ? 'border-accent-600 bg-accent-600 text-white' : 'border-zinc-300 bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-800'
+                                    }`}
+                                  >
+                                    {optionLetter(dispIdx)}
+                                  </span>
+                                  <MathText text={optText} className="min-w-0 flex-1" />
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        {qt === 'TRUE_FALSE_GROUP' && (
+                          <div className="space-y-2">
+                            {(q.true_false_items || []).map((it, si) => {
+                              const val = answerState.tf[q.id]?.[it.id];
+                              return (
+                                <div key={it.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-200 px-3.5 py-2.5 text-sm dark:border-zinc-800">
+                                  <div className="min-w-0 flex-1">
+                                    <span className="mr-1.5 font-mono font-bold">{String.fromCharCode(97 + si)})</span>
+                                    <MathText text={it.content} />
+                                  </div>
+                                  <div className="flex shrink-0 gap-1.5">
+                                    {[
+                                      { v: true, label: 'Đúng', activeCls: 'border-emerald-600 bg-emerald-600 text-white' },
+                                      { v: false, label: 'Sai', activeCls: 'border-rose-600 bg-rose-600 text-white' },
+                                    ].map((opt) => (
+                                      <button
+                                        key={String(opt.v)}
+                                        type="button"
+                                        onClick={() => {
+                                          setAnswerState((prev) => {
+                                            const next: AttemptAnswerState = {
+                                              ...prev,
+                                              tf: {
+                                                ...prev.tf,
+                                                [q.id]: { ...(prev.tf[q.id] || {}), [it.id]: opt.v },
+                                              },
+                                            };
+                                            scheduleAutosave(next);
+                                            return next;
+                                          });
+                                        }}
+                                        className={`min-h-[38px] min-w-[60px] rounded-lg border px-3 text-xs font-semibold transition-colors ${
+                                          val === opt.v ? opt.activeCls : 'border-zinc-300 bg-white dark:border-zinc-700 dark:bg-zinc-900'
+                                        }`}
+                                      >
+                                        {opt.label}
+                                      </button>
+                                    ))}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        {qt === 'SHORT_ANSWER' && (
+                          <div className="space-y-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <input
+                                className="input max-w-xs font-mono text-sm"
+                                placeholder="Nhập đáp án ngắn (vd: -12,5)"
+                                value={answerState.short[q.id] || ''}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  setAnswerState((prev) => {
+                                    const next = { ...prev, short: { ...prev.short, [q.id]: val } };
+                                    scheduleAutosave(next);
+                                    return next;
+                                  });
+                                }}
+                              />
+                              {q.unit && <span className="text-xs font-medium text-zinc-500">{q.unit}</span>}
+                              <button
+                                type="button"
+                                onClick={() => setMathPadOpen((p) => ({ ...p, [q.id]: !p[q.id] }))}
+                                className="btn-ghost px-2 py-1 text-xs"
+                              >
+                                <Sigma className="h-3.5 w-3.5" /> MathLive
+                              </button>
+                            </div>
+                            {mathPadOpen[q.id] && (
+                              <Suspense fallback={<p className="text-xs text-zinc-400">Đang nạp MathLive...</p>}>
+                                <LazyMathLive
+                                  compact
+                                  value={answerState.short[q.id] || ''}
+                                  onChange={(latex) => {
+                                    setAnswerState((prev) => {
+                                      const next = { ...prev, short: { ...prev.short, [q.id]: latex } };
+                                      scheduleAutosave(next);
+                                      return next;
+                                    });
+                                  }}
+                                />
+                              </Suspense>
+                            )}
+                          </div>
+                        )}
+
+                        {qt === 'ESSAY' && (
+                          <div className="space-y-3">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-xs text-zinc-500">Hỗ trợ Markdown + LaTeX (`$...$`) hoặc tải ảnh bài viết tay</span>
+                              <button
+                                type="button"
+                                onClick={() => setMathPadOpen((p) => ({ ...p, [q.id]: !p[q.id] }))}
+                                className="btn-ghost px-2 py-1 text-xs"
+                              >
+                                <Sigma className="h-3.5 w-3.5" /> Chèn công thức MathLive
+                              </button>
+                            </div>
+                            {mathPadOpen[q.id] && (
+                              <Suspense fallback={<p className="text-xs text-zinc-400">Đang nạp MathLive...</p>}>
+                                <LazyMathLive
+                                  value=""
+                                  onChange={(latex) => {
+                                    if (!latex) return;
+                                    setAnswerState((prev) => {
+                                      const cur = prev.essayText[q.id] || '';
+                                      const next = { ...prev, essayText: { ...prev.essayText, [q.id]: `${cur} $${latex}$` } };
+                                      scheduleAutosave(next);
+                                      return next;
+                                    });
+                                  }}
+                                />
+                              </Suspense>
+                            )}
+                            <textarea
+                              className="input min-h-[120px] font-mono text-xs leading-relaxed"
+                              placeholder="Trình bày lời giải chi tiết..."
+                              value={answerState.essayText[q.id] || ''}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setAnswerState((prev) => {
+                                  const next = { ...prev, essayText: { ...prev.essayText, [q.id]: val } };
+                                  scheduleAutosave(next);
+                                  return next;
+                                });
+                              }}
+                            />
+                            {q.allow_essay_images !== false && (
+                              <div className="space-y-2">
+                                <label className="btn-secondary inline-flex cursor-pointer text-xs">
+                                  <ImagePlus className="h-3.5 w-3.5" />
+                                  {uploadingEssayImg === q.id ? 'Đang tải ảnh...' : 'Tải ảnh bài làm viết tay'}
+                                  <input
+                                    type="file"
+                                    accept="image/png,image/jpeg,image/webp"
+                                    className="hidden"
+                                    onChange={(e) => {
+                                      const f = e.target.files?.[0];
+                                      if (f) handleUploadEssayImage(q.id, f);
+                                      e.target.value = '';
+                                    }}
+                                  />
+                                </label>
+                                {(answerState.essayMedia[q.id] || []).length > 0 && (
+                                  <div className="flex flex-wrap gap-2">
+                                    {(answerState.essayMedia[q.id] || []).map((img) => (
+                                      <div key={img.id} className="relative">
+                                        <img src={img.url} alt="Bài viết tay" className="h-20 w-20 rounded-lg border object-cover" />
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setAnswerState((prev) => {
+                                              const next = {
+                                                ...prev,
+                                                essayMedia: {
+                                                  ...prev.essayMedia,
+                                                  [q.id]: (prev.essayMedia[q.id] || []).filter((x) => x.id !== img.id),
+                                                },
+                                              };
+                                              scheduleAutosave(next);
+                                              return next;
+                                            });
+                                          }}
+                                          className="absolute -right-1.5 -top-1.5 rounded-full bg-rose-600 p-0.5 text-white"
+                                        >
+                                          <Trash2 className="h-3 w-3" />
+                                        </button>
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {fb && (
+                          <div className={`rounded-xl border p-3 text-xs ${fb.is_correct ? 'border-emerald-300 bg-emerald-50/70 dark:bg-emerald-950/30' : 'border-amber-300 bg-amber-50/70 dark:bg-amber-950/30'}`}>
+                            <p className="font-semibold">
+                              {fb.is_correct ? 'Chính xác!' : 'Chưa đúng tối đa'} ({formatCenti(fb.awarded_points_centi)}/{formatCenti(fb.max_points_centi)}đ)
+                            </p>
+                            {fb.hint && <p className="mt-1"><strong>Gợi ý:</strong> <MathText text={fb.hint} /></p>}
+                            {fb.explanation && <p className="mt-1"><strong>Giải thích:</strong> <MathText text={fb.explanation} /></p>}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </section>
               );
             })}
           </div>
 
-          {/* Question Navigator Sidebar */}
           <aside className="hidden lg:block">
             <div className="card sticky top-20 p-4">
-              <p className="mb-3 text-xs font-semibold uppercase tracking-wide text-zinc-500">
-                Danh sách câu hỏi
-              </p>
-              <div className="grid grid-cols-5 gap-1.5">
-                {questions.map((q, idx) => {
-                  const done = answers[q.id] !== undefined;
-                  const flagged = Boolean(flaggedMap[q.id]);
-                  const isFocused = idx === focusedIdx;
-                  return (
-                    <a
-                      key={q.id}
-                      href={`#exam-q-${idx}`}
-                      onClick={() => setFocusedIdx(idx)}
-                      className={`relative flex h-9 items-center justify-center rounded-lg border font-mono text-xs font-semibold transition-colors ${
-                        flagged
-                          ? 'border-amber-400 bg-amber-50 text-amber-800 dark:border-amber-700 dark:bg-amber-950/60 dark:text-amber-300'
-                          : done
-                          ? 'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300'
-                          : 'border-zinc-200 bg-white text-zinc-600 hover:border-zinc-400 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-400'
-                      } ${isFocused ? 'ring-2 ring-accent-500/60' : ''}`}
-                      title={flagged ? `Câu ${idx + 1} (đã cắm cờ)` : `Câu ${idx + 1}`}
-                    >
-                      {idx + 1}
-                    </a>
-                  );
-                })}
-              </div>
-              <button
-                type="button"
-                onClick={() => setConfirmSubmitOpen(true)}
-                className="btn-accent mt-4 w-full text-xs"
-                disabled={submitting}
-              >
-                Nộp bài ({answeredCount}/{questions.length})
-              </button>
+              <A50AnswerSheet
+                questions={questions}
+                answerState={answerState}
+                flaggedMap={flaggedMap}
+                focusedIdx={focusedIdx}
+                onJump={jumpToQuestion}
+                onSubmit={() => setConfirmSubmitOpen(true)}
+                submitting={submitting}
+              />
             </div>
           </aside>
         </div>
       </div>
 
-      {/* Mobile Touch-Swipeable Bottom Sheet Navigator (< lg) */}
+      {/* Mobile Bottom Sheet */}
       <div className="fixed inset-x-0 bottom-0 z-40 lg:hidden">
-        <div
-          className={`rounded-t-2xl border-t border-zinc-200 bg-white shadow-2xl transition-all duration-200 dark:border-zinc-800 dark:bg-zinc-900 ${
-            sheetOpen ? 'max-h-[70vh]' : 'max-h-[58px]'
-          } overflow-hidden`}
-        >
-          <button
-            type="button"
-            onClick={() => setSheetOpen((o) => !o)}
-            onTouchStart={(e) => {
-              sheetStartYRef.current = e.touches[0].clientY;
-            }}
-            onTouchEnd={(e) => {
-              if (sheetStartYRef.current === null) return;
-              const delta = sheetStartYRef.current - e.changedTouches[0].clientY;
-              if (delta > 30) setSheetOpen(true);
-              else if (delta < -30) setSheetOpen(false);
-              sheetStartYRef.current = null;
-            }}
-            className="flex w-full flex-col items-center px-4 pb-2.5 pt-2 text-xs font-medium text-zinc-700 dark:text-zinc-200"
-          >
-            <span className="mb-1.5 h-1 w-10 rounded-full bg-zinc-300 dark:bg-zinc-700" />
-            <div className="flex w-full items-center justify-between">
-              <span className="tabular-nums">
-                Bảng câu hỏi: <strong>{answeredCount}/{questions.length}</strong>
-              </span>
-              <span className="inline-flex items-center gap-1 text-accent-600 dark:text-accent-400">
-                {sheetOpen ? 'Thu gọn' : 'Mở danh sách'}
-                {sheetOpen ? <ChevronDown className="h-4 w-4" /> : <ChevronUp className="h-4 w-4" />}
-              </span>
-            </div>
+        <div className={`rounded-t-2xl border-t border-zinc-200 bg-white shadow-2xl dark:border-zinc-800 dark:bg-zinc-900 ${sheetOpen ? 'max-h-[75vh]' : 'max-h-[54px]'} overflow-hidden`}>
+          <button type="button" onClick={() => setSheetOpen((o) => !o)} className="flex w-full items-center justify-between px-4 py-3 text-xs font-medium">
+            <span>Phiếu A50: <strong>{answeredCount}/{questions.length}</strong></span>
+            {sheetOpen ? <ChevronDown className="h-4 w-4" /> : <ChevronUp className="h-4 w-4" />}
           </button>
-
           {sheetOpen && (
-            <div className="max-h-[55vh] overflow-y-auto px-4 pb-5 pt-2">
-              <div className="grid grid-cols-6 gap-2">
-                {questions.map((q, idx) => {
-                  const done = answers[q.id] !== undefined;
-                  const flagged = Boolean(flaggedMap[q.id]);
-                  return (
-                    <a
-                      key={q.id}
-                      href={`#exam-q-${idx}`}
-                      onClick={() => {
-                        setFocusedIdx(idx);
-                        setSheetOpen(false);
-                      }}
-                      className={`flex h-11 items-center justify-center rounded-xl border font-mono text-xs font-semibold ${
-                        flagged
-                          ? 'border-amber-400 bg-amber-50 text-amber-800 dark:border-amber-700 dark:bg-amber-950/60 dark:text-amber-300'
-                          : done
-                          ? 'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300'
-                          : 'border-zinc-200 bg-white text-zinc-600 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-400'
-                      }`}
-                    >
-                      {idx + 1}
-                    </a>
-                  );
-                })}
-              </div>
-              <button
-                type="button"
-                onClick={() => {
+            <div className="px-4 pb-5">
+              <A50AnswerSheet
+                questions={questions}
+                answerState={answerState}
+                flaggedMap={flaggedMap}
+                focusedIdx={focusedIdx}
+                onJump={jumpToQuestion}
+                onSubmit={() => {
                   setSheetOpen(false);
                   setConfirmSubmitOpen(true);
                 }}
-                className="btn-accent mt-4 w-full py-2.5 text-sm"
-                disabled={submitting}
-              >
-                Nộp bài ({answeredCount}/{questions.length})
-              </button>
+                submitting={submitting}
+              />
             </div>
           )}
         </div>
       </div>
 
+      <Suspense fallback={null}>
+        <LazyScratchpad open={scratchpadOpen} onClose={() => setScratchpadOpen(false)} />
+      </Suspense>
+
       <ConfirmModal
         open={confirmSubmitOpen}
         destructive={false}
         title="Xác nhận nộp bài thi?"
-        description={
-          answeredCount < questions.length
-            ? `Bạn mới trả lời ${answeredCount}/${questions.length} câu hỏi. Vẫn còn ${questions.length - answeredCount} câu bỏ trống. Bạn chắc chắn muốn nộp bài ngay?`
-            : `Bạn đã trả lời đầy đủ ${questions.length}/${questions.length} câu hỏi. Sẵn sàng nộp bài và chấm điểm?`
-        }
+        description={`Bạn đã hoàn thành ${answeredCount}/${questions.length} câu hỏi. Chắc chắn muốn nộp bài ngay?`}
         confirmLabel="Nộp bài ngay"
         loading={submitting}
         onConfirm={() => handleSubmitExam(false)}

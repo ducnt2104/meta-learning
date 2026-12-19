@@ -1,7 +1,9 @@
 import { useEffect, useState } from 'react';
 import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom';
 import {
+  BookMarked,
   BookOpen,
+  BookOpenCheck,
   CloudUpload,
   FilePlus2,
   FlaskConical,
@@ -133,9 +135,11 @@ export function Layout({ children }: { children: React.ReactNode }) {
 
   if (isAuthenticated && user) {
     navItems.push({ to: '/dashboard', label: 'Tổng quan học tập', icon: LayoutDashboard });
+    navItems.push({ to: '/mistakes', label: 'Sổ tay câu sai', icon: BookOpenCheck });
+    navItems.push({ to: '/banks', label: 'Ngân hàng & Ma trận', icon: BookMarked });
+    navItems.push({ to: '/exams/new', label: 'Tạo đề mới', icon: FilePlus2 });
     if (user.role === 'TEACHER' || user.role === 'ADMIN') {
       navItems.push({ to: '/teacher', label: 'Quản lý lớp & Đề thi', icon: GraduationCap });
-      navItems.push({ to: '/exams/new', label: 'Tạo đề mới', icon: FilePlus2 });
     }
     if (user.role === 'ADMIN') {
       navItems.push({ to: '/admin', label: 'Quản trị hệ thống', icon: ShieldCheck });

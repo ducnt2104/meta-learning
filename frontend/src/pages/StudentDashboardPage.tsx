@@ -2,11 +2,18 @@ import { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   ArrowRight,
+  BarChart3,
   BookOpen,
+  BookX,
+  Database,
+  Edit3,
   FileCheck2,
+  FilePlus2,
   KeyRound,
   Plus,
+  QrCode,
   Sparkles,
+  Trash2,
   Users,
 } from 'lucide-react';
 import {
@@ -21,11 +28,13 @@ import {
 import { Layout } from '@/components/Layout';
 import { SkeletonDashboard } from '@/components/Skeleton';
 import { EmptyState } from '@/components/EmptyState';
+import { QrModal } from '@/components/QrModal';
+import { ConfirmModal } from '@/components/ConfirmModal';
 import { useAuth } from '@/contexts/AuthContext';
 import { useToast } from '@/contexts/ToastContext';
 import { api } from '@/lib/api';
 import { formatDateShort, formatDateTime, formatDurationSeconds, formatScore } from '@/lib/format';
-import type { ClassItem, LearningPath, SubmissionResult } from '@/types';
+import type { ClassItem, Exam, LearningPath, SubmissionResult } from '@/types';
 
 export function StudentDashboardPage() {
   const { user } = useAuth();
@@ -35,16 +44,20 @@ export function StudentDashboardPage() {
   const [submissions, setSubmissions] = useState<SubmissionResult[]>([]);
   const [paths, setPaths] = useState<LearningPath[]>([]);
   const [classes, setClasses] = useState<ClassItem[]>([]);
+  const [myExams, setMyExams] = useState<Exam[]>([]);
+  const [qrExam, setQrExam] = useState<Exam | null>(null);
+  const [deleteExamTarget, setDeleteExamTarget] = useState<Exam | null>(null);
   const [joinCode, setJoinCode] = useState('');
   const [joining, setJoining] = useState(false);
 
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
-      const [subRes, pathRes, clsRes] = await Promise.allSettled([
+      const [subRes, pathRes, clsRes, exRes] = await Promise.allSettled([
         api.get<SubmissionResult[] | { submissions?: SubmissionResult[] }>('/api/submissions/mine'),
         api.get<LearningPath[] | { paths?: LearningPath[] }>('/api/learning/paths'),
         api.get<ClassItem[] | { classes?: ClassItem[] }>('/api/classes'),
+        api.get<Exam[] | { exams?: Exam[] }>('/api/exams'),
       ]);
       if (subRes.status === 'fulfilled') {
         const val = subRes.value;
@@ -58,10 +71,27 @@ export function StudentDashboardPage() {
         const val = clsRes.value;
         setClasses(Array.isArray(val) ? val : val?.classes || []);
       }
+      if (exRes.status === 'fulfilled') {
+        const val = exRes.value;
+        setMyExams(Array.isArray(val) ? val : val?.exams || []);
+      }
     } finally {
       setLoading(false);
     }
   }, []);
+
+  const handleDeleteMyExam = async () => {
+    if (!deleteExamTarget) return;
+    try {
+      await api.delete(`/api/exams/${deleteExamTarget.id}`);
+      setMyExams((prev) => prev.filter((e) => e.id !== deleteExamTarget.id));
+      toast.success('Đã xóa đề thi');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Không thể xóa đề thi');
+    } finally {
+      setDeleteExamTarget(null);
+    }
+  };
 
   useEffect(() => {
     loadData();
@@ -118,6 +148,15 @@ export function StudentDashboardPage() {
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
+            <Link to="/mistakes" className="btn-secondary text-xs">
+              <BookX className="h-3.5 w-3.5" /> Sổ tay câu sai
+            </Link>
+            <Link to="/banks" className="btn-secondary text-xs">
+              <Database className="h-3.5 w-3.5" /> Ngân hàng & Ma trận
+            </Link>
+            <Link to="/exams/new" className="btn-secondary text-xs">
+              <FilePlus2 className="h-3.5 w-3.5" /> Tạo đề mới
+            </Link>
             <Link to="/join" className="btn-secondary text-xs">
               <KeyRound className="h-3.5 w-3.5" /> Nhập mã thi
             </Link>
@@ -232,6 +271,89 @@ export function StudentDashboardPage() {
           </div>
         </div>
 
+        {/* My Created Exams (Student Self-Creation) */}
+        <div className="card p-5">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">
+                Đề thi tôi tự tạo ({myExams.length})
+              </h2>
+              <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                Tự tạo đề luyện tập riêng tư hoặc chia sẻ mã phòng cho bạn bè thi đua kèm bảng xếp hạng.
+              </p>
+            </div>
+            <Link to="/exams/new" className="btn-primary text-xs">
+              <FilePlus2 className="h-3.5 w-3.5" /> Tạo đề mới
+            </Link>
+          </div>
+          {myExams.length === 0 ? (
+            <EmptyState
+              icon={FilePlus2}
+              title="Bạn chưa tự tạo đề nào"
+              description="Nhấn “Tạo đề mới” hoặc mở “Sổ tay câu sai” để tạo nhanh đề ôn tập cá nhân."
+            />
+          ) : (
+            <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-3">
+              {myExams.map((ex) => (
+                <div
+                  key={ex.id}
+                  className="flex flex-col justify-between rounded-xl border border-zinc-200 bg-zinc-50/60 p-4 dark:border-zinc-800 dark:bg-zinc-950/50"
+                >
+                  <div>
+                    <div className="flex items-start justify-between gap-2">
+                      <p className="line-clamp-2 text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                        {ex.title}
+                      </p>
+                      <span className="shrink-0 rounded bg-zinc-200/80 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-zinc-700 dark:bg-zinc-800 dark:text-zinc-200">
+                        {ex.share_code}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-xs text-zinc-500">
+                      {(ex.question_count ?? ex.questions?.length ?? 0)} câu • {ex.duration_minutes} phút •{' '}
+                      {ex.exam_mode === 'PRACTICE' ? 'Luyện tập' : 'Phòng thi'}
+                    </p>
+                  </div>
+                  <div className="mt-3 flex flex-wrap items-center gap-1.5">
+                    <Link to={`/exam/${ex.share_code}`} className="btn-accent px-2.5 py-1 text-[11px]">
+                      Làm bài
+                    </Link>
+                    <button
+                      type="button"
+                      onClick={() => setQrExam(ex)}
+                      className="btn-secondary px-2 py-1 text-[11px]"
+                      title="Chia sẻ mã & QR"
+                    >
+                      <QrCode className="h-3.5 w-3.5" />
+                    </button>
+                    <Link
+                      to={`/exams/${ex.id}/edit`}
+                      className="btn-secondary px-2 py-1 text-[11px]"
+                      title="Sửa đề"
+                    >
+                      <Edit3 className="h-3.5 w-3.5" />
+                    </Link>
+                    <Link
+                      to={`/exams/${ex.id}/analytics`}
+                      className="btn-secondary px-2 py-1 text-[11px]"
+                      title="Phân tích & BXH"
+                    >
+                      <BarChart3 className="h-3.5 w-3.5" />
+                    </Link>
+                    <button
+                      type="button"
+                      onClick={() => setDeleteExamTarget(ex)}
+                      className="btn-secondary ml-auto px-2 py-1 text-[11px] text-rose-600 hover:text-rose-700 dark:text-rose-400"
+                      title="Xóa đề"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
         {/* Recent Submissions & Saved Paths */}
         <div className="grid gap-6 lg:grid-cols-2">
           <div className="card p-5">
@@ -308,6 +430,24 @@ export function StudentDashboardPage() {
           </div>
         </div>
       </div>
+
+      <QrModal
+        open={!!qrExam}
+        title={qrExam?.title || ''}
+        shareCode={qrExam?.share_code || ''}
+        url={qrExam ? `${window.location.origin}/exam/${qrExam.share_code}` : ''}
+        onClose={() => setQrExam(null)}
+      />
+
+      <ConfirmModal
+        open={!!deleteExamTarget}
+        title="Xóa đề thi tự tạo?"
+        description={`Bạn có chắc chắn muốn xóa đề "${deleteExamTarget?.title}"? Toàn bộ lịch sử bài nộp của đề này cũng sẽ bị xóa.`}
+        confirmLabel="Xóa đề"
+        destructive
+        onClose={() => setDeleteExamTarget(null)}
+        onConfirm={handleDeleteMyExam}
+      />
     </Layout>
   );
 }
