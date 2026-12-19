@@ -3,11 +3,13 @@ import { useNavigate } from 'react-router-dom';
 import {
   BookMarked,
   CheckSquare,
+  Copy,
   Layers,
   Plus,
   Search,
   Shuffle,
   Square,
+  Star,
   Trash2,
 } from 'lucide-react';
 import { Layout } from '@/components/Layout';
@@ -37,6 +39,34 @@ export function QuestionBankPage() {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [matrices, setMatrices] = useState<ExamMatrix[]>([]);
   const [generatedSubExams, setGeneratedSubExams] = useState<SubExam[]>([]);
+  const [favorites, setFavorites] = useState<Set<string>>(() => {
+    try {
+      return new Set<string>(JSON.parse(localStorage.getItem('ml_fav_banks') || '[]'));
+    } catch {
+      return new Set<string>();
+    }
+  });
+
+  const toggleFav = (id: string) => {
+    setFavorites((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      try { localStorage.setItem('ml_fav_banks', JSON.stringify(Array.from(next))); } catch { /* ignore */ }
+      return next;
+    });
+  };
+
+  const handleCloneBank = async (bankId: string) => {
+    try {
+      const cloned = await api.post<QuestionBank>(`/api/banks/${bankId}/clone`);
+      setBanks((prev) => [cloned, ...prev]);
+      setSelectedBankId(cloned.id);
+      toast.success(`Đã nhân bản (Fork) thành "${cloned.name}"!`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Không thể nhân bản ngân hàng.');
+    }
+  };
 
   // Filters
   const [qTypeFilter, setQTypeFilter] = useState('');
@@ -249,16 +279,35 @@ export function QuestionBankPage() {
                 >
                   <div className="flex items-start justify-between gap-2">
                     <p className="font-semibold text-sm text-zinc-900 dark:text-zinc-100">{b.name}</p>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleDeleteBank(b.id);
-                      }}
-                      className="rounded p-1 text-zinc-400 hover:text-rose-600"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
+                    <div className="flex items-center gap-0.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={(e) => { e.stopPropagation(); toggleFav(b.id); }}
+                        className={`rounded p-1 ${favorites.has(b.id) ? 'text-amber-500' : 'text-zinc-400 hover:text-amber-500'}`}
+                        title="Đánh dấu yêu thích"
+                      >
+                        <Star className="h-3.5 w-3.5" fill={favorites.has(b.id) ? 'currentColor' : 'none'} />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => { e.stopPropagation(); handleCloneBank(b.id); }}
+                        className="rounded p-1 text-zinc-400 hover:text-accent-600"
+                        title="Clone / Fork về kho cá nhân"
+                      >
+                        <Copy className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleDeleteBank(b.id);
+                        }}
+                        className="rounded p-1 text-zinc-400 hover:text-rose-600"
+                        title="Xóa ngân hàng"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
                   </div>
                   <p className="mt-0.5 text-[11px] text-zinc-500">
                     {[b.subject, b.grade].filter(Boolean).join(' • ') || 'Chung'} · {VISIBILITY_LABELS[b.visibility]}
