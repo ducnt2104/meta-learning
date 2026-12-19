@@ -126,7 +126,17 @@ export function LearningPathPage() {
   const [miniAnswers, setMiniAnswers] = useState<Record<string, Record<string, number>>>({});
   const [miniSubmitted, setMiniSubmitted] = useState<Record<string, boolean>>({});
   const [completingModId, setCompletingModId] = useState<string | null>(null);
+  const [sprintMode, setSprintMode] = useState(false);
   const labMatchReqRef = useRef(0);
+
+  // Background prefetch module N+1 while student studies module N
+  useEffect(() => {
+    if (!path?.id || !activeModId || !path.modules?.length) return;
+    const idx = path.modules.findIndex((m) => m.id === activeModId);
+    if (idx >= 0 && idx + 1 < path.modules.length) {
+      api.post(`/api/learning/paths/${path.id}/prefetch-module/${idx + 1}`).catch(() => {});
+    }
+  }, [path?.id, activeModId, path?.modules]);
 
   // Close Quick Preview modal on Escape
   useEffect(() => {
@@ -556,12 +566,19 @@ export function LearningPathPage() {
           {/* Active Module Detail */}
           {activeMod && (
             <div className="space-y-6">
-              <div className="card space-y-5 p-5 sm:p-6">
+              <div className={`card space-y-5 p-5 sm:p-6 ${sprintMode ? 'ring-2 ring-amber-400/60' : ''}`}>
                 <div className="border-b border-zinc-200 pb-4 dark:border-zinc-800">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="badge-accent font-mono">
                       Module {path.modules.findIndex((m) => m.id === activeMod.id) + 1}
                     </span>
+                    <button
+                      type="button"
+                      onClick={() => setSprintMode((s) => !s)}
+                      className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold transition-colors ${sprintMode ? 'border-amber-400 bg-amber-50 text-amber-800 dark:border-amber-700 dark:bg-amber-950/60 dark:text-amber-300' : 'border-zinc-200 text-zinc-500 hover:bg-zinc-50 dark:border-zinc-700 dark:text-zinc-300'}`}
+                    >
+                      ⚡ {sprintMode ? 'Micro-Sprint 3–5p (Đang bật)' : 'Micro-Sprint 3–5p'}
+                    </button>
                     {(activeMod.reused_from_library || activeMod.lesson_source === 'library_reuse') && (
                       <span className="badge-success">
                         <Zap className="h-3 w-3" />

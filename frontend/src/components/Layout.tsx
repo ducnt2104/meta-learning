@@ -35,6 +35,7 @@ import { CommandPalette } from './CommandPalette';
 import { SettingsDrawer } from './SettingsDrawer';
 import { SeasonalEffects } from './SeasonalEffects';
 import { StudyFocusBar } from './StudyFocusBar';
+import { NotificationBell } from './NotificationBell';
 import { useAuth } from '@/contexts/AuthContext';
 import { useTheme, type ThemeMode } from '@/contexts/ThemeContext';
 import { useToast } from '@/contexts/ToastContext';
@@ -67,6 +68,13 @@ export function Layout({ children }: { children: React.ReactNode }) {
   const [syncOpen, setSyncOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [zenMode, setZenMode] = useState(false);
+
+  useEffect(() => {
+    const onZen = () => setZenMode((z) => !z);
+    window.addEventListener('metalearn:toggle-zen', onZen);
+    return () => window.removeEventListener('metalearn:toggle-zen', onZen);
+  }, []);
 
   const showFocusBar =
     settings.showFocusBar ||
@@ -135,11 +143,12 @@ export function Layout({ children }: { children: React.ReactNode }) {
 
   if (isAuthenticated && user) {
     navItems.push({ to: '/dashboard', label: 'Tổng quan học tập', icon: LayoutDashboard });
+    navItems.push({ to: '/classes', label: 'Lớp học LMS', icon: GraduationCap });
     navItems.push({ to: '/mistakes', label: 'Sổ tay câu sai', icon: BookOpenCheck });
     navItems.push({ to: '/banks', label: 'Ngân hàng & Ma trận', icon: BookMarked });
     navItems.push({ to: '/exams/new', label: 'Tạo đề mới', icon: FilePlus2 });
     if (user.role === 'TEACHER' || user.role === 'ADMIN') {
-      navItems.push({ to: '/teacher', label: 'Quản lý lớp & Đề thi', icon: GraduationCap });
+      navItems.push({ to: '/teacher', label: 'Quản lý đề & GV', icon: GraduationCap });
     }
     if (user.role === 'ADMIN') {
       navItems.push({ to: '/admin', label: 'Quản trị hệ thống', icon: ShieldCheck });
@@ -154,7 +163,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
   const ThemeIcon = THEME_META[theme].icon;
 
   const renderSidebarLinks = (onNavigate?: () => void) => (
-    <nav className="flex flex-1 flex-col gap-1 px-3 py-4">
+    <nav className="flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto px-3 py-4 pb-6">
       <button
         type="button"
         onClick={() => {
@@ -213,8 +222,9 @@ export function Layout({ children }: { children: React.ReactNode }) {
 
   return (
     <div className="app-shell flex min-h-screen bg-[rgb(var(--color-canvas))] text-[rgb(var(--color-text))]">
-      {/* Desktop Sidebar */}
-      <aside className="hidden w-64 shrink-0 flex-col border-r border-zinc-200 bg-white lg:sticky lg:top-0 lg:flex lg:h-screen lg:overflow-y-auto dark:border-zinc-800 dark:bg-zinc-950">
+      {/* Desktop Sidebar — strictly flex-column with independent scrollable nav so footer Pomodoro NEVER overlaps menu links */}
+      {!zenMode && (
+      <aside className="hidden w-64 shrink-0 flex-col border-r border-zinc-200 bg-white lg:sticky lg:top-0 lg:flex lg:h-screen lg:overflow-hidden dark:border-zinc-800 dark:bg-zinc-950">
         {settings.themePack !== 'default' && <div className="festive-ribbon no-print" aria-hidden="true" />}
         <div className="flex h-14 items-center justify-between border-b border-zinc-200 px-4 dark:border-zinc-800">
           <Link to="/" className="flex items-center gap-2.5">
@@ -252,10 +262,12 @@ export function Layout({ children }: { children: React.ReactNode }) {
 
         {renderSidebarLinks()}
 
-        <div className="border-t border-zinc-200 p-3 dark:border-zinc-800">
+        <div className="shrink-0 border-t border-zinc-200 p-3 dark:border-zinc-800">
+          <StudyFocusBar variant="sidebar" zenMode={zenMode} onToggleZen={() => setZenMode((z) => !z)} />
           <div className="mb-2.5 flex items-center justify-between gap-1.5 px-1">
             <EngineBadge />
             <div className="flex items-center gap-1">
+              <NotificationBell />
               <button
                 type="button"
                 onClick={cycleTheme}
@@ -312,6 +324,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
           )}
         </div>
       </aside>
+      )}
 
       {/* Mobile Drawer */}
       {drawerOpen && (
@@ -395,6 +408,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
             </Link>
           </div>
           <div className="flex items-center gap-1.5">
+            <NotificationBell />
             <button
               type="button"
               onClick={() => setPaletteOpen(true)}
@@ -485,7 +499,26 @@ export function Layout({ children }: { children: React.ReactNode }) {
       </div>
 
       <SeasonalEffects />
-      {showFocusBar && <StudyFocusBar />}
+      {zenMode && (
+        <div className="no-print fixed right-4 top-3 z-[80]">
+          <button
+            type="button"
+            onClick={() => {
+              setZenMode(false);
+              if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+            }}
+            className="btn-secondary rounded-full px-3 py-1 text-xs shadow-md"
+          >
+            Thoát Zen Focus
+          </button>
+        </div>
+      )}
+      {zenMode && <StudyFocusBar variant="floating" zenMode={zenMode} onToggleZen={() => setZenMode(false)} />}
+      {showFocusBar && (
+        <div className="lg:hidden">
+          <StudyFocusBar variant="floating" zenMode={zenMode} onToggleZen={() => setZenMode((z) => !z)} />
+        </div>
+      )}
       <SyncGuestModal open={syncOpen} localCounts={localCounts} onClose={() => setSyncOpen(false)} onSynced={refreshGuestCounts} />
       <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} onOpenSettings={() => setSettingsOpen(true)} />
       <SettingsDrawer open={settingsOpen} onClose={() => setSettingsOpen(false)} />
