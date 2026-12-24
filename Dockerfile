@@ -1,9 +1,10 @@
 # ==============================================================================
-# MetaLearn AI — Multi-stage Dockerfile (Render Free/Starter, <256MB RAM runtime)
+# MetaLearn AI v2.0 Production Ultra — Multi-stage Dockerfile
+# © 2026 MetaLearn AI — Phát triển bởi Đội ngũ DNT. Bảo lưu mọi quyền.
 # Stage 1: Build Rust -> WebAssembly (wasm-core)
-# Stage 2: Build React + Vite + TailwindCSS frontend (with bundled WASM)
-# Stage 3: Build Rust Axum backend (rustls, no OpenSSL)
-# Stage 4: Minimal Debian bookworm-slim runtime (~80MB)
+# Stage 2: Build React + Vite + TailwindCSS + Three.js (lazy chunk) frontend
+# Stage 3: Build Rust Axum backend (calamine, lettre rustls, ws — zero OpenSSL)
+# Stage 4: Minimal Debian bookworm-slim non-root runtime (<256MB RAM)
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
@@ -49,6 +50,7 @@ RUN touch src/lib.rs \
 FROM node:22-alpine AS frontend-builder
 
 WORKDIR /app/frontend
+ENV NODE_OPTIONS="--max-old-space-size=2048"
 
 COPY frontend/package*.json ./
 RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi
@@ -68,12 +70,12 @@ ENV CARGO_BUILD_JOBS=2
 
 WORKDIR /app/backend-rs
 
-# No OpenSSL dev libs required (backend uses rustls-tls everywhere)
+# Pure rustls everywhere (lettre, reqwest, mongodb) — zero OpenSSL dev libs needed
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends pkg-config \
+    && apt-get install -y --no-install-recommends pkg-config ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-# Cache backend Rust dependencies first
+# Cache backend Rust dependencies first (including calamine, lettre, dashmap, axum/ws)
 COPY backend-rs/Cargo.toml backend-rs/Cargo.lock* ./
 RUN mkdir -p src \
     && echo "fn main() {}" > src/main.rs \
@@ -87,7 +89,7 @@ RUN touch src/main.rs \
     && (strip target/release/metalearn-backend || true)
 
 # ------------------------------------------------------------------------------
-# Stage 4: runtime (debian:bookworm-slim, non-root)
+# Stage 4: runtime (debian:bookworm-slim, non-root, persistent /app/media)
 # ------------------------------------------------------------------------------
 FROM debian:bookworm-slim AS runtime
 
@@ -95,7 +97,9 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system metalearn \
-    && useradd --system --gid metalearn --home-dir /app --shell /usr/sbin/nologin metalearn
+    && useradd --system --gid metalearn --home-dir /app --shell /usr/sbin/nologin metalearn \
+    && mkdir -p /app/static /app/media \
+    && chown -R metalearn:metalearn /app
 
 WORKDIR /app
 
@@ -106,11 +110,12 @@ USER metalearn
 
 ENV PORT=8080 \
     STATIC_DIR=/app/static \
+    MEDIA_STORAGE_DIR=/app/media \
     RUST_LOG=info
 
 EXPOSE 8080
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD curl -fsS "http://127.0.0.1:${PORT}/api/health" || exit 1
+    CMD curl -fsS "http://127.0.0.1:${PORT}/healthz" || exit 1
 
 CMD ["/app/metalearn-backend"]

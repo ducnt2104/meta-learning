@@ -120,10 +120,15 @@ fn compare_participants(
     let sub_ord =
         (pa.effective_submitted_at_ms() / 1000).cmp(&(pb.effective_submitted_at_ms() / 1000));
 
-    match tie_breaker {
+    let primary_tie = match tie_breaker {
         LeaderboardTieBreaker::DurationAsc => dur_ord.then(sub_ord),
         LeaderboardTieBreaker::SubmittedAsc => sub_ord.then(dur_ord),
-    }
+    };
+    // Deterministic final tie-breaker (does NOT change competition rank, which uses integer-second `tie_key`)
+    primary_tie
+        .then_with(|| pa.effective_duration_ms().cmp(&pb.effective_duration_ms()))
+        .then_with(|| pa.effective_submitted_at_ms().cmp(&pb.effective_submitted_at_ms()))
+        .then_with(|| pa.id.cmp(&pb.id))
 }
 
 fn participant_key(s: &Submission) -> String {
@@ -141,6 +146,7 @@ fn participant_key(s: &Submission) -> String {
 }
 
 /// Legacy single-mode entry point backed directly by `build_azota_leaderboard_v2`.
+#[allow(dead_code)]
 pub fn build_azota_leaderboard(
     submissions: &[Submission],
     mode: LeaderboardMode,

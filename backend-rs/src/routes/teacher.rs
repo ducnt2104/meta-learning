@@ -1,7 +1,13 @@
 use crate::access::can_teacher_manage_student;
-use crate::auth::{generate_short_code, hash_password, normalize_email, normalize_username, AuthUser};
+use crate::auth::{
+    generate_share_code_8_12, hash_password, normalize_custom_code, normalize_email,
+    normalize_username, AuthUser,
+};
 use crate::error::{AppError, AppResult};
-use crate::models::{default_medium, now_iso, Classroom, Exam, QuestionBankItem, Role, Submission, User, UserPublic};
+use crate::models::{
+    default_medium, now_iso, ClassAssignment, ClassPost, ClassSubmission, Classroom, Exam,
+    QuestionBankItem, Role, Submission, User, UserPublic,
+};
 use crate::routes::admin::{BulkUserError, BulkUsersResponse};
 use crate::routes::classroom::can_manage_class;
 use crate::state::AppState;
@@ -22,6 +28,16 @@ pub struct CreateClassRequest {
     pub grade: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default)]
+    pub custom_slug: Option<String>,
+    #[serde(default)]
+    pub join_code: Option<String>,
+    #[serde(default)]
+    pub cover_image: Option<String>,
+    #[serde(default)]
+    pub theme_color: Option<String>,
+    #[serde(default)]
+    pub show_leaderboard: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -30,6 +46,11 @@ pub struct UpdateClassRequest {
     pub subject: Option<String>,
     pub grade: Option<String>,
     pub description: Option<String>,
+    pub custom_slug: Option<String>,
+    pub join_code: Option<String>,
+    pub cover_image: Option<String>,
+    pub theme_color: Option<String>,
+    pub show_leaderboard: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -83,9 +104,39 @@ pub async fn create_class(
 
     let db = state.db.get().await?;
     let col = db.collection::<Classroom>("classes");
-    let join_code = unique_join_code(&col).await?;
-    let now = now_iso();
 
+    let custom_raw = req
+        .custom_slug
+        .as_deref()
+        .or(req.join_code.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (join_code, join_code_normalized, custom_slug) = if let Some(raw_code) = custom_raw {
+        let normalized = normalize_custom_code(raw_code)
+            .map_err(|msg| AppError::validation("INVALID_CLASS_CODE", msg))?;
+        let clash = col
+            .find_one(doc! {
+                "$or": [
+                    { "join_code_normalized": &normalized },
+                    { "join_code": normalized.to_ascii_uppercase() },
+                    { "custom_slug": &normalized }
+                ]
+            })
+            .await?;
+        if clash.is_some() {
+            return Err(AppError::conflict(format!(
+                "Mã lớp '{normalized}' đã tồn tại. Vui lòng chọn mã khác."
+            )));
+        }
+        (normalized.clone(), Some(normalized.clone()), Some(normalized))
+    } else {
+        let auto_code = unique_join_code(&col).await?;
+        let norm = auto_code.to_ascii_lowercase();
+        (auto_code, Some(norm), None)
+    };
+
+    let now = now_iso();
     let classroom = Classroom {
         id: Uuid::new_v4().to_string(),
         name,
@@ -95,6 +146,11 @@ pub async fn create_class(
         teacher_id: auth.user.id.clone(),
         teacher_name: auth.user.full_name.clone(),
         join_code,
+        join_code_normalized,
+        custom_slug,
+        cover_image: req.cover_image.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        theme_color: req.theme_color.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        show_leaderboard: req.show_leaderboard.unwrap_or(true),
         student_ids: vec![],
         school_year: String::new(),
         join_mode: crate::models::ClassJoinMode::AutoJoin,
@@ -108,10 +164,20 @@ pub async fn create_class(
     Ok(Json(classroom))
 }
 
-async fn unique_join_code(col: &mongodb::Collection<Classroom>) -> AppResult<String> {
-    for _ in 0..10 {
-        let code = generate_short_code(6);
-        if col.find_one(doc! { "join_code": &code }).await?.is_none() {
+pub(crate) async fn unique_join_code(col: &mongodb::Collection<Classroom>) -> AppResult<String> {
+    for _ in 0..16 {
+        let code = generate_share_code_8_12(10);
+        let norm = code.to_ascii_lowercase();
+        if col
+            .find_one(doc! {
+                "$or": [
+                    { "join_code": &code },
+                    { "join_code_normalized": &norm }
+                ]
+            })
+            .await?
+            .is_none()
+        {
             return Ok(code);
         }
     }
@@ -192,6 +258,51 @@ pub async fn update_class(
     if let Some(description) = req.description {
         set_doc.insert("description", description.trim());
     }
+    if let Some(cover) = req.cover_image {
+        let trimmed = cover.trim();
+        if trimmed.is_empty() {
+            set_doc.insert("cover_image", mongodb::bson::Bson::Null);
+        } else {
+            set_doc.insert("cover_image", trimmed);
+        }
+    }
+    if let Some(color) = req.theme_color {
+        let trimmed = color.trim();
+        if trimmed.is_empty() {
+            set_doc.insert("theme_color", mongodb::bson::Bson::Null);
+        } else {
+            set_doc.insert("theme_color", trimmed);
+        }
+    }
+    if let Some(show_lb) = req.show_leaderboard {
+        set_doc.insert("show_leaderboard", show_lb);
+    }
+    if let Some(raw_slug) = req.custom_slug.or(req.join_code) {
+        let trimmed = raw_slug.trim();
+        if !trimmed.is_empty() {
+            let normalized = normalize_custom_code(trimmed)
+                .map_err(|msg| AppError::validation("INVALID_CLASS_CODE", msg))?;
+            let clash = col
+                .find_one(doc! {
+                    "id": { "$ne": &id },
+                    "$or": [
+                        { "join_code_normalized": &normalized },
+                        { "join_code": normalized.to_ascii_uppercase() },
+                        { "join_code": &normalized },
+                        { "custom_slug": &normalized }
+                    ]
+                })
+                .await?;
+            if clash.is_some() {
+                return Err(AppError::conflict(format!(
+                    "Mã lớp '{normalized}' đã được lớp khác sử dụng."
+                )));
+            }
+            set_doc.insert("join_code", &normalized);
+            set_doc.insert("join_code_normalized", &normalized);
+            set_doc.insert("custom_slug", &normalized);
+        }
+    }
 
     col.update_one(doc! { "id": &id }, doc! { "$set": set_doc }).await?;
     let updated = col
@@ -217,6 +328,19 @@ pub async fn delete_class(
         return Err(AppError::forbidden("FORBIDDEN", "Bạn không sở hữu lớp học này."));
     }
     col.delete_one(doc! { "id": &id }).await?;
+    // Cascade cleanup orphaned classroom posts, assignments, and student submissions
+    let _ = db
+        .collection::<ClassPost>("class_posts")
+        .delete_many(doc! { "class_id": &id })
+        .await;
+    let _ = db
+        .collection::<ClassAssignment>("class_assignments")
+        .delete_many(doc! { "class_id": &id })
+        .await;
+    let _ = db
+        .collection::<ClassSubmission>("class_submissions")
+        .delete_many(doc! { "class_id": &id })
+        .await;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
@@ -225,14 +349,23 @@ pub async fn join_class(
     auth: AuthUser,
     Json(req): Json<JoinClassRequest>,
 ) -> AppResult<Json<Classroom>> {
-    let code = req.join_code.trim().to_ascii_uppercase();
-    if code.is_empty() {
-        return Err(AppError::bad_request("Vui lòng nhập mã lớp 6 ký tự."));
+    let raw = req.join_code.trim();
+    if raw.is_empty() {
+        return Err(AppError::bad_request("Vui lòng nhập mã lớp hoặc đường dẫn lớp học."));
     }
+    let upper = raw.to_ascii_uppercase();
+    let norm = normalize_custom_code(raw).unwrap_or_else(|_| raw.to_ascii_lowercase());
     let db = state.db.get().await?;
     let col = db.collection::<Classroom>("classes");
     let existing = col
-        .find_one(doc! { "join_code": &code })
+        .find_one(doc! {
+            "$or": [
+                { "join_code_normalized": &norm },
+                { "join_code": &upper },
+                { "join_code": raw },
+                { "custom_slug": &norm }
+            ]
+        })
         .await?
         .ok_or_else(|| AppError::not_found("Không tìm thấy lớp học với mã này."))?;
 
@@ -260,7 +393,7 @@ pub async fn join_class(
             &[existing.teacher_id.clone()],
             crate::models::NotificationKind::ClassJoinRequest,
             &format!("Yêu cầu tham gia lớp {}", existing.name),
-            &format!("{} đã gửi yêu cầu tham gia lớp bằng mã {}.", auth.user.full_name, code),
+            &format!("{} đã gửi yêu cầu tham gia lớp bằng mã {}.", auth.user.full_name, existing.join_code),
             Some(format!("/classes/{}", existing.id)),
         )
         .await;
@@ -894,6 +1027,11 @@ pub async fn create_class_student(
         role: Role::Student,
         password_hash: hash_password(&req.password)?,
         is_active: true,
+        email_verified: false,
+        education_level: String::new(),
+        grade_level: String::new(),
+        school_name: None,
+        token_version: 0,
         created_at: now.clone(),
         updated_at: now.clone(),
     };
@@ -956,7 +1094,8 @@ pub async fn bulk_create_class_students(
             continue;
         }
         let password = if item.password.trim().is_empty() {
-            "HocSinh@123".to_string()
+            // Zero hardcoded passwords: generate a secure random temporary password per student
+            format!("ML{}!", generate_share_code_8_12(10))
         } else {
             item.password.trim().to_string()
         };
@@ -1003,6 +1142,11 @@ pub async fn bulk_create_class_students(
             role: Role::Student,
             password_hash: hash_password(&password)?,
             is_active: true,
+            email_verified: false,
+            education_level: String::new(),
+            grade_level: String::new(),
+            school_name: None,
+            token_version: 0,
             created_at: now.clone(),
             updated_at: now.clone(),
         };

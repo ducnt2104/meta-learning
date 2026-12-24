@@ -5,10 +5,11 @@ import {
   BarChart3,
   BookOpen,
   BookX,
-  Database,
   Edit3,
   FileCheck2,
   FilePlus2,
+  Flame,
+  FlaskConical,
   KeyRound,
   Plus,
   QrCode,
@@ -31,13 +32,35 @@ import { EmptyState } from '@/components/EmptyState';
 import { QrModal } from '@/components/QrModal';
 import { ConfirmModal } from '@/components/ConfirmModal';
 import { useAuth } from '@/contexts/AuthContext';
+import { useTheme } from '@/contexts/ThemeContext';
 import { useToast } from '@/contexts/ToastContext';
 import { api } from '@/lib/api';
 import { formatDateShort, formatDateTime, formatDurationSeconds, formatScore } from '@/lib/format';
 import type { ClassItem, Exam, LearningPath, SubmissionResult } from '@/types';
 
+interface OverviewResponse {
+  focus?: {
+    total_sessions: number;
+    total_effective_seconds: number;
+    avg_purity_percent: number;
+    streak_days: number;
+  };
+  mastery_by_subject?: Array<{ subject: string; avg_score: number; attempts: number }>;
+  upcoming_deadlines?: Array<{
+    assignment_id: string;
+    class_id: string;
+    class_name: string;
+    title: string;
+    kind: string;
+    due_at: string;
+    exam_share_code?: string | null;
+  }>;
+  sm2_due_items?: Array<{ id: string; topic: string; concept: string; interval_days: number; ease_factor: number }>;
+}
+
 export function StudentDashboardPage() {
   const { user } = useAuth();
+  const { settings } = useTheme();
   const toast = useToast();
 
   const [loading, setLoading] = useState(true);
@@ -45,12 +68,7 @@ export function StudentDashboardPage() {
   const [paths, setPaths] = useState<LearningPath[]>([]);
   const [classes, setClasses] = useState<ClassItem[]>([]);
   const [myExams, setMyExams] = useState<Exam[]>([]);
-  const [overview, setOverview] = useState<{
-    focus: { total_sessions: number; total_effective_seconds: number; avg_purity_percent: number; streak_days: number };
-    mastery_by_subject: Array<{ subject: string; avg_score: number; attempts: number }>;
-    upcoming_deadlines: Array<{ assignment_id: string; class_id: string; class_name: string; title: string; kind: string; due_at: string; exam_share_code?: string | null }>;
-    sm2_due_items: Array<{ id: string; topic: string; concept: string; interval_days: number; ease_factor: number }>;
-  } | null>(null);
+  const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [qrExam, setQrExam] = useState<Exam | null>(null);
   const [deleteExamTarget, setDeleteExamTarget] = useState<Exam | null>(null);
   const [joinCode, setJoinCode] = useState('');
@@ -64,7 +82,7 @@ export function StudentDashboardPage() {
         api.get<LearningPath[] | { paths?: LearningPath[] }>('/api/learning/paths'),
         api.get<ClassItem[] | { classes?: ClassItem[] }>('/api/classes'),
         api.get<Exam[] | { exams?: Exam[] }>('/api/exams'),
-        api.get<NonNullable<typeof overview>>('/api/analytics/overview'),
+        api.get<OverviewResponse>('/api/analytics/overview'),
       ]);
       if (subRes.status === 'fulfilled') {
         const val = subRes.value;
@@ -90,22 +108,22 @@ export function StudentDashboardPage() {
     }
   }, []);
 
+  useEffect(() => {
+    loadData();
+  }, [loadData]);
+
   const handleDeleteMyExam = async () => {
     if (!deleteExamTarget) return;
     try {
       await api.delete(`/api/exams/${deleteExamTarget.id}`);
       setMyExams((prev) => prev.filter((e) => e.id !== deleteExamTarget.id));
-      toast.success('Đã xóa đề thi');
+      toast.success('Đã xóa đề thi.');
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Không thể xóa đề thi');
+      toast.error(err instanceof Error ? err.message : 'Không thể xóa đề thi.');
     } finally {
       setDeleteExamTarget(null);
     }
   };
-
-  useEffect(() => {
-    loadData();
-  }, [loadData]);
 
   const handleJoinClass = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -114,11 +132,11 @@ export function StudentDashboardPage() {
     setJoining(true);
     try {
       await api.post('/api/classes/join', { join_code: cleaned });
-      toast.success(`Đã tham gia lớp học với mã ${cleaned}!`);
+      toast.success(`Đã tham gia lớp học mã ${cleaned}.`);
       setJoinCode('');
       loadData();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Mã lớp không hợp lệ');
+      toast.error(err instanceof Error ? err.message : 'Mã lớp không hợp lệ.');
     } finally {
       setJoining(false);
     }
@@ -136,6 +154,10 @@ export function StudentDashboardPage() {
   const avgScore =
     chartData.length > 0 ? chartData.reduce((a, b) => a + b.score, 0) / chartData.length : null;
 
+  const dueReviewItems = overview?.sm2_due_items || [];
+  const upcomingDeadlines = overview?.upcoming_deadlines || [];
+  const masteryBySubject = overview?.mastery_by_subject || [];
+
   if (loading) {
     return (
       <Layout>
@@ -147,120 +169,151 @@ export function StudentDashboardPage() {
   return (
     <Layout>
       <div className="space-y-8">
-        {/* Header */}
+        {/* Header & Quick Shortcuts */}
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
-            <h1 className="text-2xl font-semibold text-zinc-900 dark:text-zinc-100">
+            <h1 className="text-2xl font-semibold text-ink">
               Xin chào, {user?.full_name || user?.username}
             </h1>
-            <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
-              Theo dõi điểm số, lớp học đã tham gia và các lộ trình học thích ứng AI.
+            <p className="mt-1 text-sm text-ink-muted">
+              Tổng quan tiến độ học tập, lịch ôn hôm nay và bài thi gần đây của bạn.
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
-            <Link to="/mistakes" className="btn-secondary text-xs">
+            <Link to="/library" className="btn-secondary min-h-[38px] text-xs">
+              <FlaskConical className="h-3.5 w-3.5" /> Thư viện 2D/3D
+            </Link>
+            <Link to="/mistakes" className="btn-secondary min-h-[38px] text-xs">
               <BookX className="h-3.5 w-3.5" /> Sổ tay câu sai
             </Link>
-            <Link to="/banks" className="btn-secondary text-xs">
-              <Database className="h-3.5 w-3.5" /> Ngân hàng & Ma trận
+            <Link to="/join" className="btn-secondary min-h-[38px] text-xs">
+              <KeyRound className="h-3.5 w-3.5" /> Vào phòng thi
             </Link>
-            <Link to="/exams/new" className="btn-secondary text-xs">
-              <FilePlus2 className="h-3.5 w-3.5" /> Tạo đề mới
-            </Link>
-            <Link to="/join" className="btn-secondary text-xs">
-              <KeyRound className="h-3.5 w-3.5" /> Nhập mã thi
-            </Link>
-            <Link to="/learn" className="btn-accent text-xs">
+            <Link to="/learn" className="btn-accent min-h-[38px] text-xs">
               <Sparkles className="h-3.5 w-3.5" /> Học chủ đề mới
             </Link>
           </div>
         </div>
 
-        {/* KPI Cards */}
+        {/* Real KPI Cards */}
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
           <div className="card p-5">
-            <p className="text-xs text-zinc-500 dark:text-zinc-400">Giờ tập trung thực</p>
-            <p className="mt-1 font-mono text-2xl font-bold tabular-nums text-emerald-600 dark:text-emerald-400">
-              {overview ? `${(overview.focus.total_effective_seconds / 3600).toFixed(1)}h` : '0.0h'}
+            <p className="flex items-center gap-1.5 text-xs text-ink-muted">
+              <Flame className="h-3.5 w-3.5 text-secondary-500" /> Chuỗi ngày học
             </p>
-            <p className="text-[11px] text-zinc-400">
-              Purity {overview?.focus.avg_purity_percent ?? 0}% • Streak {overview?.focus.streak_days ?? 0} ngày
+            <p className="mt-1 font-mono text-2xl font-bold tabular-nums text-ink">
+              {overview?.focus?.streak_days ?? 0} ngày
+            </p>
+            <p className="text-[11px] text-ink-muted">
+              Tập trung {overview?.focus ? `${(overview.focus.total_effective_seconds / 3600).toFixed(1)} giờ` : '0.0 giờ'}
             </p>
           </div>
+
           <div className="card p-5">
-            <p className="text-xs text-zinc-500 dark:text-zinc-400">Điểm trung bình</p>
-            <p className="mt-1 font-mono text-2xl font-bold tabular-nums text-accent-600 dark:text-accent-400">
+            <p className="text-xs text-ink-muted">Cần ôn hôm nay</p>
+            <p className="mt-1 font-mono text-2xl font-bold tabular-nums text-accent-600">
+              {dueReviewItems.length}
+            </p>
+            <Link to="/mistakes" className="text-[11px] font-medium text-accent-600 hover:underline">
+              Mở sổ tay ôn tập →
+            </Link>
+          </div>
+
+          <div className="card p-5">
+            <p className="text-xs text-ink-muted">Điểm trung bình</p>
+            <p className="mt-1 font-mono text-2xl font-bold tabular-nums text-status-success">
               {avgScore !== null ? formatScore(avgScore) : '—'}
             </p>
-            <p className="text-[11px] text-zinc-400">{submissions.length} bài thi đã nộp</p>
+            <p className="text-[11px] text-ink-muted">{submissions.length} bài thi đã nộp</p>
           </div>
+
           <div className="card p-5">
-            <p className="text-xs text-zinc-500 dark:text-zinc-400">Lộ trình AI đã lưu</p>
-            <p className="mt-1 font-mono text-2xl font-bold tabular-nums">{paths.length}</p>
-          </div>
-          <div className="card p-5">
-            <p className="text-xs text-zinc-500 dark:text-zinc-400">Lớp học đang tham gia</p>
-            <p className="mt-1 font-mono text-2xl font-bold tabular-nums">{classes.length}</p>
-            <Link to="/classes" className="text-[11px] font-medium text-accent-600 hover:underline dark:text-accent-400">
-              Mở Lớp học LMS →
+            <p className="text-xs text-ink-muted">Lớp học đang tham gia</p>
+            <p className="mt-1 font-mono text-2xl font-bold tabular-nums text-ink">{classes.length}</p>
+            <Link to="/classes" className="text-[11px] font-medium text-accent-600 hover:underline">
+              Xem danh sách lớp →
             </Link>
           </div>
         </div>
 
-        {/* Real Deadlines, Mastery & SM-2 Spaced Repetition */}
-        {overview && (overview.upcoming_deadlines.length > 0 || overview.sm2_due_items.length > 0 || overview.mastery_by_subject.length > 0) && (
+        {/* Today's Review, Upcoming Deadlines & Mastery */}
+        {(upcomingDeadlines.length > 0 || dueReviewItems.length > 0 || masteryBySubject.length > 0) && (
           <div className="grid gap-4 lg:grid-cols-3">
-            <div className="card p-4 space-y-2.5">
-              <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">Hạn nộp sắp tới ({overview.upcoming_deadlines.length})</h3>
-              {overview.upcoming_deadlines.length === 0 ? (
-                <p className="text-xs text-zinc-500">Không có bài tập trễ hay sắp đến hạn.</p>
+            <div className="card space-y-2.5 p-4">
+              <h2 className="text-sm font-semibold text-ink">Hạn nộp sắp tới ({upcomingDeadlines.length})</h2>
+              {upcomingDeadlines.length === 0 ? (
+                <p className="text-xs text-ink-muted">Chưa có bài tập nào sắp đến hạn.</p>
               ) : (
-                overview.upcoming_deadlines.slice(0, 5).map((d) => (
-                  <Link key={d.assignment_id} to={d.exam_share_code ? `/exam/${d.exam_share_code}` : `/classes/${d.class_id}`} className="block rounded-lg border border-zinc-200 p-2.5 text-xs hover:border-accent-400 dark:border-zinc-800">
-                    <p className="font-semibold text-zinc-900 dark:text-zinc-100">{d.title}</p>
-                    <p className="text-[11px] text-zinc-500">{d.class_name} • Hạn: {formatDateTime(d.due_at)}</p>
+                upcomingDeadlines.slice(0, 5).map((d) => (
+                  <Link
+                    key={d.assignment_id}
+                    to={d.exam_share_code ? `/exam/${d.exam_share_code}` : `/classes/${d.class_id}`}
+                    className="block rounded-lg border border-line p-2.5 text-xs hover:border-accent-500"
+                  >
+                    <p className="font-semibold text-ink">{d.title}</p>
+                    <p className="text-[11px] text-ink-muted">
+                      {d.class_name} • Hạn: {formatDateTime(d.due_at)}
+                    </p>
                   </Link>
                 ))
               )}
             </div>
 
-            <div className="card p-4 space-y-2.5">
-              <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">Năng lực theo môn (thật)</h3>
-              {overview.mastery_by_subject.length === 0 ? (
-                <p className="text-xs text-zinc-500">Làm thêm bài thi để hiển thị biểu đồ năng lực.</p>
+            <div className="card space-y-2.5 p-4">
+              <h2 className="text-sm font-semibold text-ink">Kết quả theo môn học</h2>
+              {masteryBySubject.length === 0 ? (
+                <p className="text-xs text-ink-muted">Hoàn thành thêm bài thi để xem thống kê theo môn.</p>
               ) : (
-                overview.mastery_by_subject.map((m) => (
+                masteryBySubject.map((m) => (
                   <div key={m.subject} className="space-y-1 text-xs">
-                    <div className="flex justify-between"><span>{m.subject}</span><span className="font-mono font-semibold">{m.avg_score}/10 ({m.attempts} bài)</span></div>
-                    <div className="h-1.5 w-full rounded-full bg-zinc-200 dark:bg-zinc-800">
-                      <div className="h-1.5 rounded-full bg-accent-600" style={{ width: `${Math.min(100, m.avg_score * 10)}%` }} />
+                    <div className="flex justify-between">
+                      <span className="text-ink-secondary">{m.subject}</span>
+                      <span className="font-mono font-semibold tabular-nums text-ink">
+                        {m.avg_score}/10 ({m.attempts} bài)
+                      </span>
+                    </div>
+                    <div className="h-1.5 w-full rounded-full bg-surface-muted">
+                      <div
+                        className="h-1.5 rounded-full bg-accent-600"
+                        style={{ width: `${Math.min(100, m.avg_score * 10)}%` }}
+                      />
                     </div>
                   </div>
                 ))
               )}
             </div>
 
-            <div className="card p-4 space-y-2.5">
-              <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">Ôn tập ngắt quãng SM-2 ({overview.sm2_due_items.length})</h3>
-              {overview.sm2_due_items.length === 0 ? (
-                <p className="text-xs text-zinc-500">Chưa có thẻ kiến thức nào đến hạn ôn.</p>
+            <div className="card space-y-2.5 p-4">
+              <h2 className="text-sm font-semibold text-ink">Ôn tập đến hạn hôm nay ({dueReviewItems.length})</h2>
+              {dueReviewItems.length === 0 ? (
+                <p className="text-xs text-ink-muted">Bạn đã hoàn thành hết thẻ cần ôn hôm nay.</p>
               ) : (
-                overview.sm2_due_items.slice(0, 4).map((it) => (
-                  <div key={it.id} className="rounded-lg border border-zinc-200 p-2.5 text-xs space-y-1.5 dark:border-zinc-800">
-                    <p className="font-semibold">{it.concept} <span className="font-normal text-zinc-400">({it.topic})</span></p>
-                    <div className="flex gap-1">
-                      {[1, 3, 5].map((q) => (
+                dueReviewItems.slice(0, 4).map((it) => (
+                  <div key={it.id} className="space-y-1.5 rounded-lg border border-line p-2.5 text-xs">
+                    <p className="font-semibold text-ink">
+                      {it.concept} <span className="font-normal text-ink-muted">({it.topic})</span>
+                    </p>
+                    <div className="flex gap-1.5">
+                      {[
+                        { q: 1, label: 'Chưa nhớ' },
+                        { q: 3, label: 'Tạm nhớ' },
+                        { q: 5, label: 'Đã thuộc' },
+                      ].map((btn) => (
                         <button
-                          key={q}
+                          key={btn.q}
                           type="button"
                           onClick={async () => {
-                            await api.post(`/api/analytics/sm2/${it.id}/review`, { quality: q });
-                            toast.success(`Đã cập nhật lịch ôn SM-2 cho "${it.concept}"!`);
-                            loadData();
+                            try {
+                              await api.post(`/api/analytics/sm2/${it.id}/review`, { quality: btn.q });
+                              toast.success(`Đã cập nhật lịch ôn "${it.concept}".`);
+                              loadData();
+                            } catch {
+                              toast.error('Chưa thể cập nhật trạng thái ôn tập.');
+                            }
                           }}
-                          className="rounded border border-zinc-300 px-2 py-0.5 text-[10px] hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
+                          className="rounded border border-line px-2 py-0.5 text-[11px] text-ink-secondary hover:bg-surface-muted hover:text-ink"
                         >
-                          {q === 1 ? 'Quên' : q === 3 ? 'Tạm nhớ' : 'Rất thuộc'}
+                          {btn.label}
                         </button>
                       ))}
                     </div>
@@ -271,23 +324,23 @@ export function StudentDashboardPage() {
           </div>
         )}
 
-        {/* Progress Chart & Join Class */}
+        {/* Score Trend Chart & Join Class */}
         <div className="grid gap-6 lg:grid-cols-[1fr_320px]">
           <div className="card p-5">
-            <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">Tiến bộ điểm số theo thời gian</h2>
+            <h2 className="text-base font-semibold text-ink">Tiến bộ điểm số theo thời gian</h2>
             {chartData.length > 0 ? (
               <div className="mt-4 h-64 w-full">
                 <ResponsiveContainer width="100%" height="100%">
                   <LineChart data={chartData} margin={{ top: 10, right: 16, left: -12, bottom: 0 }}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="rgba(113,113,122,0.2)" />
-                    <XAxis dataKey="label" tick={{ fontSize: 12, fill: '#71717a' }} />
-                    <YAxis domain={[0, 10]} tick={{ fontSize: 12, fill: '#71717a' }} />
+                    <CartesianGrid strokeDasharray="3 3" stroke="rgb(var(--color-border))" />
+                    <XAxis dataKey="label" tick={{ fontSize: 12, fill: 'rgb(var(--color-text-muted))' }} />
+                    <YAxis domain={[0, 10]} tick={{ fontSize: 12, fill: 'rgb(var(--color-text-muted))' }} />
                     <Tooltip
                       contentStyle={{
-                        backgroundColor: '#18181b',
-                        borderColor: '#27272a',
+                        backgroundColor: 'rgb(var(--color-surface))',
+                        borderColor: 'rgb(var(--color-border))',
                         borderRadius: '0.75rem',
-                        color: '#fafafa',
+                        color: 'rgb(var(--color-text))',
                         fontSize: '12px',
                       }}
                     />
@@ -295,9 +348,10 @@ export function StudentDashboardPage() {
                       type="monotone"
                       dataKey="score"
                       name="Điểm"
-                      stroke="#2d84f5"
+                      stroke="rgb(var(--accent-600))"
                       strokeWidth={2.5}
-                      dot={{ r: 4, fill: '#2d84f5' }}
+                      dot={{ r: 4, fill: 'rgb(var(--accent-600))' }}
+                      isAnimationActive={!settings.lowSpecMode}
                     />
                   </LineChart>
                 </ResponsiveContainer>
@@ -307,7 +361,12 @@ export function StudentDashboardPage() {
                 <EmptyState
                   icon={FileCheck2}
                   title="Chưa có dữ liệu điểm số"
-                  description="Hoàn thành một đề thi có công bố điểm để biểu đồ tiến bộ được vẽ tự động."
+                  description="Hoàn thành một đề thi có công bố điểm để biểu đồ tiến bộ tự động hiển thị."
+                  action={
+                    <Link to="/join" className="btn-accent text-xs">
+                      Vào phòng thi ngay
+                    </Link>
+                  }
                 />
               </div>
             )}
@@ -315,38 +374,37 @@ export function StudentDashboardPage() {
 
           <div className="card flex flex-col justify-between p-5">
             <div>
-              <h2 className="flex items-center gap-2 text-base font-semibold text-zinc-900 dark:text-zinc-100">
-                <Users className="h-4 w-4 text-accent-600 dark:text-accent-400" />
+              <h2 className="flex items-center gap-2 text-base font-semibold text-ink">
+                <Users className="h-4 w-4 text-accent-600" />
                 Tham gia lớp học
               </h2>
-              <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
-                Nhập mã lớp (6 ký tự) do giáo viên cung cấp.
-              </p>
+              <p className="mt-1 text-xs text-ink-muted">Nhập mã mời do giáo viên cung cấp.</p>
               <form onSubmit={handleJoinClass} className="mt-3 flex gap-2">
                 <input
                   className="input font-mono uppercase tracking-wider"
-                  placeholder="CLS123"
+                  placeholder="Nhập mã lớp..."
                   value={joinCode}
                   onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
                 />
-                <button type="submit" disabled={joining} className="btn-primary shrink-0 px-3 text-xs">
+                <button type="submit" disabled={joining} className="btn-accent shrink-0 px-3 text-xs">
                   <Plus className="h-4 w-4" />
                 </button>
               </form>
 
               <div className="mt-5 space-y-2">
-                <p className="text-xs font-medium text-zinc-500">Lớp của tôi ({classes.length})</p>
+                <p className="text-xs font-medium text-ink-muted">Lớp của tôi ({classes.length})</p>
                 {classes.length === 0 ? (
-                  <p className="text-xs italic text-zinc-400">Bạn chưa tham gia lớp học nào.</p>
+                  <p className="text-xs text-ink-muted">Bạn chưa tham gia lớp học nào.</p>
                 ) : (
                   classes.map((cls) => (
-                    <div
+                    <Link
                       key={cls.id}
-                      className="flex items-center justify-between rounded-lg border border-zinc-200 bg-zinc-50/70 px-3 py-2 text-xs dark:border-zinc-800 dark:bg-zinc-950"
+                      to={`/classes/${cls.id}`}
+                      className="flex items-center justify-between rounded-lg border border-line bg-surface-muted/40 px-3 py-2 text-xs hover:border-accent-500"
                     >
-                      <span className="truncate font-medium">{cls.name}</span>
-                      <span className="font-mono text-zinc-500">{cls.join_code}</span>
-                    </div>
+                      <span className="truncate font-medium text-ink">{cls.name}</span>
+                      <span className="font-mono text-ink-muted">{cls.join_code}</span>
+                    </Link>
                   ))
                 )}
               </div>
@@ -354,18 +412,14 @@ export function StudentDashboardPage() {
           </div>
         </div>
 
-        {/* My Created Exams (Student Self-Creation) */}
+        {/* My Self-Created Exams */}
         <div className="card p-5">
           <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">
-                Đề thi tôi tự tạo ({myExams.length})
-              </h2>
-              <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                Tự tạo đề luyện tập riêng tư hoặc chia sẻ mã phòng cho bạn bè thi đua kèm bảng xếp hạng.
-              </p>
+              <h2 className="text-base font-semibold text-ink">Đề thi tôi tự tạo ({myExams.length})</h2>
+              <p className="text-xs text-ink-muted">Tạo đề tự luyện hoặc chia sẻ mã phòng cho nhóm bạn cùng ôn.</p>
             </div>
-            <Link to="/exams/new" className="btn-primary text-xs">
+            <Link to="/exams/new" className="btn-accent min-h-[36px] text-xs">
               <FilePlus2 className="h-3.5 w-3.5" /> Tạo đề mới
             </Link>
           </div>
@@ -373,59 +427,57 @@ export function StudentDashboardPage() {
             <EmptyState
               icon={FilePlus2}
               title="Bạn chưa tự tạo đề nào"
-              description="Nhấn “Tạo đề mới” hoặc mở “Sổ tay câu sai” để tạo nhanh đề ôn tập cá nhân."
+              description="Tạo nhanh bộ câu hỏi ôn tập cá nhân hoặc xuất từ sổ tay câu sai."
             />
           ) : (
             <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-3">
               {myExams.map((ex) => (
                 <div
                   key={ex.id}
-                  className="flex flex-col justify-between rounded-xl border border-zinc-200 bg-zinc-50/60 p-4 dark:border-zinc-800 dark:bg-zinc-950/50"
+                  className="flex flex-col justify-between rounded-xl border border-line bg-surface-muted/40 p-4"
                 >
                   <div>
                     <div className="flex items-start justify-between gap-2">
-                      <p className="line-clamp-2 text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-                        {ex.title}
-                      </p>
-                      <span className="shrink-0 rounded bg-zinc-200/80 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-zinc-700 dark:bg-zinc-800 dark:text-zinc-200">
+                      <p className="line-clamp-2 text-sm font-semibold text-ink">{ex.title}</p>
+                      <span className="shrink-0 rounded bg-surface px-1.5 py-0.5 font-mono text-[11px] font-semibold text-ink-secondary">
                         {ex.share_code}
                       </span>
                     </div>
-                    <p className="mt-1 text-xs text-zinc-500">
-                      {(ex.question_count ?? ex.questions?.length ?? 0)} câu • {ex.duration_minutes} phút •{' '}
-                      {ex.exam_mode === 'PRACTICE' ? 'Luyện tập' : 'Phòng thi'}
+                    <p className="mt-1 text-xs text-ink-muted">
+                      {ex.question_count ?? ex.questions?.length ?? 0} câu •{' '}
+                      {ex.duration_minutes ? `${ex.duration_minutes} phút` : 'Không giới hạn'}
                     </p>
                   </div>
                   <div className="mt-3 flex flex-wrap items-center gap-1.5">
-                    <Link to={`/exam/${ex.share_code}`} className="btn-accent px-2.5 py-1 text-[11px]">
+                    <Link to={`/exam/${ex.share_code}`} className="btn-accent min-h-[32px] px-2.5 py-1 text-[11px]">
                       Làm bài
                     </Link>
                     <button
                       type="button"
                       onClick={() => setQrExam(ex)}
-                      className="btn-secondary px-2 py-1 text-[11px]"
+                      className="btn-secondary min-h-[32px] px-2 py-1 text-[11px]"
                       title="Chia sẻ mã & QR"
                     >
                       <QrCode className="h-3.5 w-3.5" />
                     </button>
                     <Link
                       to={`/exams/${ex.id}/edit`}
-                      className="btn-secondary px-2 py-1 text-[11px]"
+                      className="btn-secondary min-h-[32px] px-2 py-1 text-[11px]"
                       title="Sửa đề"
                     >
                       <Edit3 className="h-3.5 w-3.5" />
                     </Link>
                     <Link
                       to={`/exams/${ex.id}/analytics`}
-                      className="btn-secondary px-2 py-1 text-[11px]"
-                      title="Phân tích & BXH"
+                      className="btn-secondary min-h-[32px] px-2 py-1 text-[11px]"
+                      title="Phân tích kết quả"
                     >
                       <BarChart3 className="h-3.5 w-3.5" />
                     </Link>
                     <button
                       type="button"
                       onClick={() => setDeleteExamTarget(ex)}
-                      className="btn-secondary ml-auto px-2 py-1 text-[11px] text-rose-600 hover:text-rose-700 dark:text-rose-400"
+                      className="btn-secondary ml-auto min-h-[32px] px-2 py-1 text-[11px] text-status-danger"
                       title="Xóa đề"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
@@ -440,33 +492,33 @@ export function StudentDashboardPage() {
         {/* Recent Submissions & Saved Paths */}
         <div className="grid gap-6 lg:grid-cols-2">
           <div className="card p-5">
-            <h2 className="mb-4 text-base font-semibold text-zinc-900 dark:text-zinc-100">Lịch sử nộp bài gần đây</h2>
+            <h2 className="mb-4 text-base font-semibold text-ink">Lịch sử nộp bài gần đây</h2>
             {submissions.length === 0 ? (
               <EmptyState icon={FileCheck2} title="Chưa có bài nộp nào" />
             ) : (
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-xs">
                   <thead>
-                    <tr className="border-b border-zinc-200 text-zinc-500 dark:border-zinc-800">
+                    <tr className="border-b border-line text-ink-muted">
                       <th className="pb-2 font-medium">Đề thi</th>
                       <th className="pb-2 font-medium text-right">Điểm</th>
                       <th className="pb-2 font-medium text-right">Thời gian</th>
                       <th className="pb-2 font-medium text-right">Ngày nộp</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/70">
+                  <tbody className="divide-y divide-line">
                     {submissions.slice(0, 10).map((s) => (
                       <tr key={s.id}>
-                        <td className="py-2.5 pr-3 font-medium text-zinc-900 dark:text-zinc-100">
+                        <td className="py-2.5 pr-3 font-medium text-ink">
                           {s.exam_title || s.share_code || 'Bài thi'}
                         </td>
-                        <td className="py-2.5 text-right font-mono font-semibold tabular-nums text-accent-600 dark:text-accent-400">
+                        <td className="py-2.5 text-right font-mono font-semibold tabular-nums text-accent-600">
                           {s.score !== null ? formatScore(s.score) : 'Ẩn'}
                         </td>
-                        <td className="py-2.5 text-right font-mono tabular-nums text-zinc-500">
+                        <td className="py-2.5 text-right font-mono tabular-nums text-ink-muted">
                           {formatDurationSeconds(s.time_spent_seconds || 0)}
                         </td>
-                        <td className="py-2.5 text-right text-zinc-500">
+                        <td className="py-2.5 text-right text-ink-muted">
                           {formatDateTime(s.submitted_at || s.created_at)}
                         </td>
                       </tr>
@@ -479,13 +531,22 @@ export function StudentDashboardPage() {
 
           <div className="card p-5">
             <div className="mb-4 flex items-center justify-between">
-              <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">Lộ trình học thích ứng</h2>
-              <Link to="/learn" className="text-xs font-medium text-accent-600 hover:underline dark:text-accent-400">
+              <h2 className="text-base font-semibold text-ink">Lộ trình học thích ứng</h2>
+              <Link to="/learn" className="text-xs font-medium text-accent-600 hover:underline">
                 Xem tất cả
               </Link>
             </div>
             {paths.length === 0 ? (
-              <EmptyState icon={BookOpen} title="Chưa có lộ trình học" />
+              <EmptyState
+                icon={BookOpen}
+                title="Chưa có lộ trình học"
+                description="Tạo lộ trình cá nhân hóa đầu tiên để theo dõi tiến độ từng chuyên đề."
+                action={
+                  <Link to="/learn" className="btn-accent text-xs">
+                    Tạo lộ trình ngay
+                  </Link>
+                }
+              />
             ) : (
               <div className="space-y-2.5">
                 {paths.slice(0, 6).map((p) => {
@@ -496,15 +557,15 @@ export function StudentDashboardPage() {
                     <Link
                       key={p.id}
                       to={`/learn/${p.id}`}
-                      className="flex items-center justify-between rounded-xl border border-zinc-200 p-3.5 transition-colors hover:border-accent-400 dark:border-zinc-800 dark:hover:border-accent-700"
+                      className="flex items-center justify-between rounded-xl border border-line p-3.5 transition-colors hover:border-accent-500"
                     >
                       <div className="min-w-0 pr-3">
-                        <p className="truncate text-sm font-medium text-zinc-900 dark:text-zinc-100">{p.topic}</p>
-                        <p className="text-xs text-zinc-500">
-                          {done}/{total} module • {pct}%
+                        <p className="truncate text-sm font-medium text-ink">{p.topic}</p>
+                        <p className="text-xs text-ink-muted">
+                          {done}/{total} bài • {pct}%
                         </p>
                       </div>
-                      <ArrowRight className="h-4 w-4 shrink-0 text-zinc-400" />
+                      <ArrowRight className="h-4 w-4 shrink-0 text-ink-muted" />
                     </Link>
                   );
                 })}
@@ -525,7 +586,7 @@ export function StudentDashboardPage() {
       <ConfirmModal
         open={!!deleteExamTarget}
         title="Xóa đề thi tự tạo?"
-        description={`Bạn có chắc chắn muốn xóa đề "${deleteExamTarget?.title}"? Toàn bộ lịch sử bài nộp của đề này cũng sẽ bị xóa.`}
+        description={`Bạn có chắc muốn xóa đề "${deleteExamTarget?.title}"? Lịch sử bài nộp của đề này cũng sẽ bị xóa.`}
         confirmLabel="Xóa đề"
         destructive
         onClose={() => setDeleteExamTarget(null)}

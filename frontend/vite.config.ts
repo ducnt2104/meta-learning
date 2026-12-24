@@ -15,6 +15,11 @@ export default defineConfig({
       '/api': {
         target: 'http://localhost:8080',
         changeOrigin: true,
+        ws: true,
+      },
+      '/healthz': {
+        target: 'http://localhost:8080',
+        changeOrigin: true,
       },
     },
   },
@@ -24,12 +29,29 @@ export default defineConfig({
     assetsInlineLimit: 4096,
     rollupOptions: {
       output: {
-        manualChunks: {
-          vendor: ['react', 'react-dom', 'react-router-dom'],
-          charts: ['recharts'],
-          math: ['katex'],
-          mermaid: ['mermaid'],
-          xlsx: ['xlsx'],
+        manualChunks(id) {
+          if (
+            id.includes('node_modules/react/') ||
+            id.includes('node_modules/react-dom/') ||
+            id.includes('node_modules/react-router-dom/') ||
+            id.includes('node_modules/react-router/') ||
+            id.includes('node_modules/scheduler/')
+          ) {
+            return 'vendor';
+          }
+          if (id.includes('node_modules/framer-motion/')) return 'motion';
+          if (
+            id.includes('node_modules/three/') ||
+            id.includes('node_modules/@react-three/') ||
+            id.includes('node_modules/three-stdlib/') ||
+            id.includes('node_modules/troika-')
+          ) {
+            return 'three';
+          }
+          if (id.includes('node_modules/recharts/') || id.includes('node_modules/d3-')) return 'charts';
+          if (id.includes('node_modules/katex/')) return 'math';
+          if (id.includes('node_modules/xlsx/')) return 'xlsx';
+          if (id.includes('vite/preload-helper')) return 'vendor';
         },
       },
     },

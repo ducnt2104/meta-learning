@@ -1,12 +1,22 @@
 use crate::access::{
-    check_exam_schedule, check_max_attempts, evaluate_review_access, extract_room_token,
-    hash_exam_password, parse_iso_ms, verify_exam_room_token, ReviewAccessLevel,
+    can_manage_exam, check_exam_schedule, check_max_attempts, evaluate_review_access,
+    extract_room_token, hash_exam_password, is_duplicate_key_error, parse_iso_ms,
+    verify_exam_room_token, ReviewAccessLevel,
 };
 use crate::analytics::compute_analytics;
-use crate::auth::{extract_guest_header, generate_short_code, AuthUser, OptionalAuthUser};
+use crate::auth::{
+    extract_guest_header, generate_share_code_8_12, generate_short_code, normalize_custom_code,
+    verify_jwt, AuthUser, OptionalAuthUser,
+};
 use crate::error::{AppError, AppResult};
-use crate::extract::{extract_document, parse_exam_text_regex, MAX_UPLOAD_BYTES};
-use crate::gemini::{strip_json_fences, wrap_untrusted_input, SYS_PROMPT_EXAM_GEN, SYS_PROMPT_EXPLAIN};
+use crate::extract::{
+    build_official_docx_template, build_official_json_template, build_official_markdown_template,
+    build_official_xlsx_template, build_print_exam_docx, build_print_exam_html, extract_document,
+    parse_exam_text_regex, MAX_UPLOAD_BYTES,
+};
+use crate::gemini::{
+    strip_json_fences, wrap_untrusted_input, ModelTier, SYS_PROMPT_EXAM_GEN, SYS_PROMPT_EXPLAIN,
+};
 use crate::leaderboard::build_azota_leaderboard_v2;
 use crate::matrix::{
     build_attempt_snapshot, draw_fresh_sub_exam_questions, draw_sub_exam_questions,
@@ -15,23 +25,29 @@ use crate::matrix::{
 use crate::models::{
     default_duration, default_max_attempts, default_true, now_iso, AnswerEntry, AntiCheatConfig,
     AttemptSnapshot, Exam, ExamAttempt, ExamMatrix, ExamMode, ExamSection, InteractiveGraphSpec,
-    LeaderboardConfig, LeaderboardMode, PublicQuestion, PublicTrueFalseSubItem, Question,
-    QuestionBankItem, QuestionTiming, QuestionType, ReviewPolicy, Role, ScoringRule,
-    SectionScoreSummary, SubExamConfig, SubExamMode, Submission, SubmissionDetail, Visibility,
+    LeaderboardConfig, LeaderboardMode, LiveParticipant, ProctorEvent, PublicQuestion,
+    PublicTrueFalseSubItem, Question, QuestionBankItem, QuestionTiming, QuestionType,
+    ReviewPolicy, Role, ScoringRule, SectionScoreSummary, SubExamConfig, SubExamMode, Submission,
+    SubmissionDetail, TrueFalseSubItem, User, Visibility,
 };
 use crate::scoring::{build_cognitive_and_topic_breakdown, centi_to_points, grade_snapshot};
 use crate::state::AppState;
 use crate::worker::BgJob;
 use axum::body::to_bytes;
-use axum::extract::{Multipart, Path, Request, State};
+use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
+use axum::extract::{Multipart, Path, Query, Request, State};
 use axum::http::{header, StatusCode};
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, RequestExt};
-use futures_util::TryStreamExt;
+use futures_util::{SinkExt, Stream, StreamExt, TryStreamExt};
 use mongodb::bson::{doc, DateTime as BsonDateTime};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
+use std::convert::Infallible;
+use std::time::Duration;
+use tokio::sync::mpsc;
 use uuid::Uuid;
 
 #[derive(Serialize)]
@@ -52,7 +68,18 @@ pub struct CreateExamRequest {
     #[serde(default)]
     pub grade: String,
     #[serde(default)]
+    pub education_level: String,
+    #[serde(default)]
+    pub grade_level: String,
+    #[serde(default)]
     pub class_id: Option<String>,
+    /// Optional unlimited-length custom code / URI slug
+    #[serde(default)]
+    pub custom_slug: Option<String>,
+    #[serde(default)]
+    pub share_code: Option<String>,
+    #[serde(default = "default_true")]
+    pub allow_clone: bool,
     #[serde(default = "default_duration")]
     pub duration_minutes: u32,
     #[serde(default = "default_true")]
@@ -110,7 +137,12 @@ pub struct UpdateExamRequest {
     pub description: Option<String>,
     pub subject: Option<String>,
     pub grade: Option<String>,
+    pub education_level: Option<String>,
+    pub grade_level: Option<String>,
     pub class_id: Option<String>,
+    pub custom_slug: Option<String>,
+    pub share_code: Option<String>,
+    pub allow_clone: Option<bool>,
     pub duration_minutes: Option<u32>,
     pub shuffle_questions: Option<bool>,
     pub shuffle_options: Option<bool>,
@@ -252,7 +284,8 @@ pub struct StartExamResponse {
     pub title: String,
     pub duration_minutes: u32,
     pub started_at_ms: i64,
-    pub expires_at_ms: i64,
+    /// `None` (`null` in JSON) when `duration_minutes == 0` (unlimited time!).
+    pub expires_at_ms: Option<i64>,
     pub server_time_ms: i64,
     pub show_result_immediately: bool,
     pub exam_mode: ExamMode,
@@ -302,15 +335,62 @@ pub struct SubmitExamResponse {
     pub is_late: bool,
     pub message: String,
     pub section_scores: Option<Vec<SectionScoreSummary>>,
-    pub details: Option<Vec<SubmissionDetail>>,
+    pub details: Option<Vec<serde_json::Value>>,
+}
+
+/// Serializes a `SubmissionDetail` into a rich JSON object containing ALL standard fields
+/// PLUS canonical frontend-friendly aliases (`statements`, `selected_statements`, `correct_statements`,
+/// `user_short_answer`) so post-submit result & review views work seamlessly for all 4 question types.
+pub fn serialize_rich_submission_detail(d: &SubmissionDetail) -> serde_json::Value {
+    let mut obj = serde_json::to_value(d).unwrap_or_else(|_| json!({}));
+    if let Some(map) = obj.as_object_mut() {
+        map.insert("statements".to_string(), json!(d.true_false_items));
+        map.insert(
+            "selected_statements".to_string(),
+            json!(d.tf_answers.clone().unwrap_or_default()),
+        );
+        map.insert(
+            "correct_statements".to_string(),
+            json!(d.tf_correct_map.clone().unwrap_or_default()),
+        );
+        map.insert("user_short_answer".to_string(), json!(d.short_answer));
+    }
+    obj
 }
 
 #[derive(Deserialize)]
 pub struct ExplainQuestionRequest {
     pub question_content: String,
+    #[serde(default)]
+    pub question_type: Option<QuestionType>,
+    #[serde(default)]
     pub options: Vec<String>,
+    #[serde(default)]
     pub selected_index: Option<usize>,
+    #[serde(default)]
     pub correct_index: Option<usize>,
+    #[serde(default)]
+    pub statements: Vec<TrueFalseSubItem>,
+    #[serde(default)]
+    pub true_false_items: Vec<TrueFalseSubItem>,
+    #[serde(default)]
+    pub selected_statements: Option<HashMap<String, bool>>,
+    #[serde(default)]
+    pub tf_answers: Option<HashMap<String, bool>>,
+    #[serde(default)]
+    pub accepted_answers: Vec<String>,
+    #[serde(default)]
+    pub user_short_answer: Option<String>,
+    #[serde(default)]
+    pub short_answer: Option<String>,
+    #[serde(default)]
+    pub essay_text: Option<String>,
+    #[serde(default)]
+    pub sample_answer: Option<String>,
+    #[serde(default)]
+    pub user_answer: Option<String>,
+    #[serde(default)]
+    pub correct_answer: Option<String>,
     #[serde(default)]
     pub subject: String,
     #[serde(default)]
@@ -405,20 +485,50 @@ pub async fn create_exam(
 
     let db = state.db.get().await?;
     let col = db.collection::<Exam>("exams");
-    let share_code = unique_share_code(&col).await?;
+
+    // Resolve optional unlimited-length custom code/slug OR auto-generate 10-char unambiguous code
+    let requested_custom = req
+        .custom_slug
+        .as_deref()
+        .or(req.share_code.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (share_code, share_code_normalized, custom_slug) = if let Some(raw_custom) = requested_custom {
+        let norm = normalize_custom_code(raw_custom)
+            .map_err(|msg| AppError::validation("INVALID_CUSTOM_CODE", msg))?;
+        ensure_exam_code_available(&col, &norm, None).await?;
+        (norm.clone(), Some(norm.clone()), Some(norm))
+    } else {
+        let code = unique_share_code(&col).await?;
+        let norm = code.to_ascii_lowercase();
+        (code, Some(norm), None)
+    };
+
     let now = now_iso();
+    let grade_trimmed = req.grade.trim().to_string();
+    let grade_level_trimmed = if !req.grade_level.trim().is_empty() {
+        req.grade_level.trim().to_string()
+    } else {
+        grade_trimmed.clone()
+    };
 
     let exam = Exam {
         id: Uuid::new_v4().to_string(),
         title,
         description: req.description.trim().to_string(),
         subject: req.subject.trim().to_string(),
-        grade: req.grade.trim().to_string(),
+        grade: grade_trimmed,
+        education_level: req.education_level.trim().to_string(),
+        grade_level: grade_level_trimmed,
         creator_id: auth.user.id.clone(),
         creator_name: auth.user.full_name.clone(),
         class_id: req.class_id.filter(|s| !s.trim().is_empty()),
         share_code,
-        duration_minutes: req.duration_minutes.clamp(1, 300),
+        share_code_normalized,
+        custom_slug,
+        allow_clone: req.allow_clone,
+        duration_minutes: req.duration_minutes.min(600), // 0 = Unlimited time!
         shuffle_questions: req.shuffle_questions,
         shuffle_options: req.shuffle_options,
         require_login: req.require_login,
@@ -449,7 +559,13 @@ pub async fn create_exam(
         updated_at: now,
     };
 
-    col.insert_one(&exam).await?;
+    col.insert_one(&exam).await.map_err(|e| {
+        if is_duplicate_key_error(&e) {
+            AppError::conflict("Mã đề thi hoặc đường dẫn tùy chỉnh này đã tồn tại. Vui lòng chọn mã khác.")
+        } else {
+            AppError::from(e)
+        }
+    })?;
     Ok(Json(exam))
 }
 
@@ -622,7 +738,7 @@ pub async fn generate_exam_ai(
                         "title": title,
                         "subject": req.subject,
                         "grade": req.grade,
-                        "duration_minutes": req.duration_minutes.clamp(5, 180),
+                        "duration_minutes": req.duration_minutes.min(600),
                         "questions": qs,
                         "source": "ai"
                     })));
@@ -637,7 +753,7 @@ pub async fn generate_exam_ai(
         "title": format!("Đề luyện tập: {}", if topic.is_empty() { "Tổng hợp" } else { &topic }),
         "subject": req.subject,
         "grade": req.grade,
-        "duration_minutes": req.duration_minutes.clamp(5, 180),
+        "duration_minutes": req.duration_minutes.min(600),
         "questions": qs,
         "source": "template_fallback"
     })))
@@ -678,6 +794,33 @@ pub async fn update_exam(
     }
     if let Some(v) = req.grade {
         set_doc.insert("grade", v.trim());
+        if req.grade_level.is_none() {
+            set_doc.insert("grade_level", v.trim());
+        }
+    }
+    if let Some(v) = req.education_level {
+        set_doc.insert("education_level", v.trim());
+    }
+    if let Some(v) = req.grade_level {
+        set_doc.insert("grade_level", v.trim());
+    }
+    if let Some(v) = req.allow_clone {
+        set_doc.insert("allow_clone", v);
+    }
+    let requested_custom = req
+        .custom_slug
+        .as_deref()
+        .or(req.share_code.as_deref())
+        .map(str::trim);
+    if let Some(raw_custom) = requested_custom {
+        if !raw_custom.is_empty() {
+            let norm = normalize_custom_code(raw_custom)
+                .map_err(|msg| AppError::validation("INVALID_CUSTOM_CODE", msg))?;
+            ensure_exam_code_available(&col, &norm, Some(&existing.id)).await?;
+            set_doc.insert("share_code", &norm);
+            set_doc.insert("share_code_normalized", &norm);
+            set_doc.insert("custom_slug", &norm);
+        }
     }
     if let Some(v) = req.class_id {
         if v.trim().is_empty() {
@@ -687,7 +830,7 @@ pub async fn update_exam(
         }
     }
     if let Some(v) = req.duration_minutes {
-        set_doc.insert("duration_minutes", v.clamp(1, 300) as i64);
+        set_doc.insert("duration_minutes", v.min(600) as i64); // 0 = Unlimited time!
     }
     if let Some(v) = req.shuffle_questions {
         set_doc.insert("shuffle_questions", v);
@@ -846,11 +989,20 @@ pub async fn update_exam(
         set_doc.insert("questions", bson_qs);
     }
 
-    col.update_one(doc! { "id": &id }, doc! { "$set": set_doc }).await?;
+    col.update_one(doc! { "id": &id }, doc! { "$set": set_doc })
+        .await
+        .map_err(|e| {
+            if is_duplicate_key_error(&e) {
+                AppError::conflict("Mã đề thi hoặc đường dẫn tùy chỉnh này đã tồn tại. Vui lòng chọn mã khác.")
+            } else {
+                AppError::from(e)
+            }
+        })?;
     let updated = col
         .find_one(doc! { "id": &id })
         .await?
         .ok_or_else(|| AppError::not_found("Không tìm thấy đề thi."))?;
+    state.cache.invalidate_exam(&existing.share_code, &existing.id).await;
     state.cache.invalidate_exam(&updated.share_code, &updated.id).await;
     Ok(Json(updated))
 }
@@ -931,6 +1083,8 @@ pub async fn duplicate_exam(
     let mut copy = existing;
     copy.id = Uuid::new_v4().to_string();
     copy.title = format!("{} (Bản sao)", copy.title);
+    copy.share_code_normalized = Some(share_code.to_ascii_lowercase());
+    copy.custom_slug = None;
     copy.share_code = share_code;
     copy.creator_id = auth.user.id.clone();
     copy.creator_name = auth.user.full_name.clone();
@@ -956,29 +1110,17 @@ pub async fn duplicate_exam(
 pub async fn featured_exams(State(state): State<AppState>) -> AppResult<Json<Vec<PublicExamMeta>>> {
     let db = state.db.get().await?;
     let col = db.collection::<Exam>("exams");
-    let preferred = vec!["TOAN11", "LY11PRO", "ENG2026", "TIN2026"];
-    let mut exams = col
-        .find(doc! { "share_code": { "$in": &preferred }, "is_published": true })
+    // Return real published public exams only — zero hardcoded seed codes (empty [] if none).
+    let exams = col
+        .find(doc! {
+            "is_published": true,
+            "visibility": { "$in": ["PUBLIC_COMMUNITY", "LINK_ONLY"] }
+        })
+        .sort(doc! { "created_at": -1 })
+        .limit(12)
         .await?
         .try_collect::<Vec<_>>()
         .await?;
-
-    if exams.is_empty() {
-        exams = col
-            .find(doc! { "is_published": true })
-            .sort(doc! { "created_at": -1 })
-            .limit(4)
-            .await?
-            .try_collect::<Vec<_>>()
-            .await?;
-    } else {
-        exams.sort_by_key(|e| {
-            preferred
-                .iter()
-                .position(|c| *c == e.share_code)
-                .unwrap_or(99)
-        });
-    }
 
     let metas = exams.into_iter().map(exam_to_public_meta).collect();
     Ok(Json(metas))
@@ -1081,21 +1223,42 @@ pub fn exam_to_public_meta(exam: Exam) -> PublicExamMeta {
     }
 }
 
-pub async fn load_exam_by_code_cached(state: &AppState, db: &mongodb::Database, code: &str) -> AppResult<Exam> {
-    if let Some(cached) = state.cache.exams_by_code.get(code).await {
+/// Loads an exam by legacy 4-6 char code, new 8-12 char code, OR unlimited custom slug (case-insensitive).
+pub async fn load_exam_by_code_cached(state: &AppState, db: &mongodb::Database, raw_code: &str) -> AppResult<Exam> {
+    let trimmed = raw_code.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::not_found("Không tìm thấy đề thi với mã này."));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let upper = trimmed.to_ascii_uppercase();
+    let normalized = normalize_custom_code(trimmed).unwrap_or_else(|_| lower.clone());
+
+    if let Some(cached) = state.cache.exams_by_code.get(&normalized).await {
         state.cache.record_hit();
         return Ok(cached);
     }
     state.cache.record_miss();
+
     let exam = db
         .collection::<Exam>("exams")
-        .find_one(doc! { "share_code": code })
+        .find_one(doc! {
+            "$or": [
+                { "share_code_normalized": &normalized },
+                { "share_code_normalized": &lower },
+                { "share_code": trimmed },
+                { "share_code": &upper },
+                { "share_code": &lower },
+                { "custom_slug": &normalized },
+                { "custom_slug": trimmed },
+            ]
+        })
         .await?
         .ok_or_else(|| AppError::not_found("Không tìm thấy đề thi với mã này."))?;
+
     state
         .cache
         .exams_by_code
-        .insert(code.to_string(), exam.clone())
+        .insert(normalized, exam.clone())
         .await;
     Ok(exam)
 }
@@ -1105,9 +1268,10 @@ pub async fn get_public_exam(
     opt_auth: OptionalAuthUser,
     Path(share_code): Path<String>,
 ) -> AppResult<Response> {
-    let code = share_code.trim().to_ascii_uppercase();
+    let raw = share_code.trim();
+    let cache_key = normalize_custom_code(raw).unwrap_or_else(|_| raw.to_ascii_lowercase());
     let db = state.db.get().await?;
-    let exam = load_exam_by_code_cached(&state, &db, &code).await?;
+    let exam = load_exam_by_code_cached(&state, &db, raw).await?;
     if exam.visibility == Visibility::Private {
         let allowed = opt_auth
             .0
@@ -1128,7 +1292,7 @@ pub async fn get_public_exam(
         )
             .into_response());
     }
-    if let Some(cached) = state.cache.public_exams.get(&code).await {
+    if let Some(cached) = state.cache.public_exams.get(&cache_key).await {
         state.cache.record_hit();
         return Ok((
             StatusCode::OK,
@@ -1140,7 +1304,7 @@ pub async fn get_public_exam(
     state.cache.record_miss();
 
     let meta = exam_to_public_meta(exam);
-    state.cache.public_exams.insert(code, meta.clone()).await;
+    state.cache.public_exams.insert(cache_key, meta.clone()).await;
 
     Ok((
         StatusCode::OK,
@@ -1157,9 +1321,8 @@ pub async fn start_public_exam(
     Path(share_code): Path<String>,
     Json(req): Json<StartExamRequest>,
 ) -> AppResult<Json<StartExamResponse>> {
-    let code = share_code.trim().to_ascii_uppercase();
     let db = state.db.get().await?;
-    let exam = load_exam_by_code_cached(&state, &db, &code).await?;
+    let exam = load_exam_by_code_cached(&state, &db, share_code.trim()).await?;
     start_exam_inner(&state, &db, exam, opt_auth, headers, req).await
 }
 
@@ -1333,7 +1496,12 @@ pub async fn start_exam_inner(
         .map(|q| q.option_order.clone())
         .collect();
 
-    let expires_at_ms = now_ms + (exam.duration_minutes as i64) * 60 * 1000;
+    // duration_minutes == 0 means UNLIMITED time: expires_at_ms = None (stored as 0 in ExamAttempt).
+    let expires_at_ms_opt = if exam.duration_minutes == 0 {
+        None
+    } else {
+        Some(now_ms + (exam.duration_minutes as i64) * 60 * 1000)
+    };
     let attempt = ExamAttempt {
         attempt_id: attempt_id.clone(),
         exam_id: exam.id.clone(),
@@ -1345,7 +1513,7 @@ pub async fn start_exam_inner(
         question_order: q_order,
         option_orders,
         started_at_ms: now_ms,
-        expires_at_ms,
+        expires_at_ms: expires_at_ms_opt.unwrap_or(0),
         submitted: false,
         exam_mode: exam.exam_mode,
         sub_exam_code: sub_exam_code.clone(),
@@ -1367,7 +1535,7 @@ pub async fn start_exam_inner(
         title: exam.title,
         duration_minutes: exam.duration_minutes,
         started_at_ms: now_ms,
-        expires_at_ms,
+        expires_at_ms: expires_at_ms_opt,
         server_time_ms: now_ms,
         show_result_immediately: exam.show_result_immediately,
         exam_mode: exam.exam_mode,
@@ -1468,9 +1636,8 @@ pub async fn submit_public_exam(
     Path(share_code): Path<String>,
     Json(req): Json<SubmitExamRequest>,
 ) -> AppResult<Json<SubmitExamResponse>> {
-    let code = share_code.trim().to_ascii_uppercase();
     let db = state.db.get().await?;
-    let exam = load_exam_by_code_cached(&state, &db, &code).await?;
+    let exam = load_exam_by_code_cached(&state, &db, share_code.trim()).await?;
 
     // Atomically lock attempt so double-submit race conditions are impossible
     let attempts_col = db.collection::<ExamAttempt>("exam_attempts");
@@ -1488,7 +1655,8 @@ pub async fn submit_public_exam(
             AppError::conflict("Phiên làm bài không hợp lệ hoặc đã được nộp trước đó.")
         })?;
 
-    // Enforce server-side timer & schedule window with 15s grace window for network latency
+    // Enforce server-side timer & schedule window with 15s grace window for network latency.
+    // When `duration_minutes == 0` (or `expires_at_ms <= 0`): NEVER expire, NEVER mark late, NEVER clamp!
     let now_ms = chrono::Utc::now().timestamp_millis();
     check_exam_schedule(
         exam.available_from.as_deref(),
@@ -1496,9 +1664,15 @@ pub async fn submit_public_exam(
         now_ms,
         true,
     )?;
-    let is_late = now_ms > attempt.expires_at_ms + 15_000;
-    let max_ms = ((exam.duration_minutes as u64) * 60 + 15) * 1000;
-    let duration_ms = ((now_ms - attempt.started_at_ms).max(0) as u64).min(max_ms);
+    let is_unlimited_time = exam.duration_minutes == 0 || attempt.expires_at_ms <= 0;
+    let elapsed_ms = (now_ms - attempt.started_at_ms).max(0) as u64;
+    let (is_late, duration_ms) = if is_unlimited_time {
+        (false, elapsed_ms)
+    } else {
+        let late = now_ms > attempt.expires_at_ms + 15_000;
+        let max_ms = ((exam.duration_minutes as u64) * 60 + 15) * 1000;
+        (late, elapsed_ms.min(max_ms))
+    };
     let time_spent_seconds = duration_ms / 1000;
 
     // Grade against immutable AttemptSnapshot (never mutated parent exam!)
@@ -1677,7 +1851,13 @@ pub async fn submit_public_exam(
                 "Nộp bài thành công!".to_string()
             },
             section_scores: Some(graded.section_scores),
-            details: Some(graded.details),
+            details: Some(
+                graded
+                    .details
+                    .iter()
+                    .map(serialize_rich_submission_detail)
+                    .collect(),
+            ),
         })),
         ReviewAccessLevel::ScoreOnly => Ok(Json(SubmitExamResponse {
             submission_id,
@@ -1883,6 +2063,165 @@ pub async fn my_submissions(
     Ok(Json(subs))
 }
 
+fn build_explain_prompt_and_cache_key(req: &ExplainQuestionRequest) -> (String, String, String) {
+    let qtype = req.question_type.unwrap_or_else(|| {
+        if !req.statements.is_empty() || !req.true_false_items.is_empty() {
+            QuestionType::TrueFalseGroup
+        } else if !req.accepted_answers.is_empty() || req.user_short_answer.is_some() || req.short_answer.is_some() {
+            QuestionType::ShortAnswer
+        } else if req.essay_text.is_some() || req.sample_answer.is_some() {
+            QuestionType::Essay
+        } else {
+            QuestionType::McqSingle
+        }
+    });
+
+    let (body_block, ans_tag, fallback_hint) = match qtype {
+        QuestionType::McqSingle => {
+            let opts_text = req
+                .options
+                .iter()
+                .enumerate()
+                .map(|(i, o)| format!("{}. {}", (b'A' + (i.min(25) as u8)) as char, o))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let sel_str = req
+                .selected_index
+                .map(|i| format!("{}", (b'A' + (i.min(25) as u8)) as char))
+                .or_else(|| req.user_answer.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+                .unwrap_or_else(|| "Chưa chọn".to_string());
+            let cor_str = req
+                .correct_index
+                .map(|i| format!("{}", (b'A' + (i.min(25) as u8)) as char))
+                .or_else(|| req.correct_answer.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+                .unwrap_or_else(|| "Chưa rõ".to_string());
+            let body = format!(
+                "Dạng câu hỏi: Phần I — Trắc nghiệm nhiều lựa chọn\nĐáp án học sinh chọn: {sel_str}\nĐáp án đúng: {cor_str}\nNội dung:\n{}\n{}",
+                req.question_content, opts_text
+            );
+            let fb = format!(
+                "Đáp án đúng là **{}**{}. Hãy đọc kỹ từ khóa trọng tâm và loại trừ các phương án nhiễu.",
+                cor_str,
+                req.correct_index
+                    .and_then(|i| req.options.get(i))
+                    .map(|o| format!(" ({o})"))
+                    .unwrap_or_default()
+            );
+            (body, format!("mcq|{sel_str}|{cor_str}"), fb)
+        }
+        QuestionType::TrueFalseGroup => {
+            let items = if !req.statements.is_empty() {
+                &req.statements
+            } else {
+                &req.true_false_items
+            };
+            let sel_map = req
+                .selected_statements
+                .as_ref()
+                .or(req.tf_answers.as_ref());
+            let mut lines = Vec::new();
+            let mut key_sig = String::new();
+            for it in items {
+                let stu = sel_map
+                    .and_then(|m| m.get(&it.id).copied())
+                    .map(|b| if b { "Đúng" } else { "Sai" })
+                    .unwrap_or("Chưa chọn");
+                let cor = if it.is_true { "Đúng" } else { "Sai" };
+                lines.push(format!("{}) {} [HS chọn: {} | Đáp án đúng: {}]", it.id, it.content, stu, cor));
+                key_sig.push_str(&format!("{}:{}:{},", it.id, stu, cor));
+            }
+            let extra_user = req.user_answer.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let extra_cor = req.correct_answer.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let extra_block = match (extra_user, extra_cor) {
+                (Some(u), Some(c)) => format!("\nTóm tắt bài làm HS: {u}\nTóm tắt đáp án đúng: {c}"),
+                (Some(u), None) => format!("\nTóm tắt bài làm HS: {u}"),
+                (None, Some(c)) => format!("\nTóm tắt đáp án đúng: {c}"),
+                (None, None) => String::new(),
+            };
+            if key_sig.is_empty() {
+                key_sig = format!("{}:{}", extra_user.unwrap_or(""), extra_cor.unwrap_or(""));
+            }
+            let body = format!(
+                "Dạng câu hỏi: Phần II — Trắc nghiệm Đúng/Sai\nNội dung:\n{}\nCác mệnh đề:\n{}{extra_block}\nHãy giải thích rõ từng ý a), b), c), d) vì sao Đúng hoặc Sai.",
+                req.question_content,
+                lines.join("\n")
+            );
+            let fb = format!(
+                "Với câu Đúng/Sai, hãy kiểm tra từng mệnh đề độc lập theo định lý và điều kiện biên:\n{}{extra_block}",
+                lines.join("\n")
+            );
+            (body, format!("tf|{key_sig}"), fb)
+        }
+        QuestionType::ShortAnswer => {
+            let user_ans = req
+                .user_short_answer
+                .as_deref()
+                .or(req.short_answer.as_deref())
+                .or(req.user_answer.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Bỏ trống");
+            let joined_acc = req.accepted_answers.join(" ; ");
+            let cor_ans = if !joined_acc.trim().is_empty() {
+                joined_acc
+            } else {
+                req.correct_answer
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string()
+            };
+            let body = format!(
+                "Dạng câu hỏi: Phần III — Trả lời ngắn (chuẩn A50)\nHọc sinh trả lời: {user_ans}\nĐáp án đúng: {cor_ans}\nNội dung:\n{}\nHãy trình bày các bước tính ngắn gọn ra đúng kết quả và lưu ý quy tắc làm tròn / ghi đáp số A50.",
+                req.question_content
+            );
+            let fb = format!(
+                "Đáp án đúng của câu trả lời ngắn là **{cor_ans}** (bạn đã nhập: {user_ans}). Hãy kiểm tra lại bước tính số học và dấu phẩy thập phân."
+            );
+            (body, format!("sa|{user_ans}|{cor_ans}"), fb)
+        }
+        QuestionType::Essay => {
+            let essay_ans = req
+                .essay_text
+                .as_deref()
+                .or(req.user_answer.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("(Chưa nộp nội dung)");
+            let sample = req
+                .sample_answer
+                .as_deref()
+                .or(req.correct_answer.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("(Chưa có đáp án mẫu)");
+            let body = format!(
+                "Dạng câu hỏi: Phần IV — Tự luận\nNội dung đề:\n{}\nBài làm học sinh:\n{}\nĐáp án mẫu / Biểu điểm:\n{}\nHãy nhận xét điểm mạnh, điểm thiếu và trình bày lời giải mẫu chuẩn mực.",
+                req.question_content, essay_ans, sample
+            );
+            let fb = format!("Gợi ý bài làm tự luận chuẩn: {sample}");
+            (body, format!("essay|{}", essay_ans.len()), fb)
+        }
+    };
+
+    let prompt = format!(
+        "Môn: {}\n{}\n{}",
+        req.subject,
+        if req.context.trim().is_empty() {
+            String::new()
+        } else {
+            format!("Ngữ cảnh: {}", req.context.trim())
+        },
+        wrap_untrusted_input(&body_block)
+    );
+    let cache_key = format!(
+        "explain_v2|{}|{ans_tag}|{}",
+        req.subject.to_ascii_lowercase(),
+        req.question_content.trim()
+    );
+    (prompt, cache_key, fallback_hint)
+}
+
 pub async fn explain_question(
     State(state): State<AppState>,
     Json(req): Json<ExplainQuestionRequest>,
@@ -1890,43 +2229,13 @@ pub async fn explain_question(
     if req.question_content.trim().is_empty() {
         return Err(AppError::bad_request("Thiếu nội dung câu hỏi cần giải thích."));
     }
-    let opts_text = req
-        .options
-        .iter()
-        .enumerate()
-        .map(|(i, o)| format!("{}. {}", (b'A' + i as u8) as char, o))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let (prompt, cache_key, fallback) = build_explain_prompt_and_cache_key(&req);
 
-    let sel_str = req
-        .selected_index
-        .map(|i| format!("{}", (b'A' + i as u8) as char))
-        .unwrap_or_else(|| "Chưa chọn".to_string());
-    let cor_str = req
-        .correct_index
-        .map(|i| format!("{}", (b'A' + i as u8) as char))
-        .unwrap_or_else(|| "Chưa rõ".to_string());
-
-    let prompt = format!(
-        "Môn: {}\nĐáp án học sinh chọn: {sel_str}\nĐáp án đúng: {cor_str}\n{}\nCâu hỏi và lựa chọn:\n{}",
-        req.subject,
-        if req.context.trim().is_empty() {
-            String::new()
-        } else {
-            format!("Ngữ cảnh: {}", req.context.trim())
-        },
-        wrap_untrusted_input(&format!("{}\n{}", req.question_content, opts_text))
-    );
-
-    let cache_key = format!(
-        "explain|{}|{sel_str}|{cor_str}|{}",
-        req.subject.to_ascii_lowercase(),
-        req.question_content.trim()
-    );
     if let Some((cached, source)) = state.cache.ai_cache.get(&cache_key).await {
         state.cache.record_hit();
         return Ok(Json(json!({
             "explanation": cached,
+            "explanation_markdown": cached,
             "source": source
         })));
     }
@@ -1954,23 +2263,731 @@ pub async fn explain_question(
     if let Ok(explanation) = sf_res {
         return Ok(Json(json!({
             "explanation": explanation,
+            "explanation_markdown": explanation,
             "source": "ai"
         })));
     }
 
-    let fallback = format!(
-        "Đáp án đúng là **{}**{}. Hãy đọc kỹ từ khóa trọng tâm trong câu hỏi và đối chiếu với định nghĩa cơ bản của chủ đề {} để tránh nhầm với các phương án gây nhiễu.",
-        cor_str,
-        req.correct_index
-            .and_then(|i| req.options.get(i))
-            .map(|o| format!(" ({o})"))
-            .unwrap_or_default(),
-        if req.subject.trim().is_empty() { "bài học" } else { req.subject.trim() }
-    );
     Ok(Json(json!({
         "explanation": fallback,
+        "explanation_markdown": fallback,
         "source": "template_fallback"
     })))
+}
+
+/// Opt-in SSE streaming AI question explanation (`POST /api/ai/explain-question/stream`)
+/// supporting ALL 4 question types via `state.gemini.stream_generate_sse`.
+pub async fn explain_question_stream(
+    State(state): State<AppState>,
+    Json(req): Json<ExplainQuestionRequest>,
+) -> AppResult<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>> {
+    if req.question_content.trim().is_empty() {
+        return Err(AppError::bad_request("Thiếu nội dung câu hỏi cần giải thích."));
+    }
+    let (prompt, cache_key, fallback) = build_explain_prompt_and_cache_key(&req);
+    let (tx, rx) = mpsc::channel::<Result<SseEvent, Infallible>>(64);
+
+    tokio::spawn(async move {
+        if let Some((cached, source)) = state.cache.ai_cache.get(&cache_key).await {
+            state.cache.record_hit();
+            let _ = tx
+                .send(Ok(SseEvent::default()
+                    .event("chunk")
+                    .data(json!({ "delta": cached, "source": source }).to_string())))
+                .await;
+            let _ = tx
+                .send(Ok(SseEvent::default()
+                    .event("done")
+                    .data(json!({ "source": source, "cached": true }).to_string())))
+                .await;
+            return;
+        }
+        state.cache.record_miss();
+
+        let tx_chunk = tx.clone();
+        let stream_res = state
+            .gemini
+            .stream_generate_sse(
+                ModelTier::Fast,
+                SYS_PROMPT_EXPLAIN,
+                &prompt,
+                Some(1200),
+                move |delta| {
+                    let payload = json!({ "delta": delta }).to_string();
+                    let _ = tx_chunk.try_send(Ok(SseEvent::default().event("chunk").data(payload)));
+                },
+            )
+            .await;
+
+        match stream_res {
+            Ok(full_text) => {
+                let clean = full_text.trim().to_string();
+                state
+                    .cache
+                    .ai_cache
+                    .insert(cache_key, (clean, "ai".to_string()))
+                    .await;
+                let _ = tx
+                    .send(Ok(SseEvent::default()
+                        .event("done")
+                        .data(json!({ "source": "ai", "cached": false }).to_string())))
+                    .await;
+            }
+            Err(_) => {
+                let _ = tx
+                    .send(Ok(SseEvent::default()
+                        .event("chunk")
+                        .data(json!({ "delta": fallback, "source": "template_fallback" }).to_string())))
+                    .await;
+                let _ = tx
+                    .send(Ok(SseEvent::default()
+                        .event("done")
+                        .data(json!({ "source": "template_fallback", "cached": false }).to_string())))
+                    .await;
+            }
+        }
+    });
+
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|ev| (ev, rx))
+    });
+
+    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
+}
+
+// =========================================================================
+// CUSTOM CODE CHECK, TEMPLATES DOWNLOAD, PRINT EXPORT & WS LIVE PROCTOR
+// =========================================================================
+
+#[derive(Deserialize)]
+pub struct CheckCodeQuery {
+    pub code: String,
+    #[serde(default)]
+    pub exclude_id: Option<String>,
+}
+
+/// Checks if a custom exam code / URI slug is available (`GET /api/exams/check-code?code=...&exclude_id=...`).
+pub async fn check_exam_code(
+    State(state): State<AppState>,
+    Query(q): Query<CheckCodeQuery>,
+) -> AppResult<Json<serde_json::Value>> {
+    let norm = match normalize_custom_code(&q.code) {
+        Ok(n) => n,
+        Err(msg) => {
+            return Ok(Json(json!({
+                "available": false,
+                "normalized": "",
+                "error": msg,
+                "suggestions": [
+                    format!("de-thi-{}", generate_share_code_8_12(8).to_ascii_lowercase()),
+                    format!("kt-{}", generate_share_code_8_12(8).to_ascii_lowercase()),
+                    generate_share_code_8_12(10).to_ascii_lowercase(),
+                ]
+            })));
+        }
+    };
+
+    let db = state.db.get().await?;
+    let col = db.collection::<Exam>("exams");
+    let available = is_exam_code_available(&col, &norm, q.exclude_id.as_deref()).await?;
+
+    let mut suggestions = Vec::new();
+    if !available {
+        for suffix in [
+            format!("2026"),
+            generate_short_code(4).to_ascii_lowercase(),
+            generate_short_code(5).to_ascii_lowercase(),
+        ] {
+            let cand = format!("{norm}-{suffix}");
+            if is_exam_code_available(&col, &cand, q.exclude_id.as_deref())
+                .await
+                .unwrap_or(false)
+            {
+                suggestions.push(cand);
+            }
+            if suggestions.len() >= 3 {
+                break;
+            }
+        }
+        while suggestions.len() < 3 {
+            suggestions.push(format!("{norm}-{}", generate_short_code(4).to_ascii_lowercase()));
+        }
+    }
+
+    Ok(Json(json!({
+        "available": available,
+        "normalized": norm,
+        "suggestions": suggestions,
+    })))
+}
+
+async fn is_exam_code_available(
+    col: &mongodb::Collection<Exam>,
+    normalized: &str,
+    exclude_id: Option<&str>,
+) -> AppResult<bool> {
+    let upper = normalized.to_ascii_uppercase();
+    let mut filter = doc! {
+        "$or": [
+            { "share_code_normalized": normalized },
+            { "share_code": normalized },
+            { "share_code": &upper },
+            { "custom_slug": normalized },
+        ]
+    };
+    if let Some(ex_id) = exclude_id.map(str::trim).filter(|s| !s.is_empty()) {
+        filter.insert("id", doc! { "$ne": ex_id });
+    }
+    Ok(col.find_one(filter).await?.is_none())
+}
+
+async fn ensure_exam_code_available(
+    col: &mongodb::Collection<Exam>,
+    normalized: &str,
+    exclude_id: Option<&str>,
+) -> AppResult<()> {
+    if !is_exam_code_available(col, normalized, exclude_id).await? {
+        return Err(AppError::conflict(format!(
+            "Mã đề thi / đường dẫn '{normalized}' đã được sử dụng. Vui lòng chọn mã khác."
+        )));
+    }
+    Ok(())
+}
+
+/// Official 3-Format (+ Markdown) exam templates download (`GET /api/exams/templates/{format}`).
+/// Supports `docx`, `xlsx`, `json`, `md`.
+pub async fn download_exam_template(Path(format): Path<String>) -> AppResult<Response> {
+    match format.trim().to_ascii_lowercase().as_str() {
+        "docx" | "word" => {
+            let bytes = build_official_docx_template()?;
+            Ok((
+                StatusCode::OK,
+                [
+                    (
+                        header::CONTENT_TYPE,
+                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                            .to_string(),
+                    ),
+                    (
+                        header::CONTENT_DISPOSITION,
+                        "attachment; filename=\"MetaLearnAI-Mau-De-Thi-A50.docx\"".to_string(),
+                    ),
+                ],
+                bytes,
+            )
+                .into_response())
+        }
+        "xlsx" | "excel" => {
+            let bytes = build_official_xlsx_template()?;
+            Ok((
+                StatusCode::OK,
+                [
+                    (
+                        header::CONTENT_TYPE,
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                            .to_string(),
+                    ),
+                    (
+                        header::CONTENT_DISPOSITION,
+                        "attachment; filename=\"MetaLearnAI-Mau-De-Thi-A50.xlsx\"".to_string(),
+                    ),
+                ],
+                bytes,
+            )
+                .into_response())
+        }
+        "json" => {
+            let body = build_official_json_template();
+            Ok((
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "application/json; charset=utf-8".to_string()),
+                    (
+                        header::CONTENT_DISPOSITION,
+                        "attachment; filename=\"MetaLearnAI-Mau-De-Thi-A50.json\"".to_string(),
+                    ),
+                ],
+                body,
+            )
+                .into_response())
+        }
+        "md" | "markdown" | "txt" => {
+            let body = build_official_markdown_template();
+            Ok((
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "text/markdown; charset=utf-8".to_string()),
+                    (
+                        header::CONTENT_DISPOSITION,
+                        "attachment; filename=\"MetaLearnAI-Mau-De-Thi-A50.md\"".to_string(),
+                    ),
+                ],
+                body,
+            )
+                .into_response())
+        }
+        _ => Err(AppError::validation(
+            "UNSUPPORTED_TEMPLATE_FORMAT",
+            "Định dạng mẫu không hợp lệ. Chỉ hỗ trợ: docx, xlsx, json, md.",
+        )),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ExportPrintQuery {
+    #[serde(default = "default_docx_fmt")]
+    pub format: String,
+}
+
+fn default_docx_fmt() -> String {
+    "docx".to_string()
+}
+
+/// Exports a B&W Vietnam Ministry (Bộ GD&ĐT) print-ready exam paper + answer key (`GET /api/exams/{id}/export-print?format=docx|html`).
+pub async fn export_exam_print(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Query(q): Query<ExportPrintQuery>,
+) -> AppResult<Response> {
+    let db = state.db.get().await?;
+    let exam = find_owned_exam(&db, &id, &auth).await?;
+    let safe_code: String = exam
+        .share_code
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(48)
+        .collect();
+    let safe_code = if safe_code.is_empty() { "exam" } else { &safe_code };
+
+    match q.format.trim().to_ascii_lowercase().as_str() {
+        "html" | "print" => {
+            let html = build_print_exam_html(&exam);
+            Ok((
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "text/html; charset=utf-8".to_string()),
+                    (
+                        header::CONTENT_DISPOSITION,
+                        format!("inline; filename=\"De-Thi-{safe_code}.html\""),
+                    ),
+                ],
+                html,
+            )
+                .into_response())
+        }
+        "docx" | "word" => {
+            let bytes = build_print_exam_docx(&exam)?;
+            Ok((
+                StatusCode::OK,
+                [
+                    (
+                        header::CONTENT_TYPE,
+                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                            .to_string(),
+                    ),
+                    (
+                        header::CONTENT_DISPOSITION,
+                        format!("attachment; filename=\"De-Thi-{safe_code}.docx\""),
+                    ),
+                ],
+                bytes,
+            )
+                .into_response())
+        }
+        _ => Err(AppError::validation(
+            "UNSUPPORTED_EXPORT_FORMAT",
+            "Định dạng xuất in chỉ hỗ trợ `docx` hoặc `html`.",
+        )),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ProctorWsQuery {
+    #[serde(default)]
+    pub token: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>, // "teacher" | "student"
+    #[serde(default)]
+    pub attempt_id: Option<String>,
+    #[serde(default)]
+    pub student_name: Option<String>,
+    #[serde(default)]
+    pub class_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct StudentWsInbound {
+    #[serde(rename = "type", alias = "event_type", default)]
+    pub event_type: String,
+    #[serde(default)]
+    pub attempt_id: Option<String>,
+    #[serde(default)]
+    pub student_name: Option<String>,
+    #[serde(default)]
+    pub class_name: Option<String>,
+    #[serde(default)]
+    pub answered_count: Option<usize>,
+    #[serde(default)]
+    pub total_questions: Option<usize>,
+    #[serde(default)]
+    pub violation_count: Option<u32>,
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+/// WebSocket Live Proctor handler (`GET /api/ws/proctor/{exam_id}?token=...&role=teacher|student`).
+/// - Teacher (JWT query param -> owner/admin verified): receives initial `snapshot` + live `ProctorEvent` stream.
+/// - Student (attempt_id / heartbeat): updates room roster & broadcasts `joined`, `progress`, `violation`, `submitted`, `disconnected`.
+pub async fn proctor_ws_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    Path(exam_id): Path<String>,
+    Query(q): Query<ProctorWsQuery>,
+) -> AppResult<Response> {
+    let db = state.db.get().await?;
+    let exam = db
+        .collection::<Exam>("exams")
+        .find_one(doc! { "id": exam_id.trim() })
+        .await?
+        .ok_or_else(|| AppError::not_found("Không tìm thấy đề thi cho phòng giám sát."))?;
+
+    // Treat connection as student whenever `role == "student"` OR `attempt_id` is supplied!
+    // Require teacher/owner/admin check ONLY when explicitly acting as teacher/proctor/admin
+    // or when `role` is omitted AND `attempt_id` is absent.
+    let role_lower = q
+        .role
+        .as_deref()
+        .map(|r| r.trim().to_ascii_lowercase())
+        .filter(|r| !r.is_empty());
+    let has_attempt = q
+        .attempt_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some();
+
+    let is_teacher_req = match role_lower.as_deref() {
+        Some("student") => false,
+        Some("teacher") | Some("proctor") | Some("admin") => true,
+        _ => !has_attempt,
+    };
+
+    if is_teacher_req {
+        let token = q
+            .token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| AppError::unauthorized("Cần JWT token để giám sát trực tiếp phòng thi."))?;
+        let claims = verify_jwt(token, &state.config.jwt_secret)?;
+        let user = db
+            .collection::<User>("users")
+            .find_one(doc! { "id": &claims.sub })
+            .await?
+            .ok_or_else(|| AppError::unauthorized("Tài khoản không tồn tại."))?;
+        if !user.is_active || user.token_version != claims.tv {
+            return Err(AppError::unauthorized("Phiên đăng nhập không hợp lệ."));
+        }
+        if !can_manage_exam(&exam, &user) {
+            return Err(AppError::forbidden(
+                "FORBIDDEN",
+                "Chỉ giáo viên sở hữu đề thi hoặc quản trị viên mới có quyền giám sát trực tiếp.",
+            ));
+        }
+
+        let hub = state.proctor_hub.clone();
+        let eid = exam.id.clone();
+        return Ok(ws.on_upgrade(move |socket| handle_teacher_proctor_ws(socket, hub, eid)));
+    }
+
+    // Student live participant connection (NEVER 403 even if a logged-in student sends `token`!)
+    let attempt_id = q
+        .attempt_id
+        .clone()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let mut student_name = q.student_name.clone().unwrap_or_default();
+    let mut class_name = q.class_name.clone().unwrap_or_default();
+    let mut student_id: Option<String> = None;
+
+    // Decode optional JWT token cleanly to populate student_id / student_name
+    if let Some(tok) = q.token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(claims) = verify_jwt(tok, &state.config.jwt_secret) {
+            if let Ok(Some(u)) = db
+                .collection::<User>("users")
+                .find_one(doc! { "id": &claims.sub })
+                .await
+            {
+                if u.is_active && u.token_version == claims.tv {
+                    student_id = Some(u.id);
+                    if student_name.trim().is_empty() {
+                        student_name = u.full_name;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(Some(att)) = db
+        .collection::<ExamAttempt>("exam_attempts")
+        .find_one(doc! { "attempt_id": &attempt_id, "exam_id": &exam.id })
+        .await
+    {
+        if student_name.trim().is_empty() {
+            student_name = att.student_name;
+        }
+        if class_name.trim().is_empty() {
+            class_name = att.class_name;
+        }
+        if student_id.is_none() {
+            student_id = att.student_id;
+        }
+    }
+    if student_name.trim().is_empty() {
+        student_name = "Thí sinh".to_string();
+    }
+
+    let hub = state.proctor_hub.clone();
+    let eid = exam.id.clone();
+    let total_q = exam.questions.len();
+    Ok(ws.on_upgrade(move |socket| {
+        handle_student_proctor_ws(
+            socket,
+            hub,
+            eid,
+            attempt_id,
+            student_id,
+            student_name,
+            class_name,
+            total_q,
+        )
+    }))
+}
+
+async fn handle_teacher_proctor_ws(
+    socket: WebSocket,
+    hub: std::sync::Arc<crate::state::ProctorHub>,
+    exam_id: String,
+) {
+    let (mut sender, mut receiver) = socket.split();
+    let mut rx = hub.subscribe(&exam_id);
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    // Send initial participant roster snapshot immediately
+    let snap = ProctorEvent {
+        event_type: "snapshot".to_string(),
+        exam_id: exam_id.clone(),
+        attempt_id: None,
+        student_name: None,
+        detail: None,
+        participant: None,
+        participants: Some(hub.list_participants(&exam_id)),
+        timestamp_ms: now_ms,
+    };
+    if let Ok(txt) = serde_json::to_string(&snap) {
+        if sender.send(WsMessage::Text(txt.into())).await.is_err() {
+            return;
+        }
+    }
+
+    let mut ping_interval = tokio::time::interval(Duration::from_secs(25));
+    loop {
+        tokio::select! {
+            recv = rx.recv() => {
+                match recv {
+                    Ok(ev) => {
+                        if let Ok(txt) = serde_json::to_string(&ev) {
+                            if sender.send(WsMessage::Text(txt.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let resync = ProctorEvent {
+                            event_type: "snapshot".to_string(),
+                            exam_id: exam_id.clone(),
+                            attempt_id: None,
+                            student_name: None,
+                            detail: Some("resync".to_string()),
+                            participant: None,
+                            participants: Some(hub.list_participants(&exam_id)),
+                            timestamp_ms: chrono::Utc::now().timestamp_millis(),
+                        };
+                        if let Ok(txt) = serde_json::to_string(&resync) {
+                            if sender.send(WsMessage::Text(txt.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            _ = ping_interval.tick() => {
+                if sender.send(WsMessage::Ping(vec![].into())).await.is_err() {
+                    break;
+                }
+            }
+            incoming = receiver.next() => {
+                match incoming {
+                    Some(Ok(WsMessage::Close(_))) | None => break,
+                    Some(Ok(WsMessage::Ping(p))) => {
+                        let _ = sender.send(WsMessage::Pong(p)).await;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    hub.cleanup_if_empty(&exam_id);
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_student_proctor_ws(
+    socket: WebSocket,
+    hub: std::sync::Arc<crate::state::ProctorHub>,
+    exam_id: String,
+    attempt_id: String,
+    student_id: Option<String>,
+    student_name: String,
+    class_name: String,
+    total_questions: usize,
+) {
+    let (mut sender, mut receiver) = socket.split();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let mut participant = LiveParticipant {
+        attempt_id: attempt_id.clone(),
+        exam_id: exam_id.clone(),
+        student_id,
+        student_name: student_name.clone(),
+        class_name,
+        status: "online".to_string(),
+        answered_count: 0,
+        total_questions,
+        violation_count: 0,
+        last_event: Some("joined".to_string()),
+        joined_at_ms: now_ms,
+        last_seen_ms: now_ms,
+    };
+
+    hub.upsert_participant(&exam_id, participant.clone());
+    hub.publish(
+        &exam_id,
+        ProctorEvent {
+            event_type: "joined".to_string(),
+            exam_id: exam_id.clone(),
+            attempt_id: Some(attempt_id.clone()),
+            student_name: Some(student_name.clone()),
+            detail: None,
+            participant: Some(participant.clone()),
+            participants: None,
+            timestamp_ms: now_ms,
+        },
+    );
+
+    let mut was_submitted = false;
+    while let Some(Ok(msg)) = receiver.next().await {
+        match msg {
+            WsMessage::Text(txt) => {
+                let ts = chrono::Utc::now().timestamp_millis();
+                if let Ok(payload) = serde_json::from_str::<StudentWsInbound>(&txt) {
+                    if let Some(ref sn) = payload.student_name {
+                        if !sn.trim().is_empty() {
+                            participant.student_name = sn.trim().to_string();
+                        }
+                    }
+                    if let Some(ref cn) = payload.class_name {
+                        if !cn.trim().is_empty() {
+                            participant.class_name = cn.trim().to_string();
+                        }
+                    }
+                    if let Some(ac) = payload.answered_count {
+                        participant.answered_count = ac;
+                    }
+                    if let Some(tq) = payload.total_questions {
+                        participant.total_questions = tq;
+                    }
+                    participant.last_seen_ms = ts;
+
+                    let raw_ev = payload.event_type.trim().to_ascii_lowercase();
+                    let ev_type = match raw_ev.as_str() {
+                        "tab_switch" | "window_blur" | "violation" | "fullscreen_exit" => {
+                            participant.violation_count = payload
+                                .violation_count
+                                .unwrap_or(participant.violation_count + 1);
+                            participant.status = "away".to_string();
+                            "violation"
+                        }
+                        "submit" | "submitted" => {
+                            was_submitted = true;
+                            participant.status = "submitted".to_string();
+                            "submitted"
+                        }
+                        "progress" => {
+                            participant.status = "online".to_string();
+                            "progress"
+                        }
+                        "join" | "joined" => {
+                            participant.status = "online".to_string();
+                            "joined"
+                        }
+                        _ => {
+                            participant.status = "online".to_string();
+                            "heartbeat"
+                        }
+                    };
+                    participant.last_event = Some(
+                        payload
+                            .detail
+                            .clone()
+                            .unwrap_or_else(|| raw_ev.clone()),
+                    );
+                    hub.upsert_participant(&exam_id, participant.clone());
+                    hub.publish(
+                        &exam_id,
+                        ProctorEvent {
+                            event_type: ev_type.to_string(),
+                            exam_id: exam_id.clone(),
+                            attempt_id: payload.attempt_id.or_else(|| Some(attempt_id.clone())),
+                            student_name: Some(participant.student_name.clone()),
+                            detail: payload.detail,
+                            participant: Some(participant.clone()),
+                            participants: None,
+                            timestamp_ms: ts,
+                        },
+                    );
+                }
+            }
+            WsMessage::Ping(p) => {
+                let _ = sender.send(WsMessage::Pong(p)).await;
+            }
+            WsMessage::Close(_) => break,
+            _ => {}
+        }
+    }
+
+    let ts = chrono::Utc::now().timestamp_millis();
+    if !was_submitted {
+        participant.status = "disconnected".to_string();
+        participant.last_seen_ms = ts;
+        participant.last_event = Some("disconnected".to_string());
+        hub.upsert_participant(&exam_id, participant.clone());
+        hub.publish(
+            &exam_id,
+            ProctorEvent {
+                event_type: "disconnected".to_string(),
+                exam_id: exam_id.clone(),
+                attempt_id: Some(attempt_id.clone()),
+                student_name: Some(participant.student_name.clone()),
+                detail: None,
+                participant: Some(participant),
+                participants: None,
+                timestamp_ms: ts,
+            },
+        );
+    }
+    hub.remove_participant(&exam_id, &attempt_id);
 }
 
 // =========================================================================
@@ -1993,16 +3010,21 @@ pub async fn find_owned_exam(db: &mongodb::Database, id: &str, auth: &AuthUser) 
 }
 
 pub async fn unique_share_code(col: &mongodb::Collection<Exam>) -> AppResult<String> {
-    for _ in 0..10 {
-        let code = generate_short_code(6);
-        if col.find_one(doc! { "share_code": &code }).await?.is_none() {
+    for _ in 0..12 {
+        let code = generate_share_code_8_12(10);
+        let norm = code.to_ascii_lowercase();
+        if col
+            .find_one(doc! { "$or": [{ "share_code": &code }, { "share_code_normalized": &norm }] })
+            .await?
+            .is_none()
+        {
             return Ok(code);
         }
     }
     Err(AppError::internal("Không thể sinh mã chia sẻ đề thi duy nhất."))
 }
 
-fn sanitize_questions(raw: Vec<Question>) -> AppResult<Vec<Question>> {
+pub fn sanitize_questions(raw: Vec<Question>) -> AppResult<Vec<Question>> {
     if raw.len() > 200 {
         return Err(AppError::bad_request("Tối đa 200 câu hỏi trong một đề thi."));
     }
@@ -2038,7 +3060,8 @@ fn sanitize_questions(raw: Vec<Question>) -> AppResult<Vec<Question>> {
                 q.section = ExamSection::PartIv;
             }
         }
-        if q.points_centi.map(|p| p <= 0).unwrap_or(true) {
+        // Respect `Some(0)` as 0-point diagnostic/survey question! Only default when None or negative.
+        if q.points_centi.map(|p| p < 0).unwrap_or(true) {
             q.points_centi = Some(q.question_type.default_points_centi());
         }
         out.push(q);
@@ -2318,10 +3341,15 @@ mod tests {
             description: String::new(),
             subject: "Toán".into(),
             grade: "12".into(),
+            education_level: String::new(),
+            grade_level: "12".into(),
             creator_id: "teacher-1".into(),
             creator_name: "GV".into(),
             class_id: None,
             share_code: "SEC2026".into(),
+            share_code_normalized: None,
+            custom_slug: None,
+            allow_clone: true,
             duration_minutes: 90,
             shuffle_questions: true,
             shuffle_options: true,
@@ -2418,7 +3446,7 @@ mod tests {
             title: exam.title,
             duration_minutes: exam.duration_minutes,
             started_at_ms: 1_000,
-            expires_at_ms: 5_401_000,
+            expires_at_ms: Some(5_401_000),
             server_time_ms: 1_000,
             show_result_immediately: exam.show_result_immediately,
             exam_mode: exam.exam_mode,

@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
-  Database,
   Edit3,
   KeyRound,
   Lock,
+  MessageSquareText,
   Plus,
   RefreshCw,
   RotateCcw,
+  Save,
   Search,
   Trash2,
   Unlock,
@@ -19,14 +20,45 @@ import {
 import { Layout } from '@/components/Layout';
 import { SkeletonDashboard } from '@/components/Skeleton';
 import { ConfirmModal } from '@/components/ConfirmModal';
+import { EmptyState } from '@/components/EmptyState';
 import { useToast } from '@/contexts/ToastContext';
-import { api } from '@/lib/api';
+import { api, getAdminFeedback, updateAdminFeedback } from '@/lib/api';
 import { readSpreadsheetAsCsv } from '@/lib/export';
 import { extractCsvUsers } from '@/lib/wasm';
-import { roleLabel } from '@/lib/format';
-import type { AdminStats, ApiKeyInfo, User, UserRole, WasmCsvUserRow } from '@/types';
+import { formatDateTime, roleLabel } from '@/lib/format';
+import {
+  FEEDBACK_CATEGORY_LABELS,
+  FEEDBACK_STATUS_LABELS,
+  type AdminStats,
+  type ApiKeyInfo,
+  type FeedbackCategory,
+  type FeedbackItem,
+  type FeedbackStatus,
+  type User,
+  type UserRole,
+  type WasmCsvUserRow,
+} from '@/types';
 
-type AdminTab = 'keys' | 'users';
+type AdminTab = 'keys' | 'users' | 'feedback';
+
+const FEEDBACK_STATUSES: FeedbackStatus[] = ['open', 'in_progress', 'resolved', 'closed'];
+
+function normalizeFeedbackStatus(raw?: string): FeedbackStatus {
+  const v = (raw || '').trim().toLowerCase();
+  if (v === 'in_progress' || v === 'in_review') return 'in_progress';
+  if (v === 'resolved') return 'resolved';
+  if (v === 'closed') return 'closed';
+  return 'open';
+}
+
+function normalizeFeedbackCategory(raw?: string): FeedbackCategory {
+  const v = (raw || '').trim().toLowerCase();
+  if (v === 'bug') return 'bug';
+  if (v === 'feature') return 'feature';
+  if (v === 'content') return 'content';
+  if (v === 'ui' || v === 'ux') return 'ui';
+  return 'other';
+}
 
 export function AdminDashboardPage() {
   const toast = useToast();
@@ -37,6 +69,10 @@ export function AdminDashboardPage() {
   const [stats, setStats] = useState<AdminStats | null>(null);
   const [keys, setKeys] = useState<ApiKeyInfo[]>([]);
   const [users, setUsers] = useState<User[]>([]);
+  const [feedbackItems, setFeedbackItems] = useState<FeedbackItem[]>([]);
+  const [feedbackFilter, setFeedbackFilter] = useState<string>('ALL');
+  const [feedbackDrafts, setFeedbackDrafts] = useState<Record<string, { status: FeedbackStatus; admin_note: string }>>({});
+  const [savingFeedbackId, setSavingFeedbackId] = useState<string | null>(null);
 
   // Key pool actions
   const [newApiKey, setNewApiKey] = useState('');
@@ -52,53 +88,45 @@ export function AdminDashboardPage() {
   const [editUserTarget, setEditUserTarget] = useState<User | null>(null);
   const [editForm, setEditForm] = useState({ full_name: '', email: '', role: 'STUDENT' as UserRole, is_active: true });
   const [resetUserTarget, setResetUserTarget] = useState<User | null>(null);
-  const [resetPw, setResetPw] = useState('MetaLearn@123');
+  const [resetPw, setResetPw] = useState('');
   const [deleteUserTarget, setDeleteUserTarget] = useState<User | null>(null);
 
   // Bulk import
   const [bulkPreview, setBulkPreview] = useState<WasmCsvUserRow[] | null>(null);
   const [bulkErrors, setBulkErrors] = useState<Array<{ row: number; message: string }>>([]);
   const [importingBulk, setImportingBulk] = useState(false);
-  const [seedingDemo, setSeedingDemo] = useState(false);
   const bulkFileRef = useRef<HTMLInputElement | null>(null);
-
-  const handleSeedDemo = async () => {
-    setSeedingDemo(true);
-    try {
-      const res = await api.post<{
-        users_inserted?: number;
-        classes_inserted?: number;
-        exams_inserted?: number;
-        submissions_inserted?: number;
-        labs_inserted?: number;
-        message?: string;
-      }>('/api/admin/seed-demo', {
-        reset: false,
-      });
-      const detail =
-        res.labs_inserted !== undefined
-          ? `Đã nạp mẫu: ${res.labs_inserted ?? 0} Lab ảo, ${res.exams_inserted ?? 0} đề thi, ${res.submissions_inserted ?? 0} bài nộp, ${res.users_inserted ?? 0} tài khoản.`
-          : res.message || 'Đã nạp thành công dữ liệu mẫu!';
-      toast.success(detail);
-      fetchAll(true);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Lỗi nạp dữ liệu mẫu');
-    } finally {
-      setSeedingDemo(false);
-    }
-  };
 
   const fetchAll = useCallback(async (quiet = false) => {
     if (!quiet) setLoading(true);
     try {
-      const [sRes, kRes, uRes] = await Promise.allSettled([
+      const [sRes, kRes, uRes, fRes] = await Promise.allSettled([
         api.get<AdminStats>('/api/admin/stats'),
         api.get<ApiKeyInfo[] | { keys?: ApiKeyInfo[] }>('/api/admin/keys'),
         api.get<User[] | { users?: User[] }>('/api/admin/users'),
+        getAdminFeedback({ limit: 100 }),
       ]);
       if (sRes.status === 'fulfilled') setStats(sRes.value);
       if (kRes.status === 'fulfilled') setKeys(Array.isArray(kRes.value) ? kRes.value : kRes.value?.keys || []);
       if (uRes.status === 'fulfilled') setUsers(Array.isArray(uRes.value) ? uRes.value : uRes.value?.users || []);
+      if (fRes.status === 'fulfilled') {
+        const rawList = Array.isArray(fRes.value) ? fRes.value : fRes.value?.items || [];
+        const list = rawList.map((item) => ({
+          ...item,
+          category: normalizeFeedbackCategory(item.category),
+          status: normalizeFeedbackStatus(item.status),
+        }));
+        setFeedbackItems(list);
+        setFeedbackDrafts((prev) => {
+          const next = { ...prev };
+          for (const item of list) {
+            if (!next[item.id]) {
+              next[item.id] = { status: item.status, admin_note: item.admin_note || '' };
+            }
+          }
+          return next;
+        });
+      }
     } finally {
       if (!quiet) setLoading(false);
     }
@@ -110,11 +138,10 @@ export function AdminDashboardPage() {
 
   useEffect(() => {
     if (!autoRefresh) return;
-    const t = setInterval(() => fetchAll(true), 10000);
+    const t = setInterval(() => fetchAll(true), 12000);
     return () => clearInterval(t);
   }, [autoRefresh, fetchAll]);
 
-  // Countdown tick for COOLDOWN keys
   const [, setTick] = useState(0);
   useEffect(() => {
     const t = setInterval(() => setTick((x) => x + 1), 1000);
@@ -128,10 +155,10 @@ export function AdminDashboardPage() {
     try {
       await api.post('/api/admin/keys', { key: newApiKey.trim(), api_key: newApiKey.trim() });
       setNewApiKey('');
-      toast.success('Đã nạp nóng API Key vào pool!');
+      toast.success('Đã nạp API Key vào nhóm hoạt động.');
       fetchAll(true);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Không thể thêm API Key');
+      toast.error(err instanceof Error ? err.message : 'Không thể thêm API Key.');
     } finally {
       setAddingKey(false);
     }
@@ -146,11 +173,11 @@ export function AdminDashboardPage() {
       if (res.ok === false) {
         toast.error(`Key lỗi: ${res.error || 'Không hợp lệ'}`);
       } else {
-        toast.success(`Key hoạt động tốt (${res.latency_ms ?? 0}ms)`);
+        toast.success(`Key hoạt động tốt (${res.latency_ms ?? 0}ms).`);
       }
       fetchAll(true);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Kiểm tra key thất bại');
+      toast.error(err instanceof Error ? err.message : 'Kiểm tra key thất bại.');
     } finally {
       setTestingKeyId(null);
     }
@@ -159,10 +186,10 @@ export function AdminDashboardPage() {
   const handleResetKey = async (keyItem: ApiKeyInfo) => {
     try {
       await api.post(`/api/admin/keys/${keyItem.id}/reset`);
-      toast.success('Đã khôi phục trạng thái HEALTHY cho key!');
+      toast.success('Đã khôi phục trạng thái khỏe cho key.');
       fetchAll(true);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Lỗi reset key');
+      toast.error(err instanceof Error ? err.message : 'Lỗi khôi phục key.');
     }
   };
 
@@ -170,10 +197,10 @@ export function AdminDashboardPage() {
     if (!deleteKeyTarget) return;
     try {
       await api.delete(`/api/admin/keys/${deleteKeyTarget.id}`);
-      toast.success('Đã xóa key khỏi pool');
+      toast.success('Đã xóa key khỏi hệ thống.');
       fetchAll(true);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Lỗi xóa key');
+      toast.error(err instanceof Error ? err.message : 'Lỗi xóa key.');
     } finally {
       setDeleteKeyTarget(null);
     }
@@ -183,12 +210,12 @@ export function AdminDashboardPage() {
     e.preventDefault();
     try {
       await api.post('/api/admin/users', uForm);
-      toast.success('Đã tạo tài khoản mới!');
+      toast.success('Đã tạo tài khoản mới.');
       setShowCreateUser(false);
       setUForm({ username: '', email: '', full_name: '', role: 'STUDENT', password: '' });
       fetchAll(true);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Lỗi tạo người dùng');
+      toast.error(err instanceof Error ? err.message : 'Lỗi tạo người dùng.');
     }
   };
 
@@ -202,36 +229,37 @@ export function AdminDashboardPage() {
         role: editForm.role,
         is_active: editForm.is_active,
       });
-      toast.success(`Đã cập nhật tài khoản ${editUserTarget.username}`);
+      toast.success(`Đã cập nhật tài khoản ${editUserTarget.username}.`);
       setEditUserTarget(null);
       fetchAll(true);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Lỗi cập nhật người dùng');
+      toast.error(err instanceof Error ? err.message : 'Lỗi cập nhật người dùng.');
     }
   };
 
   const handleToggleLock = async (user: User) => {
     try {
       await api.patch(`/api/admin/users/${user.id}`, { is_active: !user.is_active });
-      toast.success(user.is_active ? 'Đã khóa tài khoản' : 'Đã mở khóa tài khoản');
+      toast.success(user.is_active ? 'Đã khóa tài khoản.' : 'Đã mở khóa tài khoản.');
       fetchAll(true);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Lỗi cập nhật trạng thái');
+      toast.error(err instanceof Error ? err.message : 'Lỗi cập nhật trạng thái.');
     }
   };
 
   const handleResetPassword = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!resetUserTarget) return;
+    if (!resetUserTarget || resetPw.length < 6) return;
     try {
       await api.post(`/api/admin/users/${resetUserTarget.id}/reset-password`, {
         new_password: resetPw,
         password: resetPw,
       });
-      toast.success(`Đã đặt lại mật khẩu cho ${resetUserTarget.username}`);
+      toast.success(`Đã đặt lại mật khẩu cho ${resetUserTarget.username}.`);
       setResetUserTarget(null);
+      setResetPw('');
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Lỗi đặt lại mật khẩu');
+      toast.error(err instanceof Error ? err.message : 'Lỗi đặt lại mật khẩu.');
     }
   };
 
@@ -239,10 +267,10 @@ export function AdminDashboardPage() {
     if (!deleteUserTarget) return;
     try {
       await api.delete(`/api/admin/users/${deleteUserTarget.id}`);
-      toast.success('Đã xóa người dùng');
+      toast.success('Đã xóa tài khoản.');
       fetchAll(true);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Lỗi xóa người dùng');
+      toast.error(err instanceof Error ? err.message : 'Lỗi xóa người dùng.');
     } finally {
       setDeleteUserTarget(null);
     }
@@ -257,9 +285,9 @@ export function AdminDashboardPage() {
       setBulkPreview(parsed.users || []);
       setBulkErrors(parsed.errors || []);
       setTab('users');
-      toast.info(`Đã đọc ${parsed.users.length} tài khoản hợp lệ từ "${file.name}"`);
+      toast.info(`Đã đọc ${parsed.users.length} tài khoản hợp lệ từ "${file.name}".`);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Không thể đọc tệp Excel/CSV');
+      toast.error(err instanceof Error ? err.message : 'Không thể đọc tệp Excel/CSV.');
     } finally {
       if (bulkFileRef.current) bulkFileRef.current.value = '';
     }
@@ -272,14 +300,37 @@ export function AdminDashboardPage() {
       const res = await api.post<{ created?: number; skipped?: number }>('/api/admin/users/bulk', {
         users: bulkPreview,
       });
-      toast.success(`Nhập hàng loạt xong! Tạo mới: ${res.created ?? bulkPreview.length}, bỏ qua: ${res.skipped ?? 0}`);
+      toast.success(`Nhập hoàn tất: tạo mới ${res.created ?? bulkPreview.length}, bỏ qua ${res.skipped ?? 0}.`);
       setBulkPreview(null);
       setBulkErrors([]);
       fetchAll(true);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Lỗi nhập hàng loạt');
+      toast.error(err instanceof Error ? err.message : 'Lỗi nhập hàng loạt.');
     } finally {
       setImportingBulk(false);
+    }
+  };
+
+  const handleSaveFeedback = async (item: FeedbackItem) => {
+    const draft = feedbackDrafts[item.id];
+    if (!draft) return;
+    setSavingFeedbackId(item.id);
+    try {
+      const updatedRaw = await updateAdminFeedback(item.id, {
+        status: draft.status,
+        admin_note: draft.admin_note.trim() || undefined,
+      });
+      const updated: FeedbackItem = {
+        ...updatedRaw,
+        category: normalizeFeedbackCategory(updatedRaw.category),
+        status: normalizeFeedbackStatus(updatedRaw.status),
+      };
+      setFeedbackItems((prev) => prev.map((f) => (f.id === item.id ? updated : f)));
+      toast.success('Đã cập nhật trạng thái góp ý.');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Chưa thể cập nhật góp ý.');
+    } finally {
+      setSavingFeedbackId(null);
     }
   };
 
@@ -294,6 +345,12 @@ export function AdminDashboardPage() {
     return matchRole && matchQ;
   });
 
+  const filteredFeedback = feedbackItems.filter(
+    (f) => feedbackFilter === 'ALL' || f.status === feedbackFilter
+  );
+
+  const openFeedbackCount = feedbackItems.filter((f) => f.status === 'open').length;
+
   if (loading) {
     return (
       <Layout>
@@ -307,25 +364,22 @@ export function AdminDashboardPage() {
       <div className="space-y-6">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
-            <h1 className="text-2xl font-semibold text-zinc-900 dark:text-zinc-100">Quản trị Hệ thống</h1>
-            <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
-              Giám sát Gemini API Key Pool trực tiếp & quản lý tài khoản toàn trường.
+            <h1 className="text-2xl font-semibold text-ink">Quản trị Hệ thống</h1>
+            <p className="mt-1 text-sm text-ink-muted">
+              Quản lý tài khoản, khóa AI và phản hồi người dùng gửi tới Đội ngũ DNT.
             </p>
           </div>
           <div className="flex items-center gap-2">
-            <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs dark:border-zinc-800 dark:bg-zinc-900">
+            <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-line bg-surface px-3 py-1.5 text-xs text-ink-secondary">
               <input
                 type="checkbox"
                 checked={autoRefresh}
                 onChange={(e) => setAutoRefresh(e.target.checked)}
-                className="rounded border-zinc-300 text-accent-600"
+                className="rounded accent-accent-600"
               />
-              Tự làm mới (10s)
+              Tự làm mới (12s)
             </label>
-            <button type="button" onClick={handleSeedDemo} disabled={seedingDemo} className="btn-accent px-3 py-1.5 text-xs">
-              <Database className="h-3.5 w-3.5" /> {seedingDemo ? 'Đang nạp...' : 'Nạp lại dữ liệu mẫu'}
-            </button>
-            <button type="button" onClick={() => fetchAll(true)} className="btn-secondary px-3 py-1.5 text-xs">
+            <button type="button" onClick={() => fetchAll(true)} className="btn-secondary min-h-[36px] px-3 py-1.5 text-xs">
               <RefreshCw className="h-3.5 w-3.5" /> Làm mới
             </button>
           </div>
@@ -343,130 +397,95 @@ export function AdminDashboardPage() {
               { label: 'Lượt nộp bài', value: stats.total_submissions ?? stats.submissions ?? 0 },
               { label: 'Lộ trình AI', value: stats.total_learning_paths ?? stats.learning_paths ?? 0 },
               {
-                label: 'Key Pool khỏe',
+                label: 'Khóa AI hoạt động',
                 value: `${stats.gemini_pool?.healthy ?? 0}/${stats.gemini_pool?.total ?? 0}`,
               },
             ].map((item) => (
               <div key={item.label} className="card p-4">
-                <p className="text-xs text-zinc-500 dark:text-zinc-400">{item.label}</p>
-                <p className="mt-1 font-mono text-xl font-bold tabular-nums text-zinc-900 dark:text-zinc-100">
-                  {item.value}
-                </p>
+                <p className="text-xs text-ink-muted">{item.label}</p>
+                <p className="mt-1 font-mono text-xl font-bold tabular-nums text-ink">{item.value}</p>
               </div>
             ))}
           </div>
         )}
 
-        {/* Zero-Token Reuse Savings Hero KPI */}
+        {/* Library Reuse Summary */}
         {stats && (
-          <div className="card flex flex-wrap items-center justify-between gap-4 border-emerald-200 bg-emerald-50/50 p-5 dark:border-emerald-900/60 dark:bg-emerald-950/25">
+          <div className="card flex flex-wrap items-center justify-between gap-4 border-status-success/30 bg-status-success/5 p-5">
             <div>
-              <p className="text-xs font-semibold uppercase tracking-wide text-emerald-700 dark:text-emerald-400">
-                Token tiết kiệm được nhờ Thư viện (ước tính)
+              <p className="text-xs font-semibold uppercase tracking-wide text-status-success">
+                Hiệu quả tái sử dụng học liệu dùng chung
               </p>
-              <p className="mt-1 font-mono text-3xl font-bold tabular-nums text-zinc-900 dark:text-zinc-50">
-                {new Intl.NumberFormat('vi-VN').format(stats.estimated_tokens_saved ?? 0)}{' '}
-                <span className="text-base font-medium text-zinc-500">tokens</span>
+              <p className="mt-1 font-mono text-2xl font-bold tabular-nums text-ink">
+                {new Intl.NumberFormat('vi-VN').format(stats.total_library_usage ?? 0)}{' '}
+                <span className="text-sm font-medium text-ink-muted">lượt sử dụng</span>
               </p>
-              <p className="mt-1 text-xs text-zinc-600 dark:text-zinc-400">
-                Từ <strong>{stats.total_library_usage ?? 0}</strong> lượt tái sử dụng ({stats.lesson_library_usage ?? 0} bài giảng × 1.200 + {stats.lab_library_usage ?? 0} thí nghiệm × 2.500).
+              <p className="mt-1 text-xs text-ink-muted">
+                Tổng {stats.total_library_labs ?? 0} học liệu ({stats.verified_library_assets ?? 0} đã duyệt).
               </p>
             </div>
-            <div className="flex flex-wrap gap-4 text-right font-mono text-xs tabular-nums">
+            <div className="flex flex-wrap gap-5 font-mono text-xs tabular-nums">
               <div>
-                <span className="block text-[10px] uppercase text-zinc-500">Tổng học liệu</span>
-                <strong className="text-lg text-zinc-900 dark:text-zinc-100">
-                  {stats.total_library_labs ?? 0}
-                </strong>
+                <span className="block text-[10px] uppercase text-ink-muted">Góp ý chưa xử lý</span>
+                <strong className="text-lg text-accent-600">{openFeedbackCount}</strong>
               </div>
               <div>
-                <span className="block text-[10px] uppercase text-zinc-500">Verified</span>
-                <strong className="text-lg text-emerald-700 dark:text-emerald-400">
-                  {stats.verified_library_assets ?? 0}
-                </strong>
-              </div>
-              <div>
-                <span className="block text-[10px] uppercase text-zinc-500">Đang ẩn</span>
-                <strong className="text-lg text-amber-600 dark:text-amber-400">
-                  {stats.hidden_library_assets ?? 0}
-                </strong>
+                <span className="block text-[10px] uppercase text-ink-muted">Đang ẩn</span>
+                <strong className="text-lg text-status-warning">{stats.hidden_library_assets ?? 0}</strong>
               </div>
             </div>
           </div>
         )}
 
-        {/* Live Cache Telemetry Card */}
-        {(stats as (AdminStats & { cache_stats?: { hits: number; misses: number; hit_rate: number } }) | null)?.cache_stats && (() => {
-          const cs = (stats as AdminStats & { cache_stats: { hits: number; misses: number; hit_rate: number } }).cache_stats;
-          const pct = Math.round((cs.hit_rate <= 1 ? cs.hit_rate * 100 : cs.hit_rate) * 10) / 10;
-          return (
-            <div className="card flex flex-wrap items-center justify-between gap-4 p-4">
-              <div>
-                <p className="text-xs font-semibold uppercase tracking-wide text-zinc-500">
-                  Hiệu năng In-Memory Cache (moka)
-                </p>
-                <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
-                  Giảm tải truy vấn MongoDB cho đề thi công khai, bảng xếp hạng và thư viện Lab ảo.
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-5 font-mono text-sm tabular-nums">
-                <div>
-                  <span className="block text-[10px] uppercase text-zinc-400">Hits</span>
-                  <strong className="text-emerald-600 dark:text-emerald-400">{cs.hits}</strong>
-                </div>
-                <div>
-                  <span className="block text-[10px] uppercase text-zinc-400">Misses</span>
-                  <strong className="text-zinc-700 dark:text-zinc-300">{cs.misses}</strong>
-                </div>
-                <div>
-                  <span className="block text-[10px] uppercase text-zinc-400">Hit Rate</span>
-                  <strong className="text-accent-600 dark:text-accent-400">{pct}%</strong>
-                </div>
-              </div>
-            </div>
-          );
-        })()}
-
         {/* Tabs */}
-        <div className="flex gap-1 border-b border-zinc-200 dark:border-zinc-800">
+        <div className="flex flex-wrap gap-1 border-b border-line">
           <button
             type="button"
             onClick={() => setTab('keys')}
             className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-sm font-medium transition-colors ${
-              tab === 'keys'
-                ? 'border-accent-600 text-accent-600 dark:border-accent-400 dark:text-accent-400'
-                : 'border-transparent text-zinc-500 hover:text-zinc-900 dark:text-zinc-400'
+              tab === 'keys' ? 'border-accent-600 text-accent-600' : 'border-transparent text-ink-muted hover:text-ink'
             }`}
           >
             <Activity className="h-4 w-4" />
-            Gemini Key Pool ({keys.length})
+            Khóa AI ({keys.length})
           </button>
           <button
             type="button"
             onClick={() => setTab('users')}
             className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-sm font-medium transition-colors ${
-              tab === 'users'
-                ? 'border-accent-600 text-accent-600 dark:border-accent-400 dark:text-accent-400'
-                : 'border-transparent text-zinc-500 hover:text-zinc-900 dark:text-zinc-400'
+              tab === 'users' ? 'border-accent-600 text-accent-600' : 'border-transparent text-ink-muted hover:text-ink'
             }`}
           >
             <Users className="h-4 w-4" />
             Người dùng ({users.length})
           </button>
+          <button
+            type="button"
+            onClick={() => setTab('feedback')}
+            className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-sm font-medium transition-colors ${
+              tab === 'feedback'
+                ? 'border-accent-600 text-accent-600'
+                : 'border-transparent text-ink-muted hover:text-ink'
+            }`}
+          >
+            <MessageSquareText className="h-4 w-4" />
+            Góp ý DNT ({feedbackItems.length})
+            {openFeedbackCount > 0 && <span className="badge-accent">{openFeedbackCount} mới</span>}
+          </button>
         </div>
 
-        {/* Tab: Gemini Key Pool */}
+        {/* Tab: AI Keys */}
         {tab === 'keys' && (
           <div className="space-y-4">
             <form onSubmit={handleAddKey} className="card flex flex-wrap items-center gap-2 p-4">
-              <KeyRound className="h-4 w-4 shrink-0 text-zinc-400" />
+              <KeyRound className="h-4 w-4 shrink-0 text-ink-muted" />
               <input
                 className="input min-w-[220px] flex-1 font-mono text-xs"
                 value={newApiKey}
                 onChange={(e) => setNewApiKey(e.target.value)}
-                placeholder="Nạp nóng Gemini API Key (AIza...) — không cần restart server"
+                placeholder="Nhập API Key mới để nạp nóng không cần khởi động lại..."
               />
-              <button type="submit" disabled={addingKey} className="btn-accent text-xs">
+              <button type="submit" disabled={addingKey} className="btn-accent min-h-[38px] text-xs">
                 <Plus className="h-3.5 w-3.5" /> {addingKey ? 'Đang nạp...' : 'Thêm Key'}
               </button>
             </form>
@@ -474,21 +493,21 @@ export function AdminDashboardPage() {
             <div className="card overflow-hidden">
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-xs">
-                  <thead className="border-b border-zinc-200 bg-zinc-50 text-zinc-500 dark:border-zinc-800 dark:bg-zinc-900/70">
+                  <thead className="border-b border-line bg-surface-muted/60 text-ink-muted">
                     <tr>
-                      <th className="px-4 py-3 font-medium">Key (Đã che)</th>
+                      <th className="px-4 py-3 font-medium">Khóa (Đã che)</th>
                       <th className="px-4 py-3 font-medium">Trạng thái</th>
                       <th className="px-4 py-3 font-medium text-right">Thành công / Lỗi</th>
                       <th className="px-4 py-3 font-medium text-right">Độ trễ TB</th>
-                      <th className="px-4 py-3 font-medium">Lỗi gần nhất</th>
+                      <th className="px-4 py-3 font-medium">Ghi chú lỗi</th>
                       <th className="px-4 py-3 font-medium text-right">Thao tác</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800">
+                  <tbody className="divide-y divide-line">
                     {keys.length === 0 ? (
                       <tr>
-                        <td colSpan={6} className="px-4 py-10 text-center text-zinc-500">
-                          Chưa có Gemini API Key nào trong pool. Hệ thống sẽ dùng mẫu Virtual Lab dự phòng.
+                        <td colSpan={6} className="px-4 py-10 text-center text-ink-muted">
+                          Chưa có khóa AI nào được cấu hình.
                         </td>
                       </tr>
                     ) : (
@@ -499,27 +518,27 @@ export function AdminDashboardPage() {
                             : k.cooldown_remaining_seconds || 0;
                         return (
                           <tr key={k.id}>
-                            <td className="px-4 py-3 font-mono font-medium text-zinc-900 dark:text-zinc-100">
-                              {k.masked_key}
-                            </td>
+                            <td className="px-4 py-3 font-mono font-medium text-ink">{k.masked_key}</td>
                             <td className="px-4 py-3">
                               {k.status === 'HEALTHY' ? (
-                                <span className="badge-success">HEALTHY</span>
+                                <span className="badge-success">Hoạt động</span>
                               ) : k.status === 'COOLDOWN' ? (
-                                <span className="badge-warning font-mono">COOLDOWN {cdSec > 0 ? `(${cdSec}s)` : ''}</span>
+                                <span className="badge-warning font-mono">
+                                  Tạm nghỉ {cdSec > 0 ? `(${cdSec}s)` : ''}
+                                </span>
                               ) : (
-                                <span className="badge-danger">DEAD</span>
+                                <span className="badge-danger">Ngừng hoạt động</span>
                               )}
                             </td>
                             <td className="px-4 py-3 text-right font-mono tabular-nums">
-                              <span className="text-emerald-600 dark:text-emerald-400">{k.success_count}</span>
+                              <span className="text-status-success">{k.success_count}</span>
                               {' / '}
-                              <span className="text-rose-600 dark:text-rose-400">{k.error_count}</span>
+                              <span className="text-status-danger">{k.error_count}</span>
                             </td>
-                            <td className="px-4 py-3 text-right font-mono tabular-nums text-zinc-500">
+                            <td className="px-4 py-3 text-right font-mono tabular-nums text-ink-muted">
                               {Math.round(k.avg_latency_ms || 0)} ms
                             </td>
-                            <td className="max-w-[220px] truncate px-4 py-3 text-zinc-500" title={k.last_error || ''}>
+                            <td className="max-w-[220px] truncate px-4 py-3 text-ink-muted" title={k.last_error || ''}>
                               {k.last_error || '—'}
                             </td>
                             <td className="px-4 py-3 text-right">
@@ -528,23 +547,23 @@ export function AdminDashboardPage() {
                                   type="button"
                                   onClick={() => handleTestKey(k)}
                                   disabled={testingKeyId === k.id}
-                                  className="btn-secondary px-2 py-1 text-[11px]"
-                                  title="Test Key trực tiếp"
+                                  className="btn-secondary min-h-[30px] px-2 py-1 text-[11px]"
+                                  title="Kiểm tra kết nối"
                                 >
-                                  <Zap className="h-3 w-3" /> {testingKeyId === k.id ? '...' : 'Test'}
+                                  <Zap className="h-3 w-3" /> {testingKeyId === k.id ? '...' : 'Thử'}
                                 </button>
                                 <button
                                   type="button"
                                   onClick={() => handleResetKey(k)}
                                   className="btn-ghost px-2 py-1 text-[11px]"
-                                  title="Reset trạng thái về HEALTHY"
+                                  title="Khôi phục trạng thái"
                                 >
                                   <RotateCcw className="h-3 w-3" />
                                 </button>
                                 <button
                                   type="button"
                                   onClick={() => setDeleteKeyTarget(k)}
-                                  className="btn-ghost px-2 py-1 text-[11px] text-rose-600"
+                                  className="btn-ghost px-2 py-1 text-[11px] text-status-danger"
                                   title="Xóa Key"
                                 >
                                   <Trash2 className="h-3 w-3" />
@@ -568,16 +587,16 @@ export function AdminDashboardPage() {
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-1 flex-wrap items-center gap-2">
                 <div className="relative min-w-[220px] flex-1">
-                  <Search className="absolute left-3 top-2.5 h-4 w-4 text-zinc-400" />
+                  <Search className="absolute left-3 top-2.5 h-4 w-4 text-ink-muted" />
                   <input
                     className="input pl-9 text-xs"
-                    placeholder="Tìm tên, username hoặc email..."
+                    placeholder="Tìm họ tên, tên đăng nhập hoặc email..."
                     value={search}
                     onChange={(e) => setSearch(e.target.value)}
                   />
                 </div>
                 <select
-                  className="input w-40 text-xs"
+                  className="input w-44 text-xs"
                   value={roleFilter}
                   onChange={(e) => setRoleFilter(e.target.value)}
                 >
@@ -589,11 +608,25 @@ export function AdminDashboardPage() {
               </div>
 
               <div className="flex flex-wrap gap-2">
-                <input ref={bulkFileRef} type="file" accept=".csv,.xlsx,.xls" onChange={handleBulkFile} className="hidden" />
-                <button type="button" onClick={() => bulkFileRef.current?.click()} className="btn-secondary text-xs">
+                <input
+                  ref={bulkFileRef}
+                  type="file"
+                  accept=".csv,.xlsx,.xls"
+                  onChange={handleBulkFile}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  onClick={() => bulkFileRef.current?.click()}
+                  className="btn-secondary min-h-[38px] text-xs"
+                >
                   <Upload className="h-3.5 w-3.5" /> Nhập CSV / Excel
                 </button>
-                <button type="button" onClick={() => setShowCreateUser(true)} className="btn-accent text-xs">
+                <button
+                  type="button"
+                  onClick={() => setShowCreateUser(true)}
+                  className="btn-accent min-h-[38px] text-xs"
+                >
                   <Plus className="h-3.5 w-3.5" /> Tạo người dùng
                 </button>
               </div>
@@ -602,24 +635,32 @@ export function AdminDashboardPage() {
             <div className="card overflow-hidden">
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-xs">
-                  <thead className="border-b border-zinc-200 bg-zinc-50 text-zinc-500 dark:border-zinc-800 dark:bg-zinc-900/70">
+                  <thead className="border-b border-line bg-surface-muted/60 text-ink-muted">
                     <tr>
                       <th className="px-4 py-3 font-medium">Họ tên</th>
-                      <th className="px-4 py-3 font-medium">Username</th>
+                      <th className="px-4 py-3 font-medium">Tên đăng nhập</th>
                       <th className="px-4 py-3 font-medium">Email</th>
                       <th className="px-4 py-3 font-medium">Vai trò</th>
                       <th className="px-4 py-3 font-medium">Trạng thái</th>
                       <th className="px-4 py-3 font-medium text-right">Thao tác</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800">
+                  <tbody className="divide-y divide-line">
                     {filteredUsers.map((u) => (
                       <tr key={u.id}>
-                        <td className="px-4 py-3 font-medium text-zinc-900 dark:text-zinc-100">{u.full_name}</td>
-                        <td className="px-4 py-3 font-mono text-zinc-600 dark:text-zinc-300">{u.username}</td>
-                        <td className="px-4 py-3 text-zinc-500">{u.email}</td>
+                        <td className="px-4 py-3 font-medium text-ink">{u.full_name}</td>
+                        <td className="px-4 py-3 font-mono text-ink-secondary">{u.username}</td>
+                        <td className="px-4 py-3 text-ink-muted">{u.email}</td>
                         <td className="px-4 py-3">
-                          <span className={u.role === 'ADMIN' ? 'badge-danger' : u.role === 'TEACHER' ? 'badge-accent' : 'badge-neutral'}>
+                          <span
+                            className={
+                              u.role === 'ADMIN'
+                                ? 'badge-danger'
+                                : u.role === 'TEACHER'
+                                ? 'badge-accent'
+                                : 'badge-neutral'
+                            }
+                          >
                             {roleLabel(u.role)}
                           </span>
                         </td>
@@ -644,7 +685,7 @@ export function AdminDashboardPage() {
                                 });
                               }}
                               className="btn-ghost px-2 py-1 text-[11px]"
-                              title="Chỉnh sửa tài khoản"
+                              title="Chỉnh sửa"
                             >
                               <Edit3 className="h-3.5 w-3.5" />
                             </button>
@@ -660,17 +701,17 @@ export function AdminDashboardPage() {
                               type="button"
                               onClick={() => {
                                 setResetUserTarget(u);
-                                setResetPw('MetaLearn@123');
+                                setResetPw('');
                               }}
                               className="btn-ghost px-2 py-1 text-[11px]"
-                              title="Reset mật khẩu"
+                              title="Đặt lại mật khẩu"
                             >
                               <KeyRound className="h-3.5 w-3.5" />
                             </button>
                             <button
                               type="button"
                               onClick={() => setDeleteUserTarget(u)}
-                              className="btn-ghost px-2 py-1 text-[11px] text-rose-600"
+                              className="btn-ghost px-2 py-1 text-[11px] text-status-danger"
                               title="Xóa người dùng"
                             >
                               <Trash2 className="h-3.5 w-3.5" />
@@ -685,29 +726,152 @@ export function AdminDashboardPage() {
             </div>
           </div>
         )}
+
+        {/* Tab: DNT Feedback Management */}
+        {tab === 'feedback' && (
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <p className="text-xs text-ink-muted">
+                Theo dõi báo lỗi và đề xuất tính năng do học sinh, giáo viên gửi trực tiếp về Đội ngũ DNT.
+              </p>
+              <select
+                className="input w-48 text-xs"
+                value={feedbackFilter}
+                onChange={(e) => setFeedbackFilter(e.target.value)}
+                aria-label="Lọc trạng thái góp ý"
+              >
+                <option value="ALL">Tất cả trạng thái</option>
+                {FEEDBACK_STATUSES.map((st) => (
+                  <option key={st} value={st}>
+                    {FEEDBACK_STATUS_LABELS[st]}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {filteredFeedback.length === 0 ? (
+              <EmptyState
+                icon={MessageSquareText}
+                title="Chưa có góp ý nào trong mục này"
+                description="Khi người dùng gửi báo lỗi hoặc đề xuất từ hộp Góp ý, danh sách sẽ hiển thị tại đây."
+              />
+            ) : (
+              <div className="space-y-3">
+                {filteredFeedback.map((item) => {
+                  const draft = feedbackDrafts[item.id] || {
+                    status: item.status,
+                    admin_note: item.admin_note || '',
+                  };
+                  const catLabel =
+                    FEEDBACK_CATEGORY_LABELS[normalizeFeedbackCategory(item.category)] || item.category;
+                  return (
+                    <div key={item.id} className="card space-y-3 p-4">
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                          <span className="badge-accent">{catLabel}</span>
+                          <span className="font-mono text-[11px] text-ink-muted">{item.page_url}</span>
+                          <span className="text-ink-muted">· {formatDateTime(item.created_at)}</span>
+                        </div>
+                        <span
+                          className={
+                            item.status === 'resolved'
+                              ? 'badge-success'
+                              : item.status === 'in_progress'
+                              ? 'badge-warning'
+                              : item.status === 'closed'
+                              ? 'badge-neutral'
+                              : 'badge-danger'
+                          }
+                        >
+                          {FEEDBACK_STATUS_LABELS[item.status] || item.status}
+                        </span>
+                      </div>
+
+                      <p className="whitespace-pre-wrap text-sm text-ink">{item.message}</p>
+
+                      {(item.user_name || item.user_email) && (
+                        <p className="text-[11px] text-ink-muted">
+                          Người gửi: <strong className="text-ink-secondary">{item.user_name || 'Khách'}</strong>
+                          {item.user_email ? ` (${item.user_email})` : ''}
+                        </p>
+                      )}
+
+                      <div className="grid gap-2 border-t border-line pt-3 sm:grid-cols-[180px_1fr_auto]">
+                        <select
+                          className="input text-xs"
+                          value={draft.status}
+                          onChange={(e) =>
+                            setFeedbackDrafts((prev) => ({
+                              ...prev,
+                              [item.id]: { ...draft, status: e.target.value as FeedbackStatus },
+                            }))
+                          }
+                        >
+                          {FEEDBACK_STATUSES.map((st) => (
+                            <option key={st} value={st}>
+                              {FEEDBACK_STATUS_LABELS[st]}
+                            </option>
+                          ))}
+                        </select>
+                        <input
+                          className="input text-xs"
+                          placeholder="Ghi chú xử lý nội bộ của Đội ngũ DNT..."
+                          value={draft.admin_note}
+                          onChange={(e) =>
+                            setFeedbackDrafts((prev) => ({
+                              ...prev,
+                              [item.id]: { ...draft, admin_note: e.target.value },
+                            }))
+                          }
+                        />
+                        <button
+                          type="button"
+                          disabled={savingFeedbackId === item.id}
+                          onClick={() => handleSaveFeedback(item)}
+                          className="btn-accent min-h-[38px] px-3 py-1.5 text-xs"
+                        >
+                          <Save className="h-3.5 w-3.5" />
+                          {savingFeedbackId === item.id ? 'Đang lưu...' : 'Cập nhật'}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Bulk Preview Modal */}
       {bulkPreview && (
-        <div className="fixed inset-0 z-[85] flex items-center justify-center bg-zinc-950/50 p-4" onClick={() => setBulkPreview(null)}>
-          <div className="max-h-[85vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-zinc-200 bg-white p-6 dark:border-zinc-800 dark:bg-zinc-900" onClick={(e) => e.stopPropagation()}>
+        <div
+          className="fixed inset-0 z-[85] flex items-center justify-center bg-zinc-950/50 p-4"
+          onClick={() => setBulkPreview(null)}
+        >
+          <div
+            className="card max-h-[85vh] w-full max-w-2xl overflow-y-auto p-6"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="mb-4 flex items-start justify-between">
               <div>
-                <h3 className="text-base font-semibold">Xem trước nhập hàng loạt ({bulkPreview.length} tài khoản)</h3>
-                <p className="text-xs text-zinc-500">Đã phân tích bằng bộ xử lý WASM / SheetJS.</p>
+                <h3 className="text-base font-semibold text-ink">
+                  Xem trước nhập hàng loạt ({bulkPreview.length} tài khoản)
+                </h3>
+                <p className="text-xs text-ink-muted">Kiểm tra nhanh danh sách trước khi xác nhận tạo.</p>
               </div>
-              <button type="button" onClick={() => setBulkPreview(null)} className="rounded p-1 text-zinc-400">
+              <button type="button" onClick={() => setBulkPreview(null)} className="rounded p-1 text-ink-muted">
                 <X className="h-4 w-4" />
               </button>
             </div>
             {bulkErrors.length > 0 && (
-              <div className="mb-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-300">
-                Có {bulkErrors.length} dòng bị bỏ qua do thiếu dữ liệu (vd dòng {bulkErrors[0].row}: {bulkErrors[0].message}).
+              <div className="mb-3 rounded-lg border border-status-warning/30 bg-status-warning/10 p-3 text-xs text-status-warning">
+                Có {bulkErrors.length} dòng bị bỏ qua do thiếu dữ liệu (dòng {bulkErrors[0].row}: {bulkErrors[0].message}).
               </div>
             )}
-            <div className="overflow-x-auto rounded-lg border border-zinc-200 dark:border-zinc-800">
+            <div className="overflow-x-auto rounded-lg border border-line">
               <table className="w-full text-left text-xs">
-                <thead className="bg-zinc-50 dark:bg-zinc-950">
+                <thead className="bg-surface-muted/60">
                   <tr>
                     <th className="px-3 py-2">Username</th>
                     <th className="px-3 py-2">Họ tên</th>
@@ -715,12 +879,12 @@ export function AdminDashboardPage() {
                     <th className="px-3 py-2">Vai trò</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800">
+                <tbody className="divide-y divide-line">
                   {bulkPreview.slice(0, 30).map((row, idx) => (
                     <tr key={idx}>
                       <td className="px-3 py-1.5 font-mono">{row.username}</td>
                       <td className="px-3 py-1.5">{row.full_name}</td>
-                      <td className="px-3 py-1.5 text-zinc-500">{row.email}</td>
+                      <td className="px-3 py-1.5 text-ink-muted">{row.email}</td>
                       <td className="px-3 py-1.5">{row.role}</td>
                     </tr>
                   ))}
@@ -741,19 +905,53 @@ export function AdminDashboardPage() {
 
       {/* Create User Modal */}
       {showCreateUser && (
-        <div className="fixed inset-0 z-[85] flex items-center justify-center bg-zinc-950/50 p-4" onClick={() => setShowCreateUser(false)}>
-          <div className="w-full max-w-md rounded-2xl border border-zinc-200 bg-white p-6 dark:border-zinc-800 dark:bg-zinc-900" onClick={(e) => e.stopPropagation()}>
-            <h3 className="mb-4 text-base font-semibold">Tạo tài khoản mới</h3>
+        <div
+          className="fixed inset-0 z-[85] flex items-center justify-center bg-zinc-950/50 p-4"
+          onClick={() => setShowCreateUser(false)}
+        >
+          <div className="card w-full max-w-md p-6" onClick={(e) => e.stopPropagation()}>
+            <h3 className="mb-4 text-base font-semibold text-ink">Tạo tài khoản mới</h3>
             <form onSubmit={handleCreateUser} className="space-y-3">
-              <input className="input" placeholder="Họ và tên" value={uForm.full_name} onChange={(e) => setUForm({ ...uForm, full_name: e.target.value })} required />
-              <input className="input" placeholder="Tên đăng nhập" value={uForm.username} onChange={(e) => setUForm({ ...uForm, username: e.target.value })} required />
-              <input type="email" className="input" placeholder="Email" value={uForm.email} onChange={(e) => setUForm({ ...uForm, email: e.target.value })} required />
-              <select className="input" value={uForm.role} onChange={(e) => setUForm({ ...uForm, role: e.target.value as UserRole })}>
+              <input
+                className="input"
+                placeholder="Họ và tên"
+                value={uForm.full_name}
+                onChange={(e) => setUForm({ ...uForm, full_name: e.target.value })}
+                required
+              />
+              <input
+                className="input"
+                placeholder="Tên đăng nhập"
+                value={uForm.username}
+                onChange={(e) => setUForm({ ...uForm, username: e.target.value })}
+                required
+              />
+              <input
+                type="email"
+                className="input"
+                placeholder="Email"
+                value={uForm.email}
+                onChange={(e) => setUForm({ ...uForm, email: e.target.value })}
+                required
+              />
+              <select
+                className="input"
+                value={uForm.role}
+                onChange={(e) => setUForm({ ...uForm, role: e.target.value as UserRole })}
+              >
                 <option value="STUDENT">Học sinh</option>
                 <option value="TEACHER">Giáo viên</option>
                 <option value="ADMIN">Quản trị viên</option>
               </select>
-              <input type="password" className="input" placeholder="Mật khẩu (tối thiểu 6 ký tự)" minLength={6} value={uForm.password} onChange={(e) => setUForm({ ...uForm, password: e.target.value })} required />
+              <input
+                type="password"
+                className="input"
+                placeholder="Mật khẩu (tối thiểu 6 ký tự)"
+                minLength={6}
+                value={uForm.password}
+                onChange={(e) => setUForm({ ...uForm, password: e.target.value })}
+                required
+              />
               <div className="flex justify-end gap-2 pt-2">
                 <button type="button" onClick={() => setShowCreateUser(false)} className="btn-secondary">
                   Hủy
@@ -769,33 +967,50 @@ export function AdminDashboardPage() {
 
       {/* Edit User Modal */}
       {editUserTarget && (
-        <div className="fixed inset-0 z-[85] flex items-center justify-center bg-zinc-950/50 p-4" onClick={() => setEditUserTarget(null)}>
-          <div className="w-full max-w-md rounded-2xl border border-zinc-200 bg-white p-6 dark:border-zinc-800 dark:bg-zinc-900" onClick={(e) => e.stopPropagation()}>
-            <h3 className="mb-1 text-base font-semibold">Chỉnh sửa tài khoản</h3>
-            <p className="mb-4 font-mono text-xs text-zinc-500">@{editUserTarget.username}</p>
+        <div
+          className="fixed inset-0 z-[85] flex items-center justify-center bg-zinc-950/50 p-4"
+          onClick={() => setEditUserTarget(null)}
+        >
+          <div className="card w-full max-w-md p-6" onClick={(e) => e.stopPropagation()}>
+            <h3 className="mb-1 text-base font-semibold text-ink">Chỉnh sửa tài khoản</h3>
+            <p className="mb-4 font-mono text-xs text-ink-muted">@{editUserTarget.username}</p>
             <form onSubmit={handleSaveEditUser} className="space-y-3">
               <div>
                 <label className="label">Họ và tên</label>
-                <input className="input" value={editForm.full_name} onChange={(e) => setEditForm({ ...editForm, full_name: e.target.value })} required />
+                <input
+                  className="input"
+                  value={editForm.full_name}
+                  onChange={(e) => setEditForm({ ...editForm, full_name: e.target.value })}
+                  required
+                />
               </div>
               <div>
                 <label className="label">Email</label>
-                <input type="email" className="input" value={editForm.email} onChange={(e) => setEditForm({ ...editForm, email: e.target.value })} />
+                <input
+                  type="email"
+                  className="input"
+                  value={editForm.email}
+                  onChange={(e) => setEditForm({ ...editForm, email: e.target.value })}
+                />
               </div>
               <div>
                 <label className="label">Vai trò</label>
-                <select className="input" value={editForm.role} onChange={(e) => setEditForm({ ...editForm, role: e.target.value as UserRole })}>
+                <select
+                  className="input"
+                  value={editForm.role}
+                  onChange={(e) => setEditForm({ ...editForm, role: e.target.value as UserRole })}
+                >
                   <option value="STUDENT">Học sinh</option>
                   <option value="TEACHER">Giáo viên</option>
                   <option value="ADMIN">Quản trị viên</option>
                 </select>
               </div>
-              <label className="flex cursor-pointer items-center gap-2 text-xs">
+              <label className="flex cursor-pointer items-center gap-2 text-xs text-ink-secondary">
                 <input
                   type="checkbox"
                   checked={editForm.is_active}
                   onChange={(e) => setEditForm({ ...editForm, is_active: e.target.checked })}
-                  className="rounded border-zinc-300 text-accent-600"
+                  className="rounded accent-accent-600"
                 />
                 Tài khoản đang hoạt động
               </label>
@@ -814,17 +1029,28 @@ export function AdminDashboardPage() {
 
       {/* Reset Password Modal */}
       {resetUserTarget && (
-        <div className="fixed inset-0 z-[85] flex items-center justify-center bg-zinc-950/50 p-4" onClick={() => setResetUserTarget(null)}>
-          <div className="w-full max-w-sm rounded-2xl border border-zinc-200 bg-white p-6 dark:border-zinc-800 dark:bg-zinc-900" onClick={(e) => e.stopPropagation()}>
-            <h3 className="text-base font-semibold">Đặt lại mật khẩu</h3>
-            <p className="mt-1 text-xs text-zinc-500">Tài khoản: {resetUserTarget.username}</p>
+        <div
+          className="fixed inset-0 z-[85] flex items-center justify-center bg-zinc-950/50 p-4"
+          onClick={() => setResetUserTarget(null)}
+        >
+          <div className="card w-full max-w-sm p-6" onClick={(e) => e.stopPropagation()}>
+            <h3 className="text-base font-semibold text-ink">Đặt lại mật khẩu</h3>
+            <p className="mt-1 text-xs text-ink-muted">Tài khoản: {resetUserTarget.username}</p>
             <form onSubmit={handleResetPassword} className="mt-4 space-y-3">
-              <input className="input font-mono" value={resetPw} onChange={(e) => setResetPw(e.target.value)} minLength={6} required />
+              <input
+                type="password"
+                className="input"
+                placeholder="Nhập mật khẩu mới (tối thiểu 6 ký tự)"
+                value={resetPw}
+                onChange={(e) => setResetPw(e.target.value)}
+                minLength={6}
+                required
+              />
               <div className="flex justify-end gap-2">
                 <button type="button" onClick={() => setResetUserTarget(null)} className="btn-secondary">
                   Hủy
                 </button>
-                <button type="submit" className="btn-primary">
+                <button type="submit" className="btn-accent">
                   Lưu mật khẩu
                 </button>
               </div>
@@ -835,9 +1061,10 @@ export function AdminDashboardPage() {
 
       <ConfirmModal
         open={Boolean(deleteKeyTarget)}
-        title="Xóa Gemini API Key?"
-        description={`Xóa key "${deleteKeyTarget?.masked_key || ''}" khỏi bộ quay vòng?`}
-        confirmLabel="Xóa Key"
+        title="Xóa khóa AI?"
+        description={`Xóa khóa "${deleteKeyTarget?.masked_key || ''}" khỏi danh sách?`}
+        confirmLabel="Xóa khóa"
+        destructive
         onConfirm={handleDeleteKey}
         onClose={() => setDeleteKeyTarget(null)}
       />
@@ -846,6 +1073,7 @@ export function AdminDashboardPage() {
         title="Xóa người dùng?"
         description={`Xóa vĩnh viễn tài khoản "${deleteUserTarget?.username || ''}"?`}
         confirmLabel="Xóa tài khoản"
+        destructive
         onConfirm={handleDeleteUser}
         onClose={() => setDeleteUserTarget(null)}
       />

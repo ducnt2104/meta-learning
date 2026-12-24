@@ -1,4 +1,4 @@
-use crate::auth::{hash_password, normalize_username};
+use crate::auth::{hash_password, normalize_email, normalize_username};
 use crate::config::AppConfig;
 use crate::error::{AppError, AppResult};
 use crate::models::{now_iso, Role, User};
@@ -55,10 +55,10 @@ impl DbManager {
         let Some(db) = maybe_db else {
             return false;
         };
-        match tokio::time::timeout(Duration::from_secs(2), db.run_command(doc! { "ping": 1 })).await {
-            Ok(Ok(_)) => true,
-            _ => false,
-        }
+        matches!(
+            tokio::time::timeout(Duration::from_secs(2), db.run_command(doc! { "ping": 1 })).await,
+            Ok(Ok(_))
+        )
     }
 
     pub async fn get(&self) -> AppResult<Database> {
@@ -67,7 +67,6 @@ impl DbManager {
             if let Some(db) = &guard.db {
                 return Ok(db.clone());
             }
-            // Avoid hammering MongoDB on every request when URI is missing or unreachable
             if self.config.mongodb_uri.is_none() {
                 return Err(AppError::db_unavailable());
             }
@@ -96,11 +95,9 @@ impl DbManager {
     }
 
     async fn try_connect(&self) -> Result<Database, String> {
-        let uri = self
-            .config
-            .mongodb_uri
-            .as_deref()
-            .ok_or_else(|| "MONGODB_URI is not configured; running without database persistence.".to_string())?;
+        let uri = self.config.mongodb_uri.as_deref().ok_or_else(|| {
+            "MONGODB_URI is not configured; running without database persistence.".to_string()
+        })?;
 
         let mut opts = ClientOptions::parse(uri)
             .await
@@ -119,14 +116,12 @@ impl DbManager {
             .await
             .map_err(|e| format!("MongoDB ping failed: {e}"))?;
 
-        if let Err(e) = ensure_indexes(&db).await {
-            tracing::warn!(error = %e, "Failed to create one or more MongoDB indexes");
-        }
-        if let Err(e) = seed_admin_if_missing(&db, &self.config).await {
-            tracing::warn!(error = %e, "Failed to auto-seed Super Admin account");
-        }
-        if let Err(e) = crate::seed::seed_if_empty(&db, &self.config).await {
-            tracing::warn!(error = %e, "Failed to run idempotent demo seed");
+        // Resilient per-index creation: one index conflict NEVER aborts remaining collections
+        ensure_indexes(&db).await;
+
+        // Zero mock/demo seeding! Bootstrap Super Admin ONLY when explicitly configured via env.
+        if let Err(e) = bootstrap_admin_if_configured(&db, &self.config).await {
+            tracing::warn!(error = %e, "Failed to bootstrap initial Super Admin account");
         }
 
         tracing::info!(db = %self.config.mongodb_db_name, "Connected to MongoDB successfully");
@@ -134,11 +129,25 @@ impl DbManager {
     }
 }
 
-async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
+async fn create_indexes_resilient(db: &Database, collection: &str, indexes: Vec<IndexModel>) {
+    let col = db.collection::<mongodb::bson::Document>(collection);
+    for idx in indexes {
+        if let Err(e) = col.create_index(idx).await {
+            tracing::warn!(
+                collection = collection,
+                error = %e,
+                "Failed to ensure MongoDB index (continuing)"
+            );
+        }
+    }
+}
+
+async fn ensure_indexes(db: &Database) {
     // users
-    let users = db.collection::<mongodb::bson::Document>("users");
-    users
-        .create_indexes([
+    create_indexes_resilient(
+        db,
+        "users",
+        vec![
             IndexModel::builder()
                 .keys(doc! { "id": 1 })
                 .options(IndexOptions::builder().unique(true).build())
@@ -157,13 +166,39 @@ async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
                 )
                 .build(),
             IndexModel::builder().keys(doc! { "role": 1 }).build(),
-        ])
-        .await?;
+        ],
+    )
+    .await;
+
+    // email_otps (Real Email OTP with automatic MongoDB TTL expiry)
+    create_indexes_resilient(
+        db,
+        "email_otps",
+        vec![
+            IndexModel::builder()
+                .keys(doc! { "id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "email": 1, "purpose": 1, "created_at": -1 })
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "expires_at": 1 })
+                .options(
+                    IndexOptions::builder()
+                        .expire_after(Duration::from_secs(0))
+                        .build(),
+                )
+                .build(),
+        ],
+    )
+    .await;
 
     // classes
-    let classes = db.collection::<mongodb::bson::Document>("classes");
-    classes
-        .create_indexes([
+    create_indexes_resilient(
+        db,
+        "classes",
+        vec![
             IndexModel::builder()
                 .keys(doc! { "id": 1 })
                 .options(IndexOptions::builder().unique(true).build())
@@ -172,14 +207,22 @@ async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
                 .keys(doc! { "join_code": 1 })
                 .options(IndexOptions::builder().unique(true).build())
                 .build(),
+            IndexModel::builder()
+                .keys(doc! { "join_code_normalized": 1 })
+                .options(IndexOptions::builder().unique(true).sparse(true).build())
+                .build(),
             IndexModel::builder().keys(doc! { "teacher_id": 1 }).build(),
-        ])
-        .await?;
+            IndexModel::builder().keys(doc! { "student_ids": 1 }).build(),
+            IndexModel::builder().keys(doc! { "co_teacher_ids": 1 }).build(),
+        ],
+    )
+    .await;
 
     // exams
-    let exams = db.collection::<mongodb::bson::Document>("exams");
-    exams
-        .create_indexes([
+    create_indexes_resilient(
+        db,
+        "exams",
+        vec![
             IndexModel::builder()
                 .keys(doc! { "id": 1 })
                 .options(IndexOptions::builder().unique(true).build())
@@ -188,14 +231,24 @@ async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
                 .keys(doc! { "share_code": 1 })
                 .options(IndexOptions::builder().unique(true).build())
                 .build(),
+            IndexModel::builder()
+                .keys(doc! { "share_code_normalized": 1 })
+                .options(IndexOptions::builder().unique(true).sparse(true).build())
+                .build(),
             IndexModel::builder().keys(doc! { "creator_id": 1 }).build(),
-        ])
-        .await?;
+            IndexModel::builder().keys(doc! { "class_id": 1 }).build(),
+            IndexModel::builder()
+                .keys(doc! { "visibility": 1, "is_published": 1, "created_at": -1 })
+                .build(),
+        ],
+    )
+    .await;
 
     // submissions
-    let submissions = db.collection::<mongodb::bson::Document>("submissions");
-    submissions
-        .create_indexes([
+    create_indexes_resilient(
+        db,
+        "submissions",
+        vec![
             IndexModel::builder()
                 .keys(doc! { "id": 1 })
                 .options(IndexOptions::builder().unique(true).build())
@@ -214,88 +267,122 @@ async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
                     "submitted_at_ms": 1
                 })
                 .build(),
-        ])
-        .await?;
+        ],
+    )
+    .await;
 
     // learning_paths
-    let paths = db.collection::<mongodb::bson::Document>("learning_paths");
-    paths
-        .create_indexes([
+    create_indexes_resilient(
+        db,
+        "learning_paths",
+        vec![
             IndexModel::builder()
                 .keys(doc! { "id": 1 })
                 .options(IndexOptions::builder().unique(true).build())
                 .build(),
             IndexModel::builder().keys(doc! { "user_id": 1 }).build(),
-            IndexModel::builder().keys(doc! { "guest_session_id": 1 }).build(),
-        ])
-        .await?;
+            IndexModel::builder()
+                .keys(doc! { "guest_session_id": 1 })
+                .build(),
+        ],
+    )
+    .await;
 
-    // question_bank (legacy & structured v2 items)
-    let bank = db.collection::<mongodb::bson::Document>("question_bank");
-    bank.create_indexes([
-        IndexModel::builder()
-            .keys(doc! { "id": 1 })
-            .options(IndexOptions::builder().unique(true).build())
-            .build(),
-        IndexModel::builder().keys(doc! { "teacher_id": 1 }).build(),
-        IndexModel::builder()
-            .keys(doc! { "bank_id": 1, "question_type": 1, "cognitive_level": 1 })
-            .build(),
-    ])
-    .await?;
+    // question_bank (individual questions inside banks)
+    create_indexes_resilient(
+        db,
+        "question_bank",
+        vec![
+            IndexModel::builder()
+                .keys(doc! { "id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder().keys(doc! { "teacher_id": 1 }).build(),
+            IndexModel::builder()
+                .keys(doc! { "bank_id": 1, "question_type": 1, "cognitive_level": 1 })
+                .build(),
+        ],
+    )
+    .await;
 
-    // question_banks (Exam Engine v2 containers for Teacher & Student)
-    let banks = db.collection::<mongodb::bson::Document>("question_banks");
-    banks
-        .create_indexes([
+    // question_banks (containers with public slug discovery)
+    create_indexes_resilient(
+        db,
+        "question_banks",
+        vec![
             IndexModel::builder()
                 .keys(doc! { "id": 1 })
                 .options(IndexOptions::builder().unique(true).build())
                 .build(),
             IndexModel::builder().keys(doc! { "owner_id": 1 }).build(),
-            IndexModel::builder().keys(doc! { "visibility": 1, "subject": 1 }).build(),
-        ])
-        .await?;
+            IndexModel::builder()
+                .keys(doc! { "share_slug_normalized": 1 })
+                .options(IndexOptions::builder().unique(true).sparse(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "visibility": 1, "subject": 1 })
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "visibility": 1, "grade_level": 1, "updated_at": -1 })
+                .build(),
+        ],
+    )
+    .await;
 
-    // attempt_snapshots (non-expiring immutable snapshots)
-    let snapshots = db.collection::<mongodb::bson::Document>("attempt_snapshots");
-    snapshots
-        .create_indexes([
+    // attempt_snapshots
+    create_indexes_resilient(
+        db,
+        "attempt_snapshots",
+        vec![
             IndexModel::builder()
                 .keys(doc! { "attempt_id": 1 })
                 .options(IndexOptions::builder().unique(true).build())
                 .build(),
             IndexModel::builder().keys(doc! { "exam_id": 1 }).build(),
-        ])
-        .await?;
+        ],
+    )
+    .await;
 
-    // exam_media (extracted DOCX images & student essay handwritten uploads)
-    let media = db.collection::<mongodb::bson::Document>("exam_media");
-    media
-        .create_indexes([
+    // exam_media
+    create_indexes_resilient(
+        db,
+        "exam_media",
+        vec![
             IndexModel::builder()
                 .keys(doc! { "id": 1 })
                 .options(IndexOptions::builder().unique(true).build())
                 .build(),
             IndexModel::builder().keys(doc! { "owner_id": 1 }).build(),
-        ])
-        .await?;
+        ],
+    )
+    .await;
 
-    // exam_matrices & sub_exams
-    let matrices = db.collection::<mongodb::bson::Document>("exam_matrices");
-    matrices
-        .create_indexes([
+    // exam_matrices (shareable community & private matrices)
+    create_indexes_resilient(
+        db,
+        "exam_matrices",
+        vec![
             IndexModel::builder()
                 .keys(doc! { "id": 1 })
                 .options(IndexOptions::builder().unique(true).build())
                 .build(),
             IndexModel::builder().keys(doc! { "owner_id": 1 }).build(),
-        ])
-        .await?;
+            IndexModel::builder()
+                .keys(doc! { "share_slug_normalized": 1 })
+                .options(IndexOptions::builder().unique(true).sparse(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "visibility": 1, "subject": 1, "grade_level": 1 })
+                .build(),
+        ],
+    )
+    .await;
 
-    let sub_exams = db.collection::<mongodb::bson::Document>("sub_exams");
-    sub_exams
-        .create_indexes([
+    // sub_exams
+    create_indexes_resilient(
+        db,
+        "sub_exams",
+        vec![
             IndexModel::builder()
                 .keys(doc! { "id": 1 })
                 .options(IndexOptions::builder().unique(true).build())
@@ -303,26 +390,34 @@ async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
             IndexModel::builder()
                 .keys(doc! { "parent_exam_id": 1, "sub_exam_code": 1 })
                 .build(),
-        ])
-        .await?;
+        ],
+    )
+    .await;
 
     // cheat_logs
-    let cheat_logs = db.collection::<mongodb::bson::Document>("cheat_logs");
-    cheat_logs
-        .create_indexes([
+    create_indexes_resilient(
+        db,
+        "cheat_logs",
+        vec![
             IndexModel::builder()
                 .keys(doc! { "attempt_id": 1, "timestamp_ms": 1 })
                 .build(),
             IndexModel::builder()
                 .keys(doc! { "exam_id": 1, "timestamp_ms": -1 })
                 .build(),
-        ])
-        .await?;
+        ],
+    )
+    .await;
 
     // mistake_notebook
-    let mistakes = db.collection::<mongodb::bson::Document>("mistake_notebook");
-    mistakes
-        .create_indexes([
+    create_indexes_resilient(
+        db,
+        "mistake_notebook",
+        vec![
+            IndexModel::builder()
+                .keys(doc! { "id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
             IndexModel::builder()
                 .keys(doc! { "user_id": 1, "question_id": 1 })
                 .options(IndexOptions::builder().unique(true).build())
@@ -330,13 +425,42 @@ async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
             IndexModel::builder()
                 .keys(doc! { "user_id": 1, "mastered": 1, "next_review_at_ms": 1 })
                 .build(),
-        ])
-        .await?;
+            IndexModel::builder()
+                .keys(doc! { "user_id": 1, "subject": 1, "next_review_at_ms": 1 })
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "is_public": 1, "updated_at": -1 })
+                .build(),
+        ],
+    )
+    .await;
+
+    // shared_mistake_decks (PII-free community review decks)
+    create_indexes_resilient(
+        db,
+        "shared_mistake_decks",
+        vec![
+            IndexModel::builder()
+                .keys(doc! { "id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "slug_normalized": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder().keys(doc! { "owner_id": 1 }).build(),
+            IndexModel::builder()
+                .keys(doc! { "subject": 1, "created_at": -1 })
+                .build(),
+        ],
+    )
+    .await;
 
     // exam_attempts (24h TTL on created_at)
-    let attempts = db.collection::<mongodb::bson::Document>("exam_attempts");
-    attempts
-        .create_indexes([
+    create_indexes_resilient(
+        db,
+        "exam_attempts",
+        vec![
             IndexModel::builder()
                 .keys(doc! { "attempt_id": 1 })
                 .options(IndexOptions::builder().unique(true).build())
@@ -349,13 +473,15 @@ async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
                         .build(),
                 )
                 .build(),
-        ])
-        .await?;
+        ],
+    )
+    .await;
 
-    // shared_library (Upgrade Module 2)
-    let library = db.collection::<mongodb::bson::Document>("shared_library");
-    library
-        .create_indexes([
+    // shared_library (Knowledge Flywheel 2D/3D/Lessons)
+    create_indexes_resilient(
+        db,
+        "shared_library",
+        vec![
             IndexModel::builder()
                 .keys(doc! { "id": 1 })
                 .options(IndexOptions::builder().unique(true).build())
@@ -377,6 +503,18 @@ async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
                 .build(),
             IndexModel::builder()
                 .keys(doc! {
+                    "education_level": 1,
+                    "grade_level": 1,
+                    "subject": 1,
+                    "content_type": 1
+                })
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "source_hash": 1 })
+                .options(IndexOptions::builder().sparse(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! {
                     "title": "text",
                     "normalized_keywords": "text",
                     "subject": "text"
@@ -387,13 +525,54 @@ async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
                         .build(),
                 )
                 .build(),
-        ])
-        .await?;
+        ],
+    )
+    .await;
 
-    // ai_content_cache (v2.5 TTL 14 days for fast repeated diagnostics & roadmaps)
-    let ai_cache_col = db.collection::<mongodb::bson::Document>("ai_content_cache");
-    ai_cache_col
-        .create_indexes([
+    // interactive_lessons (Interactive Lesson Studio v2.0)
+    create_indexes_resilient(
+        db,
+        "interactive_lessons",
+        vec![
+            IndexModel::builder()
+                .keys(doc! { "id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "author_id": 1, "updated_at": -1 })
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "subject": 1, "grade_level": 1, "updated_at": -1 })
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "assigned_class_ids": 1 })
+                .build(),
+        ],
+    )
+    .await;
+
+    // feedbacks (Đội ngũ DNT bug reports & feedback queue)
+    create_indexes_resilient(
+        db,
+        "feedbacks",
+        vec![
+            IndexModel::builder()
+                .keys(doc! { "id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "status": 1, "created_at": -1 })
+                .build(),
+            IndexModel::builder().keys(doc! { "user_id": 1 }).build(),
+        ],
+    )
+    .await;
+
+    // ai_content_cache (14-day TTL)
+    create_indexes_resilient(
+        db,
+        "ai_content_cache",
+        vec![
             IndexModel::builder()
                 .keys(doc! { "cache_key": 1 })
                 .options(IndexOptions::builder().unique(true).build())
@@ -406,13 +585,15 @@ async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
                         .build(),
                 )
                 .build(),
-        ])
-        .await?;
+        ],
+    )
+    .await;
 
-    // focus_sessions (Deep Focus Pomodoro history)
-    let focus_col = db.collection::<mongodb::bson::Document>("focus_sessions");
-    focus_col
-        .create_indexes([
+    // focus_sessions
+    create_indexes_resilient(
+        db,
+        "focus_sessions",
+        vec![
             IndexModel::builder()
                 .keys(doc! { "id": 1 })
                 .options(IndexOptions::builder().unique(true).build())
@@ -423,13 +604,15 @@ async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
             IndexModel::builder()
                 .keys(doc! { "guest_session_id": 1, "started_at": -1 })
                 .build(),
-        ])
-        .await?;
+        ],
+    )
+    .await;
 
-    // notifications (In-app notification center)
-    let notif_col = db.collection::<mongodb::bson::Document>("notifications");
-    notif_col
-        .create_indexes([
+    // notifications
+    create_indexes_resilient(
+        db,
+        "notifications",
+        vec![
             IndexModel::builder()
                 .keys(doc! { "id": 1 })
                 .options(IndexOptions::builder().unique(true).build())
@@ -437,13 +620,15 @@ async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
             IndexModel::builder()
                 .keys(doc! { "user_id": 1, "is_read": 1, "created_at": -1 })
                 .build(),
-        ])
-        .await?;
+        ],
+    )
+    .await;
 
-    // class_posts (LMS announcements / directives / materials)
-    let posts_col = db.collection::<mongodb::bson::Document>("class_posts");
-    posts_col
-        .create_indexes([
+    // class_posts
+    create_indexes_resilient(
+        db,
+        "class_posts",
+        vec![
             IndexModel::builder()
                 .keys(doc! { "id": 1 })
                 .options(IndexOptions::builder().unique(true).build())
@@ -451,13 +636,15 @@ async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
             IndexModel::builder()
                 .keys(doc! { "class_id": 1, "is_pinned": -1, "created_at": -1 })
                 .build(),
-        ])
-        .await?;
+        ],
+    )
+    .await;
 
     // class_assignments & class_submissions
-    let asg_col = db.collection::<mongodb::bson::Document>("class_assignments");
-    asg_col
-        .create_indexes([
+    create_indexes_resilient(
+        db,
+        "class_assignments",
+        vec![
             IndexModel::builder()
                 .keys(doc! { "id": 1 })
                 .options(IndexOptions::builder().unique(true).build())
@@ -465,12 +652,14 @@ async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
             IndexModel::builder()
                 .keys(doc! { "class_id": 1, "due_at": 1 })
                 .build(),
-        ])
-        .await?;
+        ],
+    )
+    .await;
 
-    let csub_col = db.collection::<mongodb::bson::Document>("class_submissions");
-    csub_col
-        .create_indexes([
+    create_indexes_resilient(
+        db,
+        "class_submissions",
+        vec![
             IndexModel::builder()
                 .keys(doc! { "id": 1 })
                 .options(IndexOptions::builder().unique(true).build())
@@ -482,13 +671,15 @@ async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
             IndexModel::builder()
                 .keys(doc! { "class_id": 1, "student_id": 1 })
                 .build(),
-        ])
-        .await?;
+        ],
+    )
+    .await;
 
-    // sm2_reviews (Spaced repetition queue)
-    let sm2_col = db.collection::<mongodb::bson::Document>("sm2_reviews");
-    sm2_col
-        .create_indexes([
+    // sm2_reviews
+    create_indexes_resilient(
+        db,
+        "sm2_reviews",
+        vec![
             IndexModel::builder()
                 .keys(doc! { "id": 1 })
                 .options(IndexOptions::builder().unique(true).build())
@@ -500,43 +691,74 @@ async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
             IndexModel::builder()
                 .keys(doc! { "user_id": 1, "next_review_at_ms": 1 })
                 .build(),
-        ])
-        .await?;
-
-    Ok(())
+        ],
+    )
+    .await;
 }
 
-async fn seed_admin_if_missing(db: &Database, config: &AppConfig) -> AppResult<()> {
+/// Bootstraps an initial Super Admin ONLY when both `ADMIN_INIT_USERNAME` and `ADMIN_INIT_PASSWORD`
+/// are explicitly provided via environment variables and no ADMIN account exists yet.
+async fn bootstrap_admin_if_configured(db: &Database, config: &AppConfig) -> AppResult<()> {
+    let (Some(raw_username), Some(raw_password)) = (
+        config.admin_init_username.as_deref(),
+        config.admin_init_password.as_deref(),
+    ) else {
+        tracing::info!(
+            "ADMIN_INIT_USERNAME / ADMIN_INIT_PASSWORD not set; skipping bootstrap Super Admin"
+        );
+        return Ok(());
+    };
+
+    if raw_password.len() < 8 {
+        tracing::warn!(
+            "ADMIN_INIT_PASSWORD is shorter than 8 characters; skipping bootstrap Super Admin"
+        );
+        return Ok(());
+    }
+
     let users = db.collection::<User>("users");
     let count = users.count_documents(doc! { "role": "ADMIN" }).await?;
     if count > 0 {
         return Ok(());
     }
 
-    let username = normalize_username(&config.admin_init_username);
-    let existing = users.find_one(doc! { "username": &username }).await?;
-    if existing.is_some() {
+    let username = normalize_username(raw_username);
+    if username.len() < 3 {
+        tracing::warn!("ADMIN_INIT_USERNAME is invalid (< 3 chars); skipping bootstrap");
+        return Ok(());
+    }
+    if users.find_one(doc! { "username": &username }).await?.is_some() {
         tracing::warn!(
             username = %username,
-            "Username already exists with non-ADMIN role; skipping auto-seed"
+            "Username already exists with non-ADMIN role; skipping bootstrap Super Admin"
         );
         return Ok(());
     }
 
+    let email = config
+        .admin_init_email
+        .as_deref()
+        .map(normalize_email)
+        .unwrap_or_default();
     let now = now_iso();
-    let password_hash = hash_password(&config.admin_init_password)?;
+    let password_hash = hash_password(raw_password)?;
     let admin = User {
         id: Uuid::new_v4().to_string(),
         username: username.clone(),
-        email: format!("{username}@metalearn.local"),
+        email,
         full_name: "Quản trị viên Hệ thống".to_string(),
         role: Role::Admin,
         password_hash,
         is_active: true,
+        email_verified: true,
+        education_level: "TU_HOC".to_string(),
+        grade_level: String::new(),
+        school_name: Some("Đội ngũ DNT".to_string()),
+        token_version: 0,
         created_at: now.clone(),
         updated_at: now,
     };
     users.insert_one(admin).await?;
-    tracing::info!(username = %username, "Auto-seeded initial Super Admin account");
+    tracing::info!(username = %username, "Bootstrapped initial Super Admin account from environment");
     Ok(())
 }

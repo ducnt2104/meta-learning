@@ -1,14 +1,21 @@
 use crate::auth::{extract_guest_header, AuthUser, OptionalAuthUser};
 use crate::error::{AppError, AppResult};
-use crate::gemini::{strip_json_fences, wrap_untrusted_input, ModelTier, SYS_PROMPT_DIAGNOSTIC_SLIM};
-use crate::matching::normalize_vn;
+use crate::gemini::{
+    strip_json_fences, wrap_untrusted_input, ModelTier, SYS_PROMPT_DIAGNOSTIC_SLIM,
+    SYS_PROMPT_LEARNING_PATH, SYS_PROMPT_VIRTUAL_LAB,
+};
+use crate::labs::sanitize_virtual_lab_html;
+use crate::matching::{badge_for_score, normalize_vn, rank_matches, MATCH_HIGH_THRESHOLD};
 use crate::models::{
     compute_focus_purity, compute_sm2_next, now_iso, AiContentCacheEntry, ClassAssignment,
     ClassSubmission, Classroom, DiagnosticOptionMeta, DiagnosticQuestion, DistractionEvent,
     FocusSession, LearningPath, PublicDiagnosticQuestion, Sm2ReviewItem, Submission,
 };
+use crate::routes::learning::{check_path_access, extract_markdown_bullets, sanitize_mindmap_tree};
+use crate::routes::library::find_matching_library_candidates;
 use crate::state::AppState;
-use axum::extract::{Path, State};
+use crate::worker::BgJob;
+use axum::extract::{Path, Query, State};
 use axum::http::header;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
@@ -171,7 +178,7 @@ pub async fn onboarding_diagnostic_stream(
     opt_auth: OptionalAuthUser,
     headers: axum::http::HeaderMap,
     Json(req): Json<StreamDiagnosticRequest>,
-) -> impl IntoResponse {
+) -> AppResult<impl IntoResponse> {
     let guest_session_id = req
         .guest_session_id
         .clone()
@@ -179,6 +186,11 @@ pub async fn onboarding_diagnostic_stream(
         .filter(|s| !s.is_empty())
         .or_else(|| extract_guest_header(&headers));
     let user_id = opt_auth.0.as_ref().map(|u| u.id.clone());
+    if user_id.is_none() && guest_session_id.is_none() {
+        return Err(AppError::bad_request(
+            "Vui lòng đăng nhập hoặc gửi guest_session_id để bắt đầu chẩn đoán.",
+        ));
+    }
 
     let topic = if !req.topic.trim().is_empty() {
         req.topic.trim().to_string()
@@ -189,7 +201,7 @@ pub async fn onboarding_diagnostic_stream(
         "Chủ đề học tập".to_string()
     };
 
-    let (tx, mut rx) = mpsc::channel::<(String, String)>(32);
+    let (tx, rx) = mpsc::channel::<(String, String)>(32);
 
     tokio::spawn(async move {
         let path_id = Uuid::new_v4().to_string();
@@ -425,13 +437,13 @@ pub async fn onboarding_diagnostic_stream(
         })
     });
 
-    (
+    Ok((
         [
             (header::CACHE_CONTROL, "no-cache"),
             (header::HeaderName::from_static("x-accel-buffering"), "no"),
         ],
         Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(10))),
-    )
+    ))
 }
 
 fn build_topic_aware_fallback_questions(topic: &str, subject: &str) -> Vec<DiagnosticQuestion> {
@@ -478,10 +490,20 @@ fn build_topic_aware_fallback_questions(topic: &str, subject: &str) -> Vec<Diagn
         .collect()
 }
 
+#[derive(Deserialize, Default)]
+pub struct SpeedFocusGuestQuery {
+    pub guest_session_id: Option<String>,
+}
+
 /// Deferred Explanation endpoint: fills explanations & misconception tags lazily after Q1 starts.
+/// Security fix: strictly enforces `check_path_access` so unauthenticated callers cannot drain Gemini quota!
 pub async fn explain_diagnostic_batch(
     State(state): State<AppState>,
+    opt_auth: OptionalAuthUser,
+    headers: axum::http::HeaderMap,
+    Query(q): Query<SpeedFocusGuestQuery>,
     Path(path_id): Path<String>,
+    body: Option<Json<SpeedFocusGuestQuery>>,
 ) -> AppResult<Json<serde_json::Value>> {
     let db = state.db.get().await?;
     let col = db.collection::<LearningPath>("learning_paths");
@@ -489,6 +511,14 @@ pub async fn explain_diagnostic_batch(
         .find_one(doc! { "id": path_id.trim() })
         .await?
         .ok_or_else(|| AppError::not_found("Không tìm thấy lộ trình chẩn đoán."))?;
+
+    let guest_id = body
+        .and_then(|b| b.0.guest_session_id)
+        .or(q.guest_session_id)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| extract_guest_header(&headers));
+    check_path_access(&path, opt_auth.0.as_ref(), guest_id.as_deref())?;
 
     let needs_explain = path.diagnostic_questions.iter().any(|q| q.explanation.trim().is_empty());
     if !needs_explain {
@@ -513,8 +543,8 @@ pub async fn explain_diagnostic_batch(
     .unwrap_or_default();
 
     let prompt = format!(
-        "Viết giải thích ngắn gọn (1-2 câu tiếng Việt) cho từng câu hỏi sau. Trả về JSON array:\n\
-        [{{\"id\":\"q1\",\"explanation\":\"...\"}}]\n\n{}",
+        "Viết giải thích ngắn gọn (1-2 câu tiếng Việt) và gắn `misconceptions` (cho phương án nhiễu hay nhầm) cho từng câu hỏi sau. Trả về JSON array:\n\
+        [{{\"id\":\"q1\",\"explanation\":\"...\",\"misconceptions\":[{{\"index\":1,\"tag\":\"Tên hiểu nhầm\",\"reason\":\"Vì sao dễ nhầm\"}}]}}]\n\n{}",
         wrap_untrusted_input(&items_json)
     );
     let raw = state
@@ -525,7 +555,7 @@ pub async fn explain_diagnostic_batch(
             &prompt,
             &[],
             true,
-            Some(2048),
+            Some(2560),
         )
         .await
         .map_err(|e| AppError::bad_request(e))?;
@@ -533,19 +563,37 @@ pub async fn explain_diagnostic_batch(
     let clean = strip_json_fences(&raw);
     let mut updated = 0usize;
     if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&clean) {
-        let map: HashMap<String, String> = arr
+        let map: HashMap<String, serde_json::Value> = arr
             .into_iter()
             .filter_map(|v| {
                 let id = v.get("id")?.as_str()?.to_string();
-                let exp = v.get("explanation")?.as_str()?.trim().to_string();
-                Some((id, exp))
+                Some((id, v))
             })
             .collect();
         for q in &mut path.diagnostic_questions {
-            if let Some(exp) = map.get(&q.id) {
-                if !exp.is_empty() {
-                    q.explanation = exp.clone();
+            if let Some(entry) = map.get(&q.id) {
+                if let Some(exp) = entry
+                    .get("explanation")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    q.explanation = exp.to_string();
                     updated += 1;
+                }
+                if let Some(mis_arr) = entry.get("misconceptions").and_then(|v| v.as_array()) {
+                    for m in mis_arr {
+                        if let Some(opt_idx) = m.get("index").and_then(|v| v.as_u64()).map(|i| i as usize) {
+                            if let Some(meta) = q.option_diagnostics.get_mut(opt_idx) {
+                                if let Some(tag) = m.get("tag").and_then(|v| v.as_str()) {
+                                    meta.misconception_tag = tag.trim().to_string();
+                                }
+                                if let Some(reason) = m.get("reason").and_then(|v| v.as_str()) {
+                                    meta.misconception_reason = reason.trim().to_string();
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -564,9 +612,14 @@ pub async fn explain_diagnostic_batch(
     Ok(Json(json!({ "ok": true, "updated": updated, "source": "ai_fast" })))
 }
 
+/// Real background pre-warming / pre-generation for upcoming module (`mindmap_tree` + library/AI virtual lab).
 pub async fn prefetch_module(
     State(state): State<AppState>,
+    opt_auth: OptionalAuthUser,
+    headers: axum::http::HeaderMap,
+    Query(q): Query<SpeedFocusGuestQuery>,
     Path((path_id, idx)): Path<(String, usize)>,
+    body: Option<Json<SpeedFocusGuestQuery>>,
 ) -> AppResult<Json<serde_json::Value>> {
     let db = state.db.get().await?;
     let path = db
@@ -574,15 +627,209 @@ pub async fn prefetch_module(
         .find_one(doc! { "id": path_id.trim() })
         .await?
         .ok_or_else(|| AppError::not_found("Không tìm thấy lộ trình học."))?;
-    let Some(m) = path.modules.get(idx) else {
+
+    let guest_id = body
+        .and_then(|b| b.0.guest_session_id)
+        .or(q.guest_session_id)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| extract_guest_header(&headers));
+    check_path_access(&path, opt_auth.0.as_ref(), guest_id.as_deref())?;
+
+    let Some(m) = path.modules.get(idx).cloned() else {
         return Ok(Json(json!({ "prefetched": false })));
     };
+
+    let has_lab = m.virtual_lab_html.as_ref().map(|s| !s.trim().is_empty()).unwrap_or(false);
+    let has_mindmap = m
+        .mindmap_tree
+        .as_ref()
+        .map(|t| !t.label.trim().is_empty() && !t.children.is_empty())
+        .unwrap_or(false);
+
+    if has_lab && has_mindmap {
+        return Ok(Json(json!({
+            "prefetched": true,
+            "warming": false,
+            "index": idx,
+            "module_id": m.id,
+            "title": m.title,
+            "has_lab": true,
+            "has_mindmap": true,
+        })));
+    }
+
+    // Spawn real non-blocking background warming task (deduplicated via singleflight_lab)
+    let state_bg = state.clone();
+    let path_id_bg = path.id.clone();
+    let module_id_bg = m.id.clone();
+    let topic_bg = path.topic.clone();
+    let subject_bg = path.subject.clone();
+    let grade_bg = path.grade.clone();
+    let mod_title = m.title.clone();
+    let mod_obj = m.objective.clone();
+    let mod_md = m.content_markdown.clone();
+    let lab_topic = m
+        .virtual_lab_topic
+        .clone()
+        .unwrap_or_else(|| format!("{} - {}", path.topic, m.title));
+
+    tokio::spawn(async move {
+        let Ok(db_conn) = state_bg.db.get().await else {
+            return;
+        };
+        let col = db_conn.collection::<LearningPath>("learning_paths");
+        let mut new_mindmap = None;
+        let mut new_lab: Option<(String, String, Option<(String, f64)>)> = None;
+
+        // 1. Warm JSON-Tree Mindmap if missing
+        if !has_mindmap {
+            let bullets = extract_markdown_bullets(&mod_md, 4);
+            let ai_val = if state_bg.gemini.summary().await.healthy > 0 {
+                let prompt = format!(
+                    "Tạo sơ đồ tư duy JSON `mindmap_tree` ngắn gọn cho module '{}' thuộc chủ đề '{}'. Chỉ trả về JSON: {{\"mindmap_tree\":{{\"id\":\"root\",\"label\":\"...\",\"summary\":\"...\",\"color_group\":\"primary\",\"children\":[]}}}}",
+                    wrap_untrusted_input(&mod_title),
+                    wrap_untrusted_input(&topic_bg)
+                );
+                state_bg
+                    .gemini
+                    .generate_tiered(
+                        ModelTier::Fast,
+                        SYS_PROMPT_LEARNING_PATH,
+                        &prompt,
+                        &[],
+                        true,
+                        Some(1024),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(&strip_json_fences(&raw)).ok())
+            } else {
+                None
+            };
+            let tree = sanitize_mindmap_tree(
+                ai_val.as_ref().and_then(|v| v.get("mindmap_tree").or(Some(v))),
+                &mod_title,
+                &bullets,
+            );
+            new_mindmap = Some(tree);
+        }
+
+        // 2. Warm Virtual Lab (Library-first -> Moka cache -> singleflight AI) if missing
+        if !has_lab {
+            let query = format!("{lab_topic} {topic_bg}");
+            let lib_items =
+                find_matching_library_candidates(&state_bg, &query, Some("INTERACTIVE_LAB")).await;
+            let matches = rank_matches(
+                &query,
+                Some("INTERACTIVE_LAB"),
+                if subject_bg.trim().is_empty() { None } else { Some(subject_bg.as_str()) },
+                if grade_bg.trim().is_empty() { None } else { Some(grade_bg.as_str()) },
+                &lib_items,
+                2,
+            );
+            if let Some(best) = matches.first() {
+                if best.score >= MATCH_HIGH_THRESHOLD {
+                    if let Some(item) = lib_items.iter().find(|it| it.id == best.id) {
+                        let lib_html = item
+                            .lab_html_code
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(&item.html_content);
+                        if !lib_html.trim().is_empty() {
+                            new_lab = Some((
+                                lib_html.to_string(),
+                                "library_reuse".to_string(),
+                                Some((item.id.clone(), best.score)),
+                            ));
+                            state_bg
+                                .worker
+                                .try_send(BgJob::IncrementLibraryUsage { id: item.id.clone() });
+                        }
+                    }
+                }
+            }
+
+            if new_lab.is_none() && state_bg.gemini.summary().await.healthy > 0 {
+                let lab_cache_key = format!(
+                    "lab|{}|{}",
+                    subject_bg.trim().to_ascii_lowercase(),
+                    lab_topic.trim().to_ascii_lowercase()
+                );
+                if let Some((cached_html, cached_src)) =
+                    state_bg.cache.ai_cache.get(&lab_cache_key).await
+                {
+                    new_lab = Some((cached_html, cached_src, None));
+                } else {
+                    let gemini = state_bg.gemini.clone();
+                    let cache = state_bg.cache.clone();
+                    let prompt = format!(
+                        "Tạo thí nghiệm mô phỏng HTML5 Canvas/SVG tương tác cho học sinh Việt Nam.\nChủ đề module: {}\nMôn học: {}\nMục tiêu: {}",
+                        wrap_untrusted_input(&lab_topic),
+                        subject_bg,
+                        wrap_untrusted_input(&mod_obj)
+                    );
+                    let key_c = lab_cache_key.clone();
+                    if let Ok((html, src)) = state_bg
+                        .singleflight_lab
+                        .run(lab_cache_key, move || async move {
+                            let raw = gemini
+                                .generate(SYS_PROMPT_VIRTUAL_LAB, &prompt, None, false)
+                                .await
+                                .map_err(|_| "ai_err".to_string())?;
+                            if raw.contains('<') && raw.len() > 200 {
+                                let pair = (sanitize_virtual_lab_html(&raw), "ai".to_string());
+                                cache.ai_cache.insert(key_c, pair.clone()).await;
+                                Ok(pair)
+                            } else {
+                                Err("short_html".to_string())
+                            }
+                        })
+                        .await
+                    {
+                        new_lab = Some((html, src, None));
+                    }
+                }
+            }
+        }
+
+        // Persist warmed results back to learning_paths safely
+        if new_mindmap.is_some() || new_lab.is_some() {
+            if let Ok(Some(mut latest)) = col.find_one(doc! { "id": &path_id_bg }).await {
+                if let Some(target) = latest.modules.iter_mut().find(|x| x.id == module_id_bg) {
+                    if let Some(tree) = new_mindmap {
+                        if target.mindmap_tree.is_none() {
+                            target.mindmap_tree = Some(tree);
+                            target.visual_mermaid = None;
+                        }
+                    }
+                    if let Some((html, src, lib_meta)) = new_lab {
+                        if target.virtual_lab_html.as_deref().unwrap_or("").trim().is_empty() {
+                            target.virtual_lab_html = Some(html);
+                            target.virtual_lab_source = Some(src);
+                            if let Some((aid, score)) = lib_meta {
+                                target.lab_reused_from_library = true;
+                                target.lab_library_asset_id = Some(aid);
+                                target.lab_match_score = Some(score);
+                                target.lab_badge = badge_for_score(score);
+                            }
+                        }
+                    }
+                    latest.updated_at = now_iso();
+                    let _ = col.replace_one(doc! { "id": &path_id_bg }, &latest).await;
+                }
+            }
+        }
+    });
+
     Ok(Json(json!({
         "prefetched": true,
+        "warming": true,
         "index": idx,
         "module_id": m.id,
         "title": m.title,
-        "has_lab": m.virtual_lab_html.as_ref().map(|s| !s.is_empty()).unwrap_or(false),
+        "has_lab": has_lab,
+        "has_mindmap": has_mindmap,
     })))
 }
 

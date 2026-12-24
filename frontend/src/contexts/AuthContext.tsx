@@ -1,12 +1,28 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
-import { api, getAuthToken, setAuthToken } from '@/lib/api';
+import {
+  api,
+  getAuthToken,
+  registerWithOtp,
+  requestOtp as apiRequestOtp,
+  resetPasswordWithOtp,
+  setAuthToken,
+  updateProfile as apiUpdateProfile,
+} from '@/lib/api';
 import {
   clearGuestLocalStores,
   getGuestSessionId,
   getLocalLearningPaths,
   getLocalSubmissions,
 } from '@/lib/indexedDb';
-import type { AuthResponse, User } from '@/types';
+import type {
+  AuthResponse,
+  OtpPurpose,
+  RegisterV2Payload,
+  RequestOtpResponse,
+  ResetPasswordPayload,
+  UpdateProfilePayload,
+  User,
+} from '@/types';
 
 interface AuthContextValue {
   user: User | null;
@@ -15,13 +31,10 @@ interface AuthContextValue {
   isAuthenticated: boolean;
   guestSessionId: string;
   login: (identifier: string, password: string) => Promise<User>;
-  register: (payload: {
-    username: string;
-    email: string;
-    full_name: string;
-    password: string;
-    role?: 'STUDENT' | 'TEACHER';
-  }) => Promise<User>;
+  requestOtp: (email: string, purpose: OtpPurpose) => Promise<RequestOtpResponse>;
+  register: (payload: RegisterV2Payload) => Promise<User>;
+  resetPassword: (payload: ResetPasswordPayload) => Promise<{ ok: boolean; message: string }>;
+  updateProfile: (payload: UpdateProfilePayload) => Promise<User>;
   logout: () => void;
   refreshMe: () => Promise<User | null>;
   syncGuestData: () => Promise<{ synced_paths: number; synced_submissions: number }>;
@@ -78,9 +91,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [refreshMe]);
 
   const login = useCallback(async (identifier: string, password: string): Promise<User> => {
+    const cleaned = identifier.trim();
     const res = await api.post<AuthResponse>(
       '/api/auth/login',
-      { username: identifier.trim(), email: identifier.trim(), identifier: identifier.trim(), password },
+      { username: cleaned, email: cleaned, identifier: cleaned, password },
       { skipAuth: true }
     );
     setAuthToken(res.token);
@@ -89,32 +103,37 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return res.user;
   }, []);
 
-  const register = useCallback(
-    async (payload: {
-      username: string;
-      email: string;
-      full_name: string;
-      password: string;
-      role?: 'STUDENT' | 'TEACHER';
-    }): Promise<User> => {
-      const res = await api.post<AuthResponse>(
-        '/api/auth/register',
-        {
-          username: payload.username.trim(),
-          email: payload.email.trim(),
-          full_name: payload.full_name.trim(),
-          password: payload.password,
-          role: payload.role || 'STUDENT',
-        },
-        { skipAuth: true }
-      );
-      setAuthToken(res.token);
-      setTokenState(res.token);
-      setUser(res.user);
-      return res.user;
-    },
-    []
-  );
+  const requestOtp = useCallback(async (email: string, purpose: OtpPurpose): Promise<RequestOtpResponse> => {
+    return apiRequestOtp({ email: email.trim(), purpose });
+  }, []);
+
+  const register = useCallback(async (payload: RegisterV2Payload): Promise<User> => {
+    const res = await registerWithOtp({
+      ...payload,
+      username: payload.username.trim(),
+      email: payload.email.trim(),
+      full_name: payload.full_name.trim(),
+      role: payload.role || 'STUDENT',
+    });
+    setAuthToken(res.token);
+    setTokenState(res.token);
+    setUser(res.user);
+    return res.user;
+  }, []);
+
+  const resetPassword = useCallback(async (payload: ResetPasswordPayload) => {
+    return resetPasswordWithOtp({
+      email: payload.email.trim(),
+      otp_code: payload.otp_code.trim(),
+      new_password: payload.new_password,
+    });
+  }, []);
+
+  const updateProfile = useCallback(async (payload: UpdateProfilePayload): Promise<User> => {
+    const updated = await apiUpdateProfile(payload);
+    setUser(updated);
+    return updated;
+  }, []);
 
   const logout = useCallback(() => {
     setAuthToken(null);
@@ -156,7 +175,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         isAuthenticated: Boolean(user && token),
         guestSessionId,
         login,
+        requestOtp,
         register,
+        resetPassword,
+        updateProfile,
         logout,
         refreshMe,
         syncGuestData,

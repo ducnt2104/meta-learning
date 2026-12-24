@@ -4,6 +4,7 @@ import type {
   BreakdownEntry,
   CheatLogEntry,
   CognitiveLevel,
+  EducationLevel,
   EssayGradingResult,
   ExamMode,
   ExamSection,
@@ -12,6 +13,7 @@ import type {
   InteractiveGraphSpec,
   LeaderboardConfig,
   LeaderboardMode,
+  MindmapNode,
   QuestionType,
   ReviewPolicy,
   RubricCriterion,
@@ -33,6 +35,10 @@ export interface User {
   full_name: string;
   role: UserRole;
   is_active: boolean;
+  email_verified?: boolean;
+  education_level?: EducationLevel | string;
+  grade_level?: string;
+  school_name?: string | null;
   class_ids?: string[];
   created_at?: string;
 }
@@ -46,7 +52,9 @@ export interface HealthResponse {
   status: string;
   uptime_seconds: number;
   db_connected: boolean;
-  gemini_pool: {
+  gemini_keys_healthy?: number;
+  gemini_keys_total?: number;
+  gemini_pool?: {
     total: number;
     healthy: number;
     cooldown: number;
@@ -77,7 +85,6 @@ export interface AdminStats {
   total_exams?: number;
   total_submissions?: number;
   total_learning_paths?: number;
-  // Optional alias fields
   users?: number;
   teachers?: number;
   students?: number;
@@ -85,7 +92,6 @@ export interface AdminStats {
   exams?: number;
   submissions?: number;
   learning_paths?: number;
-  // Upgrade Module 3 Reuse-First & Tokens-Saved telemetry
   total_library_labs?: number;
   total_library_usage?: number;
   lesson_library_usage?: number;
@@ -93,6 +99,7 @@ export interface AdminStats {
   verified_library_assets?: number;
   hidden_library_assets?: number;
   estimated_tokens_saved?: number;
+  open_feedback_count?: number;
   cache_stats?: CacheStats;
   gemini_pool: {
     total: number;
@@ -107,7 +114,10 @@ export interface ClassItem {
   name: string;
   subject?: string;
   grade?: string;
+  grade_level?: string;
+  education_level?: EducationLevel | string;
   description?: string;
+  cover_color?: string;
   join_code: string;
   teacher_id: string;
   teacher_name?: string;
@@ -128,7 +138,6 @@ export interface Question {
   image_url?: string | null;
   distractor_misconceptions?: Record<string, string>;
   subject?: string;
-  // Exam Engine v2 fields
   question_type?: QuestionType;
   section?: ExamSection;
   points_centi?: number | null;
@@ -159,7 +168,7 @@ export interface ExamSettings {
   show_result_immediately: boolean;
   require_login: boolean;
   require_class_name: boolean;
-  max_attempts: number; // 0 = unlimited
+  max_attempts: number;
   anti_cheat_enabled?: boolean;
   visibility?: Visibility;
   exam_mode?: ExamMode;
@@ -179,11 +188,14 @@ export interface Exam {
   description?: string;
   subject?: string;
   grade?: string;
+  grade_level?: string;
+  education_level?: EducationLevel | string;
   class_id?: string | null;
   class_name?: string;
   creator_id?: string;
   creator_name?: string;
   share_code: string;
+  custom_slug?: string | null;
   duration_minutes?: number;
   shuffle_questions?: boolean;
   shuffle_options?: boolean;
@@ -223,6 +235,8 @@ export interface PublicExamResponse {
   description?: string;
   subject?: string;
   grade?: string;
+  grade_level?: string;
+  education_level?: EducationLevel | string;
   share_code: string;
   duration_minutes?: number;
   shuffle_questions?: boolean;
@@ -262,6 +276,7 @@ export interface ExamStartResponse {
   title?: string;
   share_code?: string;
   started_at_ms: number;
+  /** Runtime may be null/0 when duration_minutes === 0 (unlimited time); check duration_minutes > 0 before countdown. */
   expires_at_ms: number;
   server_time_ms: number;
   duration_minutes: number;
@@ -307,7 +322,11 @@ export interface SubmissionDetail {
   tf_correct_map?: Record<string, boolean> | null;
   tf_correct_count?: number | null;
   true_false_items?: TrueFalseSubItem[];
+  statements?: TrueFalseSubItem[];
+  selected_statements?: Record<string, boolean> | null;
+  correct_statements?: Record<string, boolean> | null;
   short_answer?: string | null;
+  user_short_answer?: string | null;
   accepted_answers?: string[];
   essay_text?: string | null;
   essay_media_ids?: string[];
@@ -438,7 +457,7 @@ export interface DiagnosticReport {
 }
 
 export interface ModuleContentBlock {
-  type: 'text' | 'formula' | 'mermaid' | 'callout' | 'example' | 'svg';
+  type: 'text' | 'formula' | 'mermaid' | 'mindmap' | 'callout' | 'example' | 'svg';
   title?: string;
   content: string;
 }
@@ -455,6 +474,7 @@ export interface LearningModule {
   completed?: boolean;
   blocks?: ModuleContentBlock[];
   content_markdown?: string;
+  mindmap_tree?: MindmapNode | null;
   mermaid_diagram?: string;
   visual_mermaid?: string | null;
   visual_svg?: string | null;
@@ -482,6 +502,8 @@ export interface LearningPath {
   topic: string;
   subject?: string;
   grade?: string;
+  grade_level?: string;
+  education_level?: EducationLevel | string;
   source_filename?: string | null;
   user_id?: string | null;
   guest_session_id?: string | null;
@@ -585,26 +607,26 @@ export interface LocalSubmissionRecord {
   submitted_at: string;
 }
 
-// ============================================================
-// Upgrade Module 2 Types
-// ============================================================
-
 export interface CacheStats {
   hits: number;
   misses: number;
   hit_rate: number;
 }
 
-export type LibraryAssetType = 'LESSON' | 'INTERACTIVE_LAB';
+export type LibraryAssetType = 'LESSON' | 'INTERACTIVE_LAB' | 'MODEL_2D' | 'MODEL_3D';
 
 export interface LibraryManifestItem {
   id: string;
   slug: string;
   title: string;
   asset_type?: LibraryAssetType;
+  content_type?: string;
+  dimension?: '2D' | '3D' | string;
   subject: string;
+  education_level?: EducationLevel | string;
   grade?: string;
   grade_level?: string;
+  chapter?: string;
   description?: string;
   keywords?: string[];
   normalized_keywords?: string[] | string;
@@ -633,6 +655,7 @@ export interface LibraryItem extends LibraryManifestItem {
   html_content?: string;
   lab_html_code?: string | null;
   content_markdown?: string | null;
+  mindmap_tree?: MindmapNode | null;
   flags?: LibraryFlagEntry[];
 }
 
@@ -703,14 +726,6 @@ export interface TimingAnalysisResult {
   summary: string;
 }
 
-export interface DemoAccount {
-  username: string;
-  password: string;
-  role: UserRole;
-  full_name?: string;
-  label?: string;
-}
-
 export interface FeaturedExam {
   id?: string;
   title: string;
@@ -734,7 +749,7 @@ export interface QueuedSubmission {
 }
 
 export interface QuestionFlag {
-  key: string; // `${share_code}:${question_id}`
+  key: string;
   share_code: string;
   question_id: string;
   flagged: boolean;

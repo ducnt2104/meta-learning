@@ -91,10 +91,10 @@ pub fn validate_sub_exam_config(pool: &[Question], cfg: &SubExamConfig) -> AppRe
     if !cfg.enabled {
         return Ok(());
     }
-    if !cfg.total_score.is_finite() || cfg.total_score <= 0.0 || cfg.total_score > 1000.0 {
+    if !cfg.total_score.is_finite() || cfg.total_score < 0.0 || cfg.total_score > 1000.0 {
         return Err(AppError::validation(
             "INVALID_SUB_EXAM_SCORE",
-            "Tổng điểm đề con phải lớn hơn 0 và không vượt quá 1000.",
+            "Tổng điểm đề con phải lớn hơn hoặc bằng 0 và không vượt quá 1000.",
         ));
     }
     if pool.is_empty() {
@@ -161,7 +161,13 @@ pub fn validate_sub_exam_config(pool: &[Question], cfg: &SubExamConfig) -> AppRe
 /// Guarantees `sum(q.points_centi) == target_total_centi` with ZERO floating-point drift.
 pub fn redistribute_points_exact(questions: &mut [Question], target_total_centi: i64) {
     let n = questions.len();
-    if n == 0 || target_total_centi <= 0 {
+    if n == 0 {
+        return;
+    }
+    if target_total_centi <= 0 {
+        for q in questions.iter_mut() {
+            q.points_centi = Some(0);
+        }
         return;
     }
 
@@ -484,7 +490,7 @@ pub fn sample_questions_by_matrix(pool: &[Question], rules: &[MatrixRule]) -> Ap
             used_ids.insert(picked.id.clone());
             let mut cloned = picked.clone();
             cloned.section = rule.section;
-            if let Some(pts) = rule.points_centi.filter(|&p| p > 0) {
+            if let Some(pts) = rule.points_centi.filter(|&p| p >= 0) {
                 cloned.points_centi = Some(pts);
             }
             selected.push(cloned);
@@ -546,6 +552,7 @@ pub fn generate_static_sub_exams(
     Ok(out)
 }
 
+#[allow(dead_code)]
 pub fn default_scoring_rule() -> ScoringRule {
     ScoringRule::default()
 }
@@ -603,10 +610,15 @@ mod tests {
             description: String::new(),
             subject: "Toán".into(),
             grade: "12".into(),
+            education_level: String::new(),
+            grade_level: "12".into(),
             creator_id: "u1".into(),
             creator_name: "GV".into(),
             class_id: None,
             share_code: "EXAMV2".into(),
+            share_code_normalized: None,
+            custom_slug: None,
+            allow_clone: true,
             duration_minutes: 45,
             shuffle_questions: true,
             shuffle_options: true,
@@ -773,10 +785,15 @@ mod tests {
             description: String::new(),
             subject: "Toán".into(),
             grade: "12".into(),
+            education_level: String::new(),
+            grade_level: "12".into(),
             creator_id: "u1".into(),
             creator_name: "GV".into(),
             class_id: None,
             share_code: "SET123".into(),
+            share_code_normalized: None,
+            custom_slug: None,
+            allow_clone: true,
             duration_minutes: 45,
             shuffle_questions: true,
             shuffle_options: false,

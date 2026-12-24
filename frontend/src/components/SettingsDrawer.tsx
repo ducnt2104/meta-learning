@@ -1,22 +1,22 @@
 import { useEffect } from 'react';
+import { Link } from 'react-router-dom';
 import {
+  Check,
+  Cpu,
   Flame,
   Gift,
-  Monitor,
-  Moon,
+  Palette,
   RotateCcw,
-  Sparkles,
-  Sun,
+  SlidersHorizontal,
   Timer,
   Type,
   X,
 } from 'lucide-react';
 import {
+  FONT_SCALE_OPTIONS,
+  THEME_CATALOG,
   useTheme,
-  type ColorMode,
   type FontFamilyOption,
-  type LineHeightOption,
-  type ThemePack,
 } from '@/contexts/ThemeContext';
 
 interface SettingsDrawerProps {
@@ -24,34 +24,11 @@ interface SettingsDrawerProps {
   onClose: () => void;
 }
 
-const COLOR_MODES: Array<{ id: ColorMode; label: string; icon: React.ComponentType<{ className?: string }> }> = [
-  { id: 'light', label: 'Sáng', icon: Sun },
-  { id: 'dark', label: 'Tối', icon: Moon },
-  { id: 'system', label: 'Hệ thống', icon: Monitor },
-];
-
-const THEME_PACKS: Array<{
-  id: ThemePack;
-  label: string;
-  desc: string;
-  icon: React.ComponentType<{ className?: string }>;
-}> = [
-  { id: 'default', label: 'Modern Clean', desc: 'Indigo & Slate tối giản', icon: Sparkles },
-  { id: 'xmas', label: 'Giáng sinh', desc: 'Đỏ trầm, xanh thông & tuyết rơi', icon: Gift },
-  { id: 'tet', label: 'Tết Nguyên Đán', desc: 'Đỏ son, vàng hoa mai & kem ấm', icon: Flame },
-];
-
 const FONT_OPTIONS: Array<{ id: FontFamilyOption; label: string; sample: string }> = [
-  { id: 'inter', label: 'Inter', sample: 'Hiện đại, rõ nét' },
+  { id: 'inter', label: 'Inter', sample: 'Hiện đại, rõ dấu' },
   { id: 'lexend', label: 'Lexend', sample: 'Tối ưu đọc nhanh' },
   { id: 'serif', label: 'Merriweather', sample: 'Sách giáo khoa' },
-  { id: 'mono', label: 'JetBrains Mono', sample: 'Mã & công thức' },
-];
-
-const LINE_HEIGHTS: Array<{ id: LineHeightOption; label: string }> = [
-  { id: 'compact', label: 'Gọn (1.4)' },
-  { id: 'normal', label: 'Chuẩn (1.6)' },
-  { id: 'relaxed', label: 'Thoáng (1.85)' },
+  { id: 'mono', label: 'JetBrains Mono', sample: 'Công thức & mã' },
 ];
 
 export function SettingsDrawer({ open, onClose }: SettingsDrawerProps) {
@@ -75,22 +52,22 @@ export function SettingsDrawer({ open, onClose }: SettingsDrawerProps) {
       onClick={onClose}
       role="dialog"
       aria-modal="true"
-      aria-label="Cài đặt giao diện và khả năng đọc"
+      aria-label="Cài đặt giao diện và cỡ chữ"
     >
       <div
-        className="flex h-full w-full max-w-sm flex-col overflow-y-auto border-l border-zinc-200 bg-white shadow-2xl dark:border-zinc-800 dark:bg-zinc-950"
+        className="flex h-full w-full max-w-sm flex-col overflow-y-auto border-l border-line bg-surface text-ink shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="sticky top-0 z-10 flex items-center justify-between border-b border-zinc-200 bg-white px-5 py-4 dark:border-zinc-800 dark:bg-zinc-950">
+        <div className="sticky top-0 z-10 flex items-center justify-between border-b border-line bg-surface px-5 py-4">
           <div>
-            <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">Cài đặt giao diện</h2>
-            <p className="text-xs text-zinc-500 dark:text-zinc-400">Tự động lưu cho cả Khách & Tài khoản</p>
+            <h2 className="text-base font-semibold text-ink">Giao diện & Cỡ chữ</h2>
+            <p className="text-xs text-ink-muted">Tự động lưu trên thiết bị này</p>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-800 dark:hover:bg-zinc-800"
+            className="rounded-lg p-1.5 text-ink-muted hover:bg-surface-muted hover:text-ink"
             aria-label="Đóng cài đặt"
           >
             <X className="h-5 w-5" />
@@ -99,70 +76,118 @@ export function SettingsDrawer({ open, onClose }: SettingsDrawerProps) {
 
         {/* Body */}
         <div className="flex-1 space-y-6 p-5">
-          {/* Color Mode */}
+          {/* 6 Themes */}
           <section className="space-y-2.5">
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
-              Chế độ sáng / tối
+            <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-ink-muted">
+              <Palette className="h-3.5 w-3.5" /> 6 Chủ đề Giao diện
             </h3>
-            <div className="grid grid-cols-3 gap-2">
-              {COLOR_MODES.map((m) => {
-                const Icon = m.icon;
-                const active = settings.colorMode === m.id;
+            <div className="grid grid-cols-2 gap-2">
+              {THEME_CATALOG.map((item) => {
+                const active = settings.theme === item.id;
                 return (
                   <button
-                    key={m.id}
+                    key={item.id}
                     type="button"
-                    onClick={() => updateSettings({ colorMode: m.id })}
-                    className={`flex flex-col items-center gap-1.5 rounded-xl border py-2.5 text-xs font-medium transition-colors ${
+                    onClick={() => updateSettings({ theme: item.id })}
+                    className={`relative flex flex-col items-start gap-1.5 rounded-xl border p-2.5 text-left transition-colors ${
                       active
-                        ? 'border-accent-500 bg-accent-50 text-accent-700 dark:border-accent-600 dark:bg-accent-950/50 dark:text-accent-300'
-                        : 'border-zinc-200 text-zinc-600 hover:bg-zinc-50 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-900'
+                        ? 'border-accent-600 bg-accent-50/70 dark:bg-accent-950/40'
+                        : 'border-line bg-surface hover:bg-surface-muted'
                     }`}
                   >
-                    <Icon className="h-4 w-4" />
-                    {m.label}
-                  </button>
-                );
-              })}
-            </div>
-          </section>
-
-          {/* Festive Theme Pack */}
-          <section className="space-y-2.5">
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
-              Chủ đề theo mùa
-            </h3>
-            <div className="space-y-2">
-              {THEME_PACKS.map((pack) => {
-                const Icon = pack.icon;
-                const active = settings.themePack === pack.id;
-                return (
-                  <button
-                    key={pack.id}
-                    type="button"
-                    onClick={() => updateSettings({ themePack: pack.id })}
-                    className={`flex w-full items-center gap-3 rounded-xl border px-3.5 py-2.5 text-left transition-colors ${
-                      active
-                        ? 'border-accent-500 bg-accent-50/70 dark:border-accent-600 dark:bg-accent-950/40'
-                        : 'border-zinc-200 hover:bg-zinc-50 dark:border-zinc-800 dark:hover:bg-zinc-900'
-                    }`}
-                  >
-                    <Icon className="h-4 w-4 shrink-0 text-accent-600 dark:text-accent-400" />
-                    <div className="min-w-0">
-                      <p className="text-sm font-medium text-zinc-900 dark:text-zinc-100">{pack.label}</p>
-                      <p className="text-[11px] text-zinc-500 dark:text-zinc-400">{pack.desc}</p>
+                    <div className="flex w-full items-center justify-between">
+                      <span className="flex items-center gap-1">
+                        {item.swatches.map((hex, idx) => (
+                          <span
+                            key={idx}
+                            className="h-3.5 w-3.5 rounded-full border border-black/15"
+                            style={{ backgroundColor: hex }}
+                          />
+                        ))}
+                      </span>
+                      {active && <Check className="h-3.5 w-3.5 text-accent-600" />}
                     </div>
+                    <p className="text-xs font-semibold text-ink">{item.label}</p>
+                    <p className="line-clamp-2 text-[10px] leading-snug text-ink-muted">{item.description}</p>
                   </button>
                 );
               })}
             </div>
+
+            {settings.theme === 'festive' && (
+              <div className="grid grid-cols-2 gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => updateSettings({ theme: 'festive', festiveVariant: 'tet' })}
+                  className={`flex items-center justify-center gap-1.5 rounded-lg border py-2 text-xs font-medium ${
+                    settings.festiveVariant === 'tet'
+                      ? 'border-accent-600 bg-accent-50 text-accent-700'
+                      : 'border-line text-ink-secondary hover:bg-surface-muted'
+                  }`}
+                >
+                  <Flame className="h-3.5 w-3.5" /> Tết Nguyên Đán
+                </button>
+                <button
+                  type="button"
+                  onClick={() => updateSettings({ theme: 'festive', festiveVariant: 'xmas' })}
+                  className={`flex items-center justify-center gap-1.5 rounded-lg border py-2 text-xs font-medium ${
+                    settings.festiveVariant === 'xmas'
+                      ? 'border-accent-600 bg-accent-50 text-accent-700'
+                      : 'border-line text-ink-secondary hover:bg-surface-muted'
+                  }`}
+                >
+                  <Gift className="h-3.5 w-3.5" /> Giáng sinh
+                </button>
+              </div>
+            )}
+
+            {settings.theme === 'high-contrast' && (
+              <label className="flex cursor-pointer items-center justify-between rounded-lg border border-line px-3 py-2 text-xs">
+                <span>Nền đen chữ trắng tương phản cao</span>
+                <input
+                  type="checkbox"
+                  checked={settings.highContrastDark}
+                  onChange={(e) => updateSettings({ highContrastDark: e.target.checked })}
+                  className="h-4 w-4 accent-accent-600"
+                />
+              </label>
+            )}
           </section>
 
-          {/* Typography */}
-          <section className="space-y-3 border-t border-zinc-200 pt-5 dark:border-zinc-800">
-            <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
-              <Type className="h-3.5 w-3.5" /> Phông chữ & Cỡ chữ
+          {/* 4-Level Font Scale */}
+          <section className="space-y-3 border-t border-line pt-5">
+            <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-ink-muted">
+              <Type className="h-3.5 w-3.5" /> Cỡ chữ Toàn hệ thống (4 cấp)
             </h3>
+            <div className="grid grid-cols-2 gap-2">
+              {FONT_SCALE_OPTIONS.map((opt) => {
+                const active = settings.fontScale === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => updateSettings({ fontScale: opt.id })}
+                    className={`rounded-xl border px-3 py-2 text-left transition-colors ${
+                      active
+                        ? 'border-accent-600 bg-accent-50 text-accent-700 dark:bg-accent-950/50 dark:text-accent-300'
+                        : 'border-line text-ink-secondary hover:bg-surface-muted'
+                    }`}
+                  >
+                    <p className="text-xs font-semibold">{opt.label}</p>
+                    <p className="font-mono text-[10px] opacity-80">{opt.hint}</p>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="rounded-xl border border-line bg-surface-muted/50 p-3">
+              <p className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-ink-muted">
+                Xem trước vùng đọc đề
+              </p>
+              <p className="reading-prose text-ink">
+                Cho hàm số bậc hai đi qua đỉnh Ẩn và điểm Ổn định — rõ dấu tiếng Việt, dễ đọc lâu.
+              </p>
+            </div>
 
             <div className="grid grid-cols-2 gap-2">
               {FONT_OPTIONS.map((f) => {
@@ -174,110 +199,83 @@ export function SettingsDrawer({ open, onClose }: SettingsDrawerProps) {
                     onClick={() => updateSettings({ fontFamily: f.id })}
                     className={`rounded-xl border p-2.5 text-left transition-colors ${
                       active
-                        ? 'border-accent-500 bg-accent-50/70 dark:border-accent-600 dark:bg-accent-950/40'
-                        : 'border-zinc-200 hover:bg-zinc-50 dark:border-zinc-800 dark:hover:bg-zinc-900'
+                        ? 'border-accent-600 bg-accent-50/70 dark:bg-accent-950/40'
+                        : 'border-line hover:bg-surface-muted'
                     }`}
                   >
-                    <p className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">{f.label}</p>
-                    <p className="text-[10px] text-zinc-500 dark:text-zinc-400">{f.sample}</p>
+                    <p className="text-xs font-semibold text-ink">{f.label}</p>
+                    <p className="text-[10px] text-ink-muted">{f.sample}</p>
                   </button>
                 );
               })}
             </div>
-
-            <div>
-              <div className="mb-1.5 flex items-center justify-between text-xs">
-                <span className="text-zinc-600 dark:text-zinc-400">Cỡ chữ toàn hệ thống</span>
-                <span className="font-mono font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
-                  {settings.fontSize}px
-                </span>
-              </div>
-              <input
-                type="range"
-                min={14}
-                max={22}
-                step={1}
-                value={settings.fontSize}
-                onChange={(e) => updateSettings({ fontSize: Number(e.target.value) })}
-                className="w-full accent-accent-600"
-                aria-label="Cỡ chữ toàn hệ thống"
-              />
-              <div className="mt-0.5 flex justify-between font-mono text-[10px] text-zinc-400">
-                <span>14px</span>
-                <span>16px</span>
-                <span>22px</span>
-              </div>
-            </div>
-
-            <div>
-              <p className="mb-1.5 text-xs text-zinc-600 dark:text-zinc-400">Giãn dòng (Line Height)</p>
-              <div className="grid grid-cols-3 gap-1.5">
-                {LINE_HEIGHTS.map((lh) => (
-                  <button
-                    key={lh.id}
-                    type="button"
-                    onClick={() => updateSettings({ lineHeight: lh.id })}
-                    className={`rounded-lg border py-1.5 text-[11px] font-medium transition-colors ${
-                      settings.lineHeight === lh.id
-                        ? 'border-accent-500 bg-accent-50 text-accent-700 dark:border-accent-600 dark:bg-accent-950/50 dark:text-accent-300'
-                        : 'border-zinc-200 text-zinc-600 hover:bg-zinc-50 dark:border-zinc-800 dark:text-zinc-300'
-                    }`}
-                  >
-                    {lh.label}
-                  </button>
-                ))}
-              </div>
-            </div>
           </section>
 
-          {/* Accessibility & Study Bar */}
-          <section className="space-y-3 border-t border-zinc-200 pt-5 dark:border-zinc-800">
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
-              Trợ năng & Tập trung
+          {/* Low-Spec & Focus */}
+          <section className="space-y-2.5 border-t border-line pt-5">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-ink-muted">
+              Hiệu năng & Tập trung
             </h3>
 
-            <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-zinc-200 p-3 dark:border-zinc-800">
+            <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-line p-3">
+              <div className="flex items-start gap-2">
+                <Cpu className="mt-0.5 h-4 w-4 shrink-0 text-accent-600" />
+                <div>
+                  <p className="text-xs font-semibold text-ink">Chế độ máy cấu hình yếu</p>
+                  <p className="text-[11px] text-ink-muted">Tắt chuyển động, hiệu ứng nền để máy chạy mượt hơn</p>
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={settings.lowSpecMode}
+                onChange={(e) => updateSettings({ lowSpecMode: e.target.checked })}
+                className="h-4 w-4 shrink-0 accent-accent-600"
+              />
+            </label>
+
+            <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-line p-3">
               <div>
-                <p className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
-                  Tắt hiệu ứng động (Reduce Motion)
-                </p>
-                <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                  Dừng tuyết/hoa rơi và mọi chuyển động nhanh
-                </p>
+                <p className="text-xs font-semibold text-ink">Giảm chuyển động</p>
+                <p className="text-[11px] text-ink-muted">Dừng hoa rơi, tuyết rơi và hoạt ảnh nhanh</p>
               </div>
               <input
                 type="checkbox"
                 checked={settings.reduceMotion}
+                disabled={settings.lowSpecMode}
                 onChange={(e) => updateSettings({ reduceMotion: e.target.checked })}
-                className="h-4 w-4 rounded border-zinc-300 text-accent-600 focus:ring-accent-500"
+                className="h-4 w-4 shrink-0 accent-accent-600"
               />
             </label>
 
-            <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-zinc-200 p-3 dark:border-zinc-800">
+            <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-line p-3">
               <div className="flex items-start gap-2">
-                <Timer className="mt-0.5 h-4 w-4 shrink-0 text-accent-600 dark:text-accent-400" />
+                <Timer className="mt-0.5 h-4 w-4 shrink-0 text-accent-600" />
                 <div>
-                  <p className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
-                    Bật Thanh tập trung (Pomodoro + Audio)
-                  </p>
-                  <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                    Luôn hiện ở góc dưới trên mọi trang
-                  </p>
+                  <p className="text-xs font-semibold text-ink">Luôn hiện thanh đồng hồ học</p>
+                  <p className="text-[11px] text-ink-muted">Hiện Pomodoro & âm thanh nền ở mọi trang</p>
                 </div>
               </div>
               <input
                 type="checkbox"
                 checked={settings.showFocusBar}
                 onChange={(e) => updateSettings({ showFocusBar: e.target.checked })}
-                className="h-4 w-4 rounded border-zinc-300 text-accent-600 focus:ring-accent-500"
+                className="h-4 w-4 shrink-0 accent-accent-600"
               />
             </label>
           </section>
         </div>
 
-        <div className="border-t border-zinc-200 p-4 dark:border-zinc-800">
+        <div className="space-y-2 border-t border-line p-4">
+          <Link
+            to="/settings"
+            onClick={onClose}
+            className="btn-accent w-full text-xs"
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5" />
+            Mở trang Cài đặt & Hồ sơ
+          </Link>
           <button type="button" onClick={resetSettings} className="btn-secondary w-full text-xs">
-            <RotateCcw className="h-3.5 w-3.5" /> Khôi phục cài đặt mặc định
+            <RotateCcw className="h-3.5 w-3.5" /> Khôi phục mặc định
           </button>
         </div>
       </div>

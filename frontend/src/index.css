@@ -4,15 +4,59 @@
 @tailwind components;
 @tailwind utilities;
 
-:root {
-  --app-font-family: 'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif;
-  --app-line-height: 1.6;
+/* =====================================================================
+   4-LEVEL GLOBAL FONT SCALE ENGINE (sm | md | lg | xl)
+   ===================================================================== */
+:root,
+html[data-font-scale='md'] {
+  --app-font-family: 'Inter', 'Be Vietnam Pro', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-size-body: 16px;
+  --font-size-reading: 17.5px;
+  --font-size-caption: 13.5px;
+  --line-height-body: 1.6;
+  --line-height-reading: 1.65;
+  --app-line-height: var(--line-height-body);
+}
 
-  /* Modern Clean (Indigo / Slate) */
-  --color-canvas: 248 250 252;
-  --color-surface: 255 255 255;
-  --color-border: 226 232 240;
-  --color-text: 15 23 42;
+html[data-font-scale='sm'] {
+  --font-size-body: 15px;
+  --font-size-reading: 16px;
+  --font-size-caption: 13px;
+  --line-height-body: 1.55;
+  --line-height-reading: 1.6;
+}
+
+html[data-font-scale='lg'] {
+  --font-size-body: 18px;
+  --font-size-reading: 19.5px;
+  --font-size-caption: 15px;
+  --line-height-body: 1.65;
+  --line-height-reading: 1.7;
+}
+
+html[data-font-scale='xl'] {
+  --font-size-body: 20px;
+  --font-size-reading: 22px;
+  --font-size-caption: 16.5px;
+  --line-height-body: 1.7;
+  --line-height-reading: 1.75;
+}
+
+/* =====================================================================
+   1. LIGHT — Sáng Tối giản (Default: Slate / Indigo)
+   ===================================================================== */
+:root,
+html[data-theme='light'] {
+  --color-canvas: 248 250 252;           /* #F8FAFC */
+  --color-surface: 255 255 255;          /* #FFFFFF */
+  --color-surface-muted: 241 245 249;    /* #F1F5F9 */
+  --color-surface-elevated: 255 255 255; /* #FFFFFF */
+  --color-border: 226 232 240;           /* #E2E8F0 */
+  --color-border-strong: 203 213 225;    /* #CBD5E1 */
+  --color-text: 15 23 42;                /* #0F172A */
+  --color-text-secondary: 51 65 85;      /* #334155 */
+  --color-text-muted: 100 116 139;       /* #64748B */
+  --color-text-inverse: 255 255 255;
 
   --accent-50: 238 242 255;
   --accent-100: 224 231 255;
@@ -20,45 +64,313 @@
   --accent-300: 165 180 252;
   --accent-400: 129 140 248;
   --accent-500: 99 102 241;
-  --accent-600: 79 70 229;
+  --accent-600: 79 70 229;               /* #4F46E5 */
   --accent-700: 67 56 202;
   --accent-800: 55 48 163;
   --accent-900: 49 46 129;
   --accent-950: 30 27 75;
+
+  --secondary-500: 14 165 233;
+  --secondary-600: 2 132 199;
+
+  --status-success: 5 150 105;
+  --status-warning: 217 119 6;
+  --status-danger: 225 29 72;
+  --status-info: 37 99 235;
+  --border-width-card: 1px;
 }
 
+/* =====================================================================
+   2. DARK — Tối Dịu mắt (Soft Obsidian / Slate)
+   ===================================================================== */
+html[data-theme='dark'],
 html.dark {
-  --color-canvas: 9 9 11;
-  --color-surface: 24 24 27;
-  --color-border: 39 39 42;
-  --color-text: 244 244 245;
+  --color-canvas: 11 15 25;              /* #0B0F19 */
+  --color-surface: 18 24 38;             /* #121826 */
+  --color-surface-muted: 26 34 52;       /* #1A2234 */
+  --color-surface-elevated: 30 41 59;    /* #1E293B */
+  --color-border: 38 49 71;              /* #263147 */
+  --color-border-strong: 56 71 102;      /* #384766 */
+  --color-text: 241 245 249;             /* #F1F5F9 */
+  --color-text-secondary: 203 213 225;   /* #CBD5E1 */
+  --color-text-muted: 148 163 184;       /* #94A3B8 */
+  --color-text-inverse: 15 23 42;
+
+  --accent-50: 30 27 75;
+  --accent-100: 49 46 129;
+  --accent-200: 55 48 163;
+  --accent-300: 99 102 241;
+  --accent-400: 165 180 252;
+  --accent-500: 129 140 248;
+  --accent-600: 99 102 241;
+  --accent-700: 79 70 229;
+  --accent-800: 67 56 202;
+  --accent-900: 49 46 129;
+  --accent-950: 23 21 56;
+
+  --secondary-500: 56 189 248;
+  --secondary-600: 14 165 233;
+
+  --status-success: 52 211 153;
+  --status-warning: 251 191 36;
+  --status-danger: 251 113 133;
+  --status-info: 96 165 250;
+  --border-width-card: 1px;
 }
 
+/* =====================================================================
+   3. CATTIEN — Đại ngàn Cát Tiên (Deep Forest Emerald + Warm Amber)
+   ===================================================================== */
+html[data-theme='cattien'] {
+  --color-canvas: 242 247 244;           /* #F2F7F4 */
+  --color-surface: 255 255 255;          /* #FFFFFF */
+  --color-surface-muted: 231 241 235;    /* #E7F1EB */
+  --color-surface-elevated: 252 253 250; /* #FCFDF9 */
+  --color-border: 198 220 207;           /* #C6DCCF */
+  --color-border-strong: 148 186 164;    /* #94BAA4 */
+  --color-text: 12 36 27;                /* #0C241B */
+  --color-text-secondary: 36 74 58;      /* #244A3A */
+  --color-text-muted: 71 108 91;         /* #476C5B */
+  --color-text-inverse: 255 251 235;
+
+  --accent-50: 236 253 245;
+  --accent-100: 209 250 229;
+  --accent-200: 167 243 208;
+  --accent-300: 110 231 183;
+  --accent-400: 52 211 153;
+  --accent-500: 16 185 129;
+  --accent-600: 6 95 70;                 /* #065F46 */
+  --accent-700: 4 78 58;
+  --accent-800: 6 62 47;
+  --accent-900: 6 48 37;
+  --accent-950: 2 34 26;
+
+  --secondary-500: 217 119 6;            /* #D97706 */
+  --secondary-600: 180 83 9;             /* #B45309 */
+
+  --status-success: 4 120 87;
+  --status-warning: 180 83 9;
+  --status-danger: 190 18 60;
+  --status-info: 15 118 110;
+  --border-width-card: 1px;
+}
+
+html[data-theme='cattien'].dark {
+  --color-canvas: 7 23 18;
+  --color-surface: 13 36 28;
+  --color-surface-muted: 19 49 38;
+  --color-surface-elevated: 23 58 45;
+  --color-border: 34 82 64;
+  --color-border-strong: 52 115 91;
+  --color-text: 236 253 245;
+  --color-text-secondary: 189 230 212;
+  --color-text-muted: 132 184 162;
+  --color-text-inverse: 7 23 18;
+  --accent-400: 52 211 153;
+  --accent-500: 16 185 129;
+  --accent-600: 5 150 105;
+  --secondary-500: 245 158 11;
+  --secondary-600: 217 119 6;
+}
+
+/* =====================================================================
+   4. OCEAN — Học thuật Xanh (Academic Deep Blue + Teal)
+   ===================================================================== */
+html[data-theme='ocean'] {
+  --color-canvas: 241 247 252;           /* #F1F7FC */
+  --color-surface: 255 255 255;          /* #FFFFFF */
+  --color-surface-muted: 229 240 249;    /* #E5F0F9 */
+  --color-surface-elevated: 255 255 255;
+  --color-border: 196 219 237;           /* #C4DBED */
+  --color-border-strong: 147 188 220;    /* #93BCDC */
+  --color-text: 12 31 54;                /* #0C1F36 */
+  --color-text-secondary: 35 67 101;     /* #234365 */
+  --color-text-muted: 73 106 138;        /* #496A8A */
+  --color-text-inverse: 255 255 255;
+
+  --accent-50: 240 249 255;
+  --accent-100: 224 242 254;
+  --accent-200: 186 230 253;
+  --accent-300: 125 211 252;
+  --accent-400: 56 189 248;
+  --accent-500: 14 165 233;
+  --accent-600: 3 105 161;               /* #0369A1 */
+  --accent-700: 7 89 133;
+  --accent-800: 12 74 110;
+  --accent-900: 12 58 89;
+  --accent-950: 8 47 73;
+
+  --secondary-500: 13 148 136;           /* #0D9488 */
+  --secondary-600: 15 118 110;
+
+  --status-success: 13 148 136;
+  --status-warning: 217 119 6;
+  --status-danger: 225 29 72;
+  --status-info: 3 105 161;
+  --border-width-card: 1px;
+}
+
+/* =====================================================================
+   5A. FESTIVE (TET) — Lễ hội Tết (Warm Vermilion / Apricot Gold)
+   ===================================================================== */
+html[data-theme='festive'][data-festive-variant='tet'],
+html[data-theme='festive']:not([data-festive-variant='xmas']),
+html.theme-tet {
+  --color-canvas: 255 250 243;
+  --color-surface: 255 253 249;
+  --color-surface-muted: 254 243 229;
+  --color-surface-elevated: 255 255 255;
+  --color-border: 240 208 184;
+  --color-border-strong: 222 170 138;
+  --color-text: 43 21 16;
+  --color-text-secondary: 92 48 36;
+  --color-text-muted: 130 78 60;
+  --color-text-inverse: 255 251 235;
+
+  --accent-50: 254 242 242;
+  --accent-100: 254 226 226;
+  --accent-200: 254 202 202;
+  --accent-300: 252 165 165;
+  --accent-400: 248 113 113;
+  --accent-500: 220 38 38;
+  --accent-600: 185 28 28;
+  --accent-700: 153 27 27;
+  --accent-800: 127 29 29;
+  --accent-900: 112 26 26;
+  --accent-950: 69 10 10;
+
+  --secondary-500: 245 158 11;
+  --secondary-600: 180 83 9;
+
+  --status-success: 21 128 61;
+  --status-warning: 180 83 9;
+  --status-danger: 185 28 28;
+  --status-info: 194 65 12;
+  --border-width-card: 1px;
+}
+
+/* =====================================================================
+   5B. FESTIVE (XMAS) — Lễ hội Giáng sinh (Pine Green / Deep Cranberry)
+   ===================================================================== */
+html[data-theme='festive'][data-festive-variant='xmas'],
+html.theme-xmas {
+  --color-canvas: 243 250 246;
+  --color-surface: 255 255 255;
+  --color-surface-muted: 231 245 237;
+  --color-surface-elevated: 255 255 255;
+  --color-border: 194 223 208;
+  --color-border-strong: 147 196 171;
+  --color-text: 14 36 27;
+  --color-text-secondary: 38 77 59;
+  --color-text-muted: 72 112 93;
+  --color-text-inverse: 240 253 244;
+
+  --accent-50: 240 253 244;
+  --accent-100: 220 252 231;
+  --accent-200: 187 247 208;
+  --accent-300: 134 239 172;
+  --accent-400: 74 222 128;
+  --accent-500: 22 163 74;
+  --accent-600: 22 101 52;
+  --accent-700: 20 83 45;
+  --accent-800: 17 69 38;
+  --accent-900: 14 57 31;
+  --accent-950: 5 46 22;
+
+  --secondary-500: 185 28 28;
+  --secondary-600: 153 27 27;
+
+  --status-success: 22 101 52;
+  --status-warning: 180 83 9;
+  --status-danger: 153 27 27;
+  --status-info: 14 116 144;
+  --border-width-card: 1px;
+}
+
+/* =====================================================================
+   6. HIGH-CONTRAST — Tương phản cao (WCAG AAA >= 7:1)
+   ===================================================================== */
+html[data-theme='high-contrast'] {
+  --color-canvas: 255 255 255;
+  --color-surface: 255 255 255;
+  --color-surface-muted: 242 242 242;
+  --color-surface-elevated: 255 255 255;
+  --color-border: 0 0 0;
+  --color-border-strong: 0 0 0;
+  --color-text: 0 0 0;
+  --color-text-secondary: 23 23 23;
+  --color-text-muted: 64 64 64;
+  --color-text-inverse: 255 255 255;
+
+  --accent-50: 235 241 255;
+  --accent-100: 214 226 255;
+  --accent-200: 173 198 255;
+  --accent-300: 112 153 255;
+  --accent-400: 51 102 255;
+  --accent-500: 0 60 204;
+  --accent-600: 0 43 153;
+  --accent-700: 0 31 115;
+  --accent-800: 0 21 82;
+  --accent-900: 0 14 56;
+  --accent-950: 0 8 36;
+
+  --secondary-500: 122 51 0;
+  --secondary-600: 97 38 0;
+
+  --status-success: 0 92 46;
+  --status-warning: 138 66 0;
+  --status-danger: 168 0 24;
+  --status-info: 0 43 153;
+  --border-width-card: 2px;
+}
+
+html[data-theme='high-contrast'].dark {
+  --color-canvas: 0 0 0;
+  --color-surface: 10 10 10;
+  --color-surface-muted: 24 24 24;
+  --color-surface-elevated: 18 18 18;
+  --color-border: 255 255 255;
+  --color-border-strong: 255 255 255;
+  --color-text: 255 255 255;
+  --color-text-secondary: 240 240 240;
+  --color-text-muted: 212 212 212;
+  --color-text-inverse: 0 0 0;
+  --accent-400: 250 204 21;
+  --accent-500: 250 204 21;
+  --accent-600: 234 179 8;
+  --accent-700: 202 138 4;
+}
+
+html[data-theme='high-contrast'] .card,
+html[data-theme='high-contrast'] .card-muted,
+html[data-theme='high-contrast'] .input,
+html[data-theme='high-contrast'] .btn-secondary {
+  border-width: 2px;
+  border-color: rgb(var(--color-border));
+  box-shadow: none !important;
+}
+
+html[data-theme='high-contrast'] *:focus-visible {
+  outline: 3px solid rgb(var(--accent-600)) !important;
+  outline-offset: 2px !important;
+}
+
+/* =====================================================================
+   BASE & READING TYPOGRAPHY
+   ===================================================================== */
 @layer base {
   html {
+    font-size: var(--font-size-body);
     font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
     font-family: var(--app-font-family);
     scroll-behavior: smooth;
   }
 
   body {
-    @apply bg-zinc-50 text-zinc-900 dark:bg-zinc-950 dark:text-zinc-100;
+    background-color: rgb(var(--color-canvas));
+    color: rgb(var(--color-text));
     font-family: var(--app-font-family);
-    line-height: var(--app-line-height);
-  }
-
-  /* Ensure Typography Line Height setting visibly overrides Tailwind's fixed text-sm/leading-relaxed inside reading areas */
-  html[data-line-height='compact'] main p,
-  html[data-line-height='compact'] main li,
-  html[data-line-height='compact'] .print-modal-body p,
-  html[data-line-height='compact'] .print-modal-body li,
-  html[data-line-height='compact'] .leading-relaxed,
-  html[data-line-height='relaxed'] main p,
-  html[data-line-height='relaxed'] main li,
-  html[data-line-height='relaxed'] .print-modal-body p,
-  html[data-line-height='relaxed'] .print-modal-body li,
-  html[data-line-height='relaxed'] .leading-relaxed {
-    line-height: var(--app-line-height) !important;
+    line-height: var(--line-height-body);
   }
 
   h1,
@@ -70,45 +382,57 @@ html.dark {
   }
 
   *:focus-visible {
-    @apply outline-none ring-2 ring-accent-500/70 ring-offset-2 ring-offset-white dark:ring-offset-zinc-950;
+    @apply outline-none ring-2 ring-accent-500/75 ring-offset-2 ring-offset-canvas;
   }
 }
 
+.reading-prose,
+.exam-question-stem,
+.lesson-content {
+  font-size: var(--font-size-reading);
+  line-height: var(--line-height-reading);
+}
+
+/* =====================================================================
+   SEMANTIC COMPONENT PRIMITIVES (All 6 Themes Aware)
+   ===================================================================== */
 @layer components {
   .card {
-    @apply rounded-xl border border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-900;
+    @apply rounded-xl border border-line bg-surface text-ink;
+    border-width: var(--border-width-card, 1px);
   }
 
   .card-muted {
-    @apply rounded-xl border border-zinc-200 bg-zinc-50/70 dark:border-zinc-800 dark:bg-zinc-900/50;
+    @apply rounded-xl border border-line bg-surface-muted/75 text-ink;
+    border-width: var(--border-width-card, 1px);
   }
 
   .btn-primary {
-    @apply inline-flex items-center justify-center gap-2 rounded-lg bg-zinc-900 px-4 py-2 text-sm font-medium text-white transition-transform duration-150 hover:bg-zinc-800 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200;
+    @apply inline-flex min-h-[40px] items-center justify-center gap-2 rounded-lg bg-ink px-4 py-2 text-sm font-medium text-ink-inverse transition-transform duration-150 hover:opacity-90 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50;
   }
 
   .btn-accent {
-    @apply inline-flex items-center justify-center gap-2 rounded-lg bg-accent-600 px-4 py-2 text-sm font-medium text-white transition-transform duration-150 hover:bg-accent-700 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50;
+    @apply inline-flex min-h-[40px] items-center justify-center gap-2 rounded-lg bg-accent-600 px-4 py-2 text-sm font-medium text-white transition-transform duration-150 hover:bg-accent-700 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50;
   }
 
   .btn-secondary {
-    @apply inline-flex items-center justify-center gap-2 rounded-lg border border-zinc-200 bg-white px-4 py-2 text-sm font-medium text-zinc-700 transition-colors duration-150 hover:bg-zinc-50 hover:text-zinc-900 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800 dark:hover:text-white;
+    @apply inline-flex min-h-[40px] items-center justify-center gap-2 rounded-lg border border-line bg-surface px-4 py-2 text-sm font-medium text-ink-secondary transition-colors duration-150 hover:bg-surface-muted hover:text-ink active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50;
   }
 
   .btn-danger {
-    @apply inline-flex items-center justify-center gap-2 rounded-lg bg-rose-600 px-4 py-2 text-sm font-medium text-white transition-colors duration-150 hover:bg-rose-700 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50;
+    @apply inline-flex min-h-[40px] items-center justify-center gap-2 rounded-lg bg-status-danger px-4 py-2 text-sm font-medium text-white transition-colors duration-150 hover:opacity-90 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50;
   }
 
   .btn-ghost {
-    @apply inline-flex items-center justify-center gap-2 rounded-lg px-3 py-2 text-sm font-medium text-zinc-600 transition-colors duration-150 hover:bg-zinc-100 hover:text-zinc-900 disabled:cursor-not-allowed disabled:opacity-50 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100;
+    @apply inline-flex items-center justify-center gap-2 rounded-lg px-3 py-2 text-sm font-medium text-ink-muted transition-colors duration-150 hover:bg-surface-muted hover:text-ink disabled:cursor-not-allowed disabled:opacity-50;
   }
 
   .input {
-    @apply w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm text-zinc-900 placeholder:text-zinc-400 focus:border-accent-500 focus:outline-none focus:ring-2 focus:ring-accent-500/20 disabled:cursor-not-allowed disabled:opacity-60 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100 dark:placeholder:text-zinc-500;
+    @apply w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm text-ink placeholder:text-ink-muted/75 focus:border-accent-500 focus:outline-none focus:ring-2 focus:ring-accent-500/20 disabled:cursor-not-allowed disabled:opacity-60;
   }
 
   .label {
-    @apply mb-1.5 block text-xs font-medium text-zinc-600 dark:text-zinc-400;
+    @apply mb-1.5 block text-xs font-medium text-ink-secondary;
   }
 
   .badge {
@@ -116,23 +440,23 @@ html.dark {
   }
 
   .badge-neutral {
-    @apply badge border-zinc-200 bg-zinc-100 text-zinc-700 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300;
+    @apply badge border-line bg-surface-muted text-ink-secondary;
   }
 
   .badge-success {
-    @apply badge border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900/60 dark:bg-emerald-950/60 dark:text-emerald-300;
+    @apply badge border-status-success/30 bg-status-success/10 text-status-success;
   }
 
   .badge-warning {
-    @apply badge border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-900/60 dark:bg-amber-950/60 dark:text-amber-300;
+    @apply badge border-status-warning/30 bg-status-warning/10 text-status-warning;
   }
 
   .badge-danger {
-    @apply badge border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/60 dark:text-rose-300;
+    @apply badge border-status-danger/30 bg-status-danger/10 text-status-danger;
   }
 
   .badge-accent {
-    @apply badge border-accent-200 bg-accent-50 text-accent-700 dark:border-accent-900/60 dark:bg-accent-950/60 dark:text-accent-300;
+    @apply badge border-accent-300 bg-accent-50 text-accent-700 dark:border-accent-800 dark:bg-accent-950/60 dark:text-accent-300;
   }
 }
 
@@ -148,7 +472,7 @@ html.dark {
 }
 
 .dark .katex {
-  color: #f4f4f5;
+  color: rgb(var(--color-text));
 }
 
 /* Custom subtle scrollbars */
@@ -160,20 +484,35 @@ html.dark {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  @apply rounded-full bg-zinc-300 dark:bg-zinc-700;
+  background-color: rgb(var(--color-border-strong));
+  border-radius: 9999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  @apply bg-zinc-400 dark:bg-zinc-600;
+  background-color: rgb(var(--color-text-muted));
 }
 
-/* ================= Explicit Reduce Motion ================= */
+/* =====================================================================
+   LOW-SPEC MODE & REDUCE MOTION
+   ===================================================================== */
 html[data-reduce-motion='true'] *,
 html[data-reduce-motion='true'] *::before,
-html[data-reduce-motion='true'] *::after {
+html[data-reduce-motion='true'] *::after,
+html[data-low-spec='true'] *,
+html[data-low-spec='true'] *::before,
+html[data-low-spec='true'] *::after {
   animation-duration: 0.01ms !important;
   animation-iteration-count: 1 !important;
   transition-duration: 0.01ms !important;
   scroll-behavior: auto !important;
+}
+
+html[data-low-spec='true'] * {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+html[data-low-spec='true'] canvas.seasonal-canvas {
+  display: none !important;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -187,73 +526,10 @@ html[data-reduce-motion='true'] *::after {
   }
 }
 
-/* ================= Festive Theme Packs (Light + Dark CSS Variables!) ================= */
-/* Tết Holiday Pack: Warm Vermilion / Apricot Gold / Cream */
-html.theme-tet {
-  --color-canvas: 255 250 243;
-  --color-surface: 255 253 248;
-  --color-border: 240 208 184;
-  --color-text: 43 21 16;
-
-  --accent-50: 254 242 242;
-  --accent-100: 254 226 226;
-  --accent-200: 254 202 202;
-  --accent-300: 252 165 165;
-  --accent-400: 248 113 113;
-  --accent-500: 220 38 38;
-  --accent-600: 185 28 28;
-  --accent-700: 153 27 27;
-  --accent-800: 127 29 29;
-  --accent-900: 112 26 26;
-  --accent-950: 69 10 10;
-}
-html.theme-tet.dark {
-  --color-canvas: 22 12 10;
-  --color-surface: 33 18 14;
-  --color-border: 79 38 29;
-  --color-text: 253 242 233;
-}
-html.theme-tet .app-shell,
-html.theme-tet body {
-  background-color: rgb(var(--color-canvas));
-  color: rgb(var(--color-text));
-}
-html.theme-tet .card {
-  border-color: #f0d0b8;
-  background-color: #fffefb;
-}
-html.theme-tet.dark .card {
-  border-color: #4f261d;
-  background-color: #21120e;
-}
-html.theme-tet header,
-html.theme-tet aside {
-  border-color: #f0d0b8;
-  background-color: #fffaf0;
-}
-html.theme-tet.dark header,
-html.theme-tet.dark aside {
-  border-color: #4f261d;
-  background-color: #1b0e0b;
-}
-html.theme-tet .btn-accent {
-  background-color: #b91c1c;
-  color: #fffbeb;
-}
-html.theme-tet .btn-accent:hover {
-  background-color: #991b1b;
-}
-html.theme-tet .badge-accent {
-  border-color: #f59e0b;
-  background-color: #fffbeb;
-  color: #9a3412;
-}
-html.theme-tet.dark .badge-accent {
-  border-color: #b45309;
-  background-color: #3f1d0b;
-  color: #fde68a;
-}
-/* Minimal East-Asian border ribbon (Tết) */
+/* =====================================================================
+   FESTIVE RIBBONS
+   ===================================================================== */
+html[data-theme='festive'][data-festive-variant='tet'] .festive-ribbon,
 html.theme-tet .festive-ribbon {
   height: 3px;
   background: repeating-linear-gradient(
@@ -269,71 +545,7 @@ html.theme-tet .festive-ribbon {
   );
 }
 
-/* Christmas Pack: Pine Green / Deep Cranberry / Crisp Snow */
-html.theme-xmas {
-  --color-canvas: 243 250 246;
-  --color-surface: 255 255 255;
-  --color-border: 194 223 208;
-  --color-text: 14 36 27;
-
-  --accent-50: 240 253 244;
-  --accent-100: 220 252 231;
-  --accent-200: 187 247 208;
-  --accent-300: 134 239 172;
-  --accent-400: 74 222 128;
-  --accent-500: 22 163 74;
-  --accent-600: 22 101 52;
-  --accent-700: 20 83 45;
-  --accent-800: 22 101 52;
-  --accent-900: 20 83 45;
-  --accent-950: 5 46 22;
-}
-html.theme-xmas.dark {
-  --color-canvas: 8 21 16;
-  --color-surface: 15 33 26;
-  --color-border: 31 68 52;
-  --color-text: 236 253 245;
-}
-html.theme-xmas .app-shell,
-html.theme-xmas body {
-  background-color: rgb(var(--color-canvas));
-  color: rgb(var(--color-text));
-}
-html.theme-xmas .card {
-  border-color: #c2dfd0;
-  background-color: #ffffff;
-}
-html.theme-xmas.dark .card {
-  border-color: #1f4434;
-  background-color: #0f211a;
-}
-html.theme-xmas header,
-html.theme-xmas aside {
-  border-color: #c2dfd0;
-  background-color: #f9fffb;
-}
-html.theme-xmas.dark header,
-html.theme-xmas.dark aside {
-  border-color: #1f4434;
-  background-color: #0b1a14;
-}
-html.theme-xmas .btn-accent {
-  background-color: #166534;
-  color: #f0fdf4;
-}
-html.theme-xmas .btn-accent:hover {
-  background-color: #14532d;
-}
-html.theme-xmas .badge-accent {
-  border-color: #f87171;
-  background-color: #fef2f2;
-  color: #991b1b;
-}
-html.theme-xmas.dark .badge-accent {
-  border-color: #991b1b;
-  background-color: #350f12;
-  color: #fecaca;
-}
+html[data-theme='festive'][data-festive-variant='xmas'] .festive-ribbon,
 html.theme-xmas .festive-ribbon {
   height: 3px;
   background: repeating-linear-gradient(
@@ -366,7 +578,9 @@ html.theme-xmas .festive-ribbon {
   display: none;
 }
 
-/* ================= Print-Friendly Study Mode ================= */
+/* =====================================================================
+   PRINT-FRIENDLY STUDY & EXAM MODE (ALL 6 THEMES)
+   ===================================================================== */
 @page {
   margin: 1.5cm;
 }
@@ -376,12 +590,7 @@ html.theme-xmas .festive-ribbon {
   body,
   .app-shell,
   .print-shell-col,
-  html.dark,
-  html.dark body,
-  html.theme-tet,
-  html.theme-tet body,
-  html.theme-xmas,
-  html.theme-xmas body {
+  html[data-theme] {
     display: block !important;
     min-height: 0 !important;
     height: auto !important;
@@ -416,7 +625,6 @@ html.theme-xmas .festive-ribbon {
     margin: 0 !important;
   }
 
-  /* Strip dark/festive backgrounds and force crisp black ink on white paper */
   main *,
   .print-modal-body * {
     background-color: transparent !important;
@@ -434,12 +642,11 @@ html.theme-xmas .festive-ribbon {
     page-break-after: avoid;
   }
 
-  /* Keep whole lesson modules splittable across pages; only avoid breaking compact blocks */
   .card,
   .card-muted {
     background: #ffffff !important;
     color: #000000 !important;
-    border-color: #d4d4d8 !important;
+    border: 1px solid #d4d4d8 !important;
     box-shadow: none !important;
   }
 
@@ -471,7 +678,6 @@ html.theme-xmas .festive-ribbon {
     border-color: #a1a1aa !important;
   }
 
-  /* When printing a Lesson modal, hide page background and unclamp modal scroll container */
   html.print-modal-active .library-page-body,
   html.print-modal-active .learning-path-body {
     display: none !important;
@@ -503,20 +709,12 @@ html.theme-xmas .festive-ribbon {
     padding: 0 !important;
   }
 
-  /* Keep KaTeX formulas razor-sharp pure black (fraction bars, roots, matrices) */
   .katex,
   .dark .katex,
   .katex *,
   .dark .katex * {
     color: #000000 !important;
     border-color: #000000 !important;
-  }
-
-  .mermaid-wrap svg text,
-  .mermaid-wrap svg .nodeLabel,
-  .mermaid-wrap svg .edgeLabel {
-    fill: #000000 !important;
-    color: #000000 !important;
   }
 
   a {

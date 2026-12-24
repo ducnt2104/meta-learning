@@ -7,8 +7,13 @@ pub fn default_schema_v1() -> u32 {
     1
 }
 
+#[allow(dead_code)]
 pub fn default_schema_v2() -> u32 {
     2
+}
+
+pub fn default_sm2_ease() -> f64 {
+    2.5
 }
 
 pub fn default_tf_rule_centi() -> [i64; 5] {
@@ -138,6 +143,7 @@ pub enum LeaderboardCriterion {
 }
 
 impl LeaderboardCriterion {
+    #[allow(dead_code)]
     pub fn as_str(self) -> &'static str {
         match self {
             LeaderboardCriterion::Highest => "highest",
@@ -590,7 +596,7 @@ pub struct AttemptSnapshot {
     pub created_at_ms: i64,
 }
 
-/// Stored extracted/uploaded media asset in MongoDB `exam_media`.
+/// Stored extracted/uploaded media asset in MongoDB `exam_media` (with optional disk/Cloudinary backing).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExamMedia {
     pub id: String,
@@ -599,7 +605,12 @@ pub struct ExamMedia {
     pub mime_type: String,
     pub file_name: String,
     pub size_bytes: usize,
+    #[serde(default)]
     pub data_base64: String,
+    #[serde(default)]
+    pub storage_path: Option<String>,
+    #[serde(default)]
+    pub external_url: Option<String>,
     pub created_at: String,
 }
 
@@ -618,7 +629,21 @@ pub struct QuestionBank {
     #[serde(default)]
     pub grade: String,
     #[serde(default)]
+    pub grade_level: String,
+    #[serde(default)]
     pub visibility: Visibility,
+    #[serde(default)]
+    pub share_slug: Option<String>,
+    #[serde(default)]
+    pub share_slug_normalized: Option<String>,
+    #[serde(default = "default_true_v2")]
+    pub allow_clone: bool,
+    #[serde(default)]
+    pub author_display: String,
+    #[serde(default)]
+    pub clone_count: u64,
+    #[serde(default)]
+    pub cloned_from_id: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,
     pub created_at: String,
@@ -644,6 +669,24 @@ pub struct ExamMatrix {
     pub name: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default)]
+    pub subject: String,
+    #[serde(default)]
+    pub grade_level: String,
+    #[serde(default)]
+    pub visibility: Visibility,
+    #[serde(default)]
+    pub share_slug: Option<String>,
+    #[serde(default)]
+    pub share_slug_normalized: Option<String>,
+    #[serde(default = "default_true_v2")]
+    pub allow_clone: bool,
+    #[serde(default)]
+    pub author_display: String,
+    #[serde(default)]
+    pub clone_count: u64,
+    #[serde(default)]
+    pub cloned_from_id: Option<String>,
     #[serde(default)]
     pub bank_ids: Vec<String>,
     #[serde(default)]
@@ -672,24 +715,42 @@ pub struct SubExam {
     pub created_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct MistakeNotebookEntry {
+    #[serde(default)]
     pub id: String,
+    #[serde(default)]
     pub user_id: String,
+    #[serde(default)]
     pub exam_id: String,
     #[serde(default)]
     pub exam_title: String,
     #[serde(default)]
     pub subject: String,
+    #[serde(default)]
     pub question_id: String,
+    #[serde(default)]
     pub question_type: QuestionType,
+    #[serde(default)]
     pub section: ExamSection,
+    #[serde(default)]
     pub cognitive_level: CognitiveLevel,
     #[serde(default)]
     pub topic_tag: String,
     #[serde(default)]
     pub chapter: String,
+    #[serde(default)]
     pub question_snapshot: crate::models::Question,
+    #[serde(default)]
+    pub question_image_url: Option<String>,
+    #[serde(default)]
+    pub options_snapshot: Vec<String>,
+    #[serde(default)]
+    pub correct_answer_display: String,
+    #[serde(default)]
+    pub user_wrong_answer_display: String,
+    #[serde(default)]
+    pub explanation_snapshot: String,
     #[serde(default)]
     pub last_user_answer_summary: String,
     #[serde(default)]
@@ -700,12 +761,136 @@ pub struct MistakeNotebookEntry {
     pub wrong_count: u32,
     #[serde(default)]
     pub correct_streak: u32,
+    #[serde(default)]
     pub last_wrong_at: String,
+    #[serde(default)]
     pub next_review_at_ms: i64,
+    #[serde(default = "default_sm2_ease")]
+    pub sm2_ease_factor: f64,
+    #[serde(default)]
+    pub sm2_interval_days: u32,
+    #[serde(default)]
+    pub sm2_repetitions: u32,
     #[serde(default)]
     pub mastered: bool,
+    #[serde(default)]
+    pub is_public: bool,
+    #[serde(default)]
+    pub updated_at: String,
 }
 
+/// PII-free question snapshot inside a publicly shared mistake review deck.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SharedMistakeQuestion {
+    #[serde(default)]
+    pub question_id: String,
+    #[serde(default)]
+    pub question_type: QuestionType,
+    #[serde(default)]
+    pub section: ExamSection,
+    #[serde(default)]
+    pub cognitive_level: CognitiveLevel,
+    #[serde(default)]
+    pub topic_tag: String,
+    #[serde(default)]
+    pub chapter: String,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub question_image_url: Option<String>,
+    #[serde(default)]
+    pub correct_answer_display: String,
+    #[serde(default)]
+    pub explanation_snapshot: String,
+    #[serde(default)]
+    pub question_snapshot: crate::models::Question,
+}
+
+/// Publicly shareable mistake review deck (strictly stripped of personal student answers & PII).
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SharedMistakeDeck {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub owner_id: String,
+    #[serde(default)]
+    pub author_display: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub subject: String,
+    #[serde(default)]
+    pub grade_level: String,
+    #[serde(default)]
+    pub slug: String,
+    #[serde(default)]
+    pub slug_normalized: String,
+    #[serde(default)]
+    pub questions: Vec<SharedMistakeQuestion>,
+    #[serde(default)]
+    pub clone_count: u64,
+    #[serde(default)]
+    pub view_count: u64,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+/// Live exam proctor participant snapshot.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LiveParticipant {
+    #[serde(default)]
+    pub attempt_id: String,
+    #[serde(default)]
+    pub exam_id: String,
+    #[serde(default)]
+    pub student_id: Option<String>,
+    #[serde(default)]
+    pub student_name: String,
+    #[serde(default)]
+    pub class_name: String,
+    #[serde(default)]
+    pub status: String, // "online" | "away" | "submitted" | "disconnected"
+    #[serde(default)]
+    pub answered_count: usize,
+    #[serde(default)]
+    pub total_questions: usize,
+    #[serde(default)]
+    pub violation_count: u32,
+    #[serde(default)]
+    pub last_event: Option<String>,
+    #[serde(default)]
+    pub joined_at_ms: i64,
+    #[serde(default)]
+    pub last_seen_ms: i64,
+}
+
+/// Real-time event broadcast over the Live Proctor WebSocket hub.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProctorEvent {
+    pub event_type: String, // "joined" | "heartbeat" | "progress" | "violation" | "submitted" | "disconnected" | "snapshot"
+    pub exam_id: String,
+    #[serde(default)]
+    pub attempt_id: Option<String>,
+    #[serde(default)]
+    pub student_name: Option<String>,
+    #[serde(default)]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub participant: Option<LiveParticipant>,
+    #[serde(default)]
+    pub participants: Option<Vec<LiveParticipant>>,
+    pub timestamp_ms: i64,
+}
+
+#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuestionAnswerEcho {
     pub question_id: String,

@@ -6,6 +6,7 @@ mod cache;
 mod config;
 mod db;
 mod docx_parser;
+mod email;
 mod error;
 mod extract;
 mod gemini;
@@ -13,6 +14,7 @@ mod labs;
 mod leaderboard;
 mod matching;
 mod matrix;
+mod media;
 mod models;
 mod models_v2;
 mod models_v25;
@@ -28,11 +30,12 @@ mod worker;
 use crate::cache::AppCache;
 use crate::config::AppConfig;
 use crate::db::DbManager;
+use crate::email::EmailService;
 use crate::error::AppError;
 use crate::gemini::GeminiPool;
-use crate::rate_limit::{rate_limit_middleware, RateLimiter};
+use crate::rate_limit::{rate_limit_middleware, OtpRateLimiter, RateLimiter};
 use crate::singleflight::Singleflight;
-use crate::state::AppState;
+use crate::state::{AppState, ProctorHub};
 use crate::worker::BgWorkerHandle;
 use axum::extract::DefaultBodyLimit;
 use axum::http::{header, HeaderValue, Method};
@@ -82,7 +85,15 @@ async fn main() {
         cfg.gemini_fast_model.clone(),
         cfg.gemini_deep_model.clone(),
     ));
+    let email = Arc::new(EmailService::new(cfg.clone()));
+    if !cfg.has_email_transport() {
+        tracing::warn!(
+            "Neither RESEND_API_KEY nor SMTP_HOST/SMTP_USER/SMTP_PASS is configured; Email OTP routes will return 503 until configured."
+        );
+    }
     let cache = Arc::new(AppCache::new());
+    let proctor_hub = Arc::new(ProctorHub::new());
+    let otp_limiter = Arc::new(OtpRateLimiter::new());
     let singleflight_text = Arc::new(Singleflight::<String>::new());
     let singleflight_lab = Arc::new(Singleflight::<(String, String)>::new());
     let (worker, worker_join) = BgWorkerHandle::spawn(db.clone(), cache.clone(), gemini.clone());
@@ -91,7 +102,10 @@ async fn main() {
         config: cfg.clone(),
         db,
         gemini,
+        email,
         cache,
+        proctor_hub,
+        otp_limiter,
         singleflight_text,
         singleflight_lab,
         worker,
@@ -102,18 +116,24 @@ async fn main() {
     let limiter = RateLimiter::new();
 
     let api_router = Router::new()
-        // Health
+        // Health (Render / load-balancer / monitoring)
+        .route("/healthz", get(routes::health::health_check))
         .route("/api/health", get(routes::health::health_check))
-        // Auth
+        // Auth (Real Email OTP + Profile)
+        .route("/api/auth/request-otp", post(routes::auth::request_otp))
         .route("/api/auth/register", post(routes::auth::register))
+        .route("/api/auth/reset-password", post(routes::auth::reset_password))
         .route("/api/auth/login", post(routes::auth::login))
         .route("/api/auth/me", get(routes::auth::me))
+        .route("/api/auth/profile", patch(routes::auth::update_profile))
         .route("/api/auth/change-password", post(routes::auth::change_password))
         .route("/api/auth/sync-guest", post(routes::auth::sync_guest))
-        .route("/api/auth/demo-accounts", get(routes::auth::demo_accounts))
+        // Feedback (Đội ngũ DNT)
+        .route("/api/feedback", post(routes::feedback::create_feedback))
+        .route("/api/admin/feedback", get(routes::feedback::list_admin_feedback))
+        .route("/api/admin/feedback/{id}", patch(routes::feedback::update_admin_feedback))
         // Admin
         .route("/api/admin/stats", get(routes::admin::get_stats))
-        .route("/api/admin/seed-demo", post(routes::admin::seed_demo_endpoint))
         .route("/api/admin/users", get(routes::admin::list_users).post(routes::admin::create_user))
         .route("/api/admin/users/bulk", post(routes::admin::bulk_create_users))
         .route(
@@ -144,14 +164,24 @@ async fn main() {
             "/api/teacher/classes/{class_id}/students/bulk",
             post(routes::teacher::bulk_create_class_students),
         )
-        // Teacher: classes & question bank
+        // Teacher: classes & question bank (static routes BEFORE {id} params!)
         .route("/api/classes", get(routes::teacher::list_classes).post(routes::teacher::create_class))
         .route("/api/classes/join", post(routes::teacher::join_class))
+        .route("/api/classes/check-code", get(routes::classroom::check_class_code))
+        .route("/api/classes/search-students", get(routes::classroom::search_students))
         .route(
             "/api/classes/{id}",
             get(routes::teacher::get_class)
                 .patch(routes::teacher::update_class)
                 .delete(routes::teacher::delete_class),
+        )
+        .route(
+            "/api/classes/{id}/add-student",
+            post(routes::classroom::add_student_by_identifier),
+        )
+        .route(
+            "/api/classes/{id}/students/import-file",
+            post(routes::classroom::import_students_file),
         )
         .route(
             "/api/classes/{id}/students/{student_id}",
@@ -162,6 +192,10 @@ async fn main() {
             post(routes::teacher::reset_student_password),
         )
         .route(
+            "/api/classes/{id}/students/{student_id}/unban",
+            post(routes::classroom::unban_student),
+        )
+        .route(
             "/api/question-bank",
             get(routes::teacher::list_question_bank).post(routes::teacher::create_question_bank_item),
         )
@@ -170,10 +204,14 @@ async fn main() {
             patch(routes::teacher::update_question_bank_item)
                 .delete(routes::teacher::delete_question_bank_item),
         )
-        // Exams
+        // Exams (static routes BEFORE {id} params!)
         .route("/api/exams", get(routes::exams::list_exams).post(routes::exams::create_exam))
+        .route("/api/exams/check-code", get(routes::exams::check_exam_code))
+        .route("/api/exams/templates/{format}", get(routes::exams::download_exam_template))
         .route("/api/exams/parse-file", post(routes::exams::parse_exam_file))
+        .route("/api/exams/parse-file-v2", post(routes::v2::parse_exam_file_v2))
         .route("/api/exams/generate-ai", post(routes::exams::generate_exam_ai))
+        .route("/api/exams/ai-enrich", post(routes::v2::ai_enrich_exam))
         .route(
             "/api/exams/{id}",
             get(routes::exams::get_exam)
@@ -185,6 +223,8 @@ async fn main() {
         .route("/api/exams/{id}/leaderboard", get(routes::exams::get_leaderboard))
         .route("/api/exams/{id}/analytics", get(routes::exams::get_analytics))
         .route("/api/exams/{id}/export-csv", get(routes::exams::export_csv))
+        .route("/api/exams/{id}/export-print", get(routes::exams::export_exam_print))
+        .route("/api/ws/proctor/{exam_id}", get(routes::exams::proctor_ws_handler))
         .route("/api/public/featured-exams", get(routes::exams::featured_exams))
         .route("/api/public/exams/{share_code}", get(routes::exams::get_public_exam))
         .route("/api/public/exams/{share_code}/start", post(routes::exams::start_public_exam))
@@ -195,7 +235,6 @@ async fn main() {
         .route("/api/exams/{id}/take", get(routes::v2::get_exam_take))
         .route("/api/exams/{id}/start", post(routes::v2::start_exam_by_id))
         .route("/api/exams/{id}/sub-exams", get(routes::v2::list_sub_exams))
-        .route("/api/exams/parse-file-v2", post(routes::v2::parse_exam_file_v2))
         .route("/api/attempts/{attempt_id}/autosave", post(routes::v2::autosave_attempt))
         .route("/api/attempts/{attempt_id}/resume", get(routes::v2::resume_attempt))
         .route("/api/attempts/{attempt_id}/cheat-log", post(routes::v2::log_cheat_event))
@@ -207,8 +246,9 @@ async fn main() {
         )
         .route("/api/media/upload", post(routes::v2::upload_media))
         .route("/api/media/{id}", get(routes::v2::get_media))
-        // Structured Question Banks (Teacher & Student)
+        // Structured Question Banks & Public Community Discovery (static BEFORE {id}!)
         .route("/api/banks", get(routes::v2::list_banks).post(routes::v2::create_bank))
+        .route("/api/banks/check-slug", get(routes::v2::check_bank_slug))
         .route(
             "/api/banks/{id}",
             get(routes::v2::get_bank)
@@ -217,16 +257,51 @@ async fn main() {
         )
         .route("/api/banks/{id}/questions", get(routes::v2::list_bank_questions))
         .route("/api/banks/{id}/import-questions", post(routes::v2::import_questions_to_bank))
-        // Exam Matrices & Sub-Exams
+        .route("/api/public/banks", get(routes::v2::list_public_banks))
+        .route("/api/public/banks/{slug}", get(routes::v2::get_public_bank_by_slug))
+        .route("/api/public/banks/{slug}/clone", post(routes::v2::clone_public_bank_by_slug))
+        // Exam Matrices, Public Community Discovery & Sub-Exams
         .route("/api/matrices", get(routes::v2::list_matrices).post(routes::v2::create_matrix))
-        .route("/api/matrices/{id}", delete(routes::v2::delete_matrix))
+        .route(
+            "/api/matrices/{id}",
+            get(routes::v2::get_matrix_by_id)
+                .patch(routes::v2::update_matrix)
+                .delete(routes::v2::delete_matrix),
+        )
         .route("/api/matrices/{id}/generate-sub-exams", post(routes::v2::generate_sub_exams_endpoint))
-        // Mistake Notebook
-        .route("/api/mistakes", get(routes::v2::list_mistakes))
-        .route("/api/mistakes/{id}/toggle-mastered", post(routes::v2::toggle_mistake_mastered))
+        .route("/api/public/matrices", get(routes::v2::list_public_matrices))
+        .route("/api/public/matrices/{slug}", get(routes::v2::get_public_matrix_by_slug))
+        .route("/api/public/matrices/{slug}/clone", post(routes::v2::clone_public_matrix_by_slug))
+        .route(
+            "/api/public/matrices/{slug}/create-exam",
+            post(routes::v2::create_exam_from_public_matrix),
+        )
+        // Mistake Notebook v2 & Public Mistake Decks (static BEFORE {id}!)
+        .route(
+            "/api/mistakes",
+            get(routes::v2::list_mistakes).post(routes::v2::create_manual_mistake),
+        )
         .route("/api/mistakes/create-review-exam", post(routes::v2::create_mistake_review_exam))
+        .route("/api/mistakes/share-deck", post(routes::v2::share_mistake_deck))
+        .route("/api/mistakes/{id}/toggle-mastered", post(routes::v2::toggle_mistake_mastered))
+        .route("/api/mistakes/{id}/review", post(routes::v2::review_mistake_sm2))
+        .route("/api/public/mistake-decks", get(routes::v2::list_public_mistake_decks))
+        .route(
+            "/api/public/mistake-decks/{slug}",
+            get(routes::v2::get_public_mistake_deck_by_slug),
+        )
+        .route(
+            "/api/public/mistakes/{slug}",
+            get(routes::v2::get_public_mistake_deck_by_slug),
+        )
+        // Submissions & On-Demand AI Explanation (Normal + SSE Stream)
         .route("/api/submissions/mine", get(routes::exams::my_submissions))
+        .route("/api/submissions/me", get(routes::exams::my_submissions))
         .route("/api/ai/explain-question", post(routes::exams::explain_question))
+        .route(
+            "/api/ai/explain-question/stream",
+            post(routes::exams::explain_question_stream),
+        )
         // Shared Virtual Lab Library (Upgrade Module 2)
         .route(
             "/api/library",
@@ -394,6 +469,25 @@ async fn main() {
             "/api/notifications/read-all",
             post(routes::classroom::mark_all_notifications_read),
         )
+        // Interactive Lesson Studio v2.0
+        .route(
+            "/api/lessons",
+            get(routes::classroom::list_lessons).post(routes::classroom::create_lesson),
+        )
+        .route(
+            "/api/lessons/{id}",
+            get(routes::classroom::get_lesson)
+                .patch(routes::classroom::update_lesson)
+                .delete(routes::classroom::delete_lesson),
+        )
+        .route(
+            "/api/lessons/{id}/assign",
+            post(routes::classroom::assign_lesson_to_classes),
+        )
+        .route(
+            "/api/lessons/{id}/publish-library",
+            post(routes::classroom::publish_lesson_to_library),
+        )
         // Bank & Exam Clone / Fork
         .route(
             "/api/banks/{id}/clone",
@@ -402,6 +496,15 @@ async fn main() {
         .route(
             "/api/exams/{id}/clone-public",
             post(routes::classroom::clone_public_exam),
+        )
+        // Knowledge Flywheel, JSON Mindmap, Socratic Hint & Photo-to-Study
+        .route(
+            "/api/learning/socratic-hint",
+            post(routes::learning::socratic_hint),
+        )
+        .route(
+            "/api/learning/photo-to-study",
+            post(routes::learning::photo_to_study),
         )
         .route(
             "/api/learning/diagnostic/{path_id}/submit",
@@ -414,6 +517,14 @@ async fn main() {
         .route(
             "/api/learning/paths/{path_id}",
             get(routes::learning::get_path).delete(routes::learning::delete_path),
+        )
+        .route(
+            "/api/learning/paths/{path_id}/generate-modules/stream",
+            post(routes::learning::generate_modules_stream),
+        )
+        .route(
+            "/api/learning/paths/{path_id}/modules/{module_id}/mindmap",
+            post(routes::learning::generate_module_mindmap),
         )
         .route(
             "/api/learning/paths/{path_id}/modules/{module_id}/generate-lab",
@@ -439,7 +550,7 @@ async fn main() {
 
     let app = api_router
         .fallback_service(spa)
-        .layer(DefaultBodyLimit::max(10 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(25 * 1024 * 1024))
         .layer(CompressionLayer::new().br(true).gzip(true))
         .layer(cors)
         .layer(TraceLayer::new_for_http())

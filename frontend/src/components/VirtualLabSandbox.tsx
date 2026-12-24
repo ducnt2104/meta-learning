@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Maximize2, Minimize2, RotateCw, FlaskConical, Sparkles, ShieldCheck, Zap } from 'lucide-react';
+import { Maximize2, Minimize2, RotateCw, FlaskConical, Sparkles, ShieldCheck, BookOpen } from 'lucide-react';
 
 interface VirtualLabSandboxProps {
   html: string;
@@ -9,8 +9,8 @@ interface VirtualLabSandboxProps {
 }
 
 /**
- * Strip external script src URLs and dangerous base/meta redirects while keeping
- * inline Canvas/SVG simulation scripts working cleanly inside the sandboxed iframe.
+ * Strips external script URLs and unsafe redirects while keeping
+ * inline Canvas/SVG simulation scripts working cleanly.
  */
 function sanitizeLabHtml(raw: string): string {
   if (!raw) return '';
@@ -53,43 +53,40 @@ export function VirtualLabSandbox({ html, title, source, loading = false }: Virt
     <div
       className={
         expanded
-          ? 'fixed inset-4 z-[80] flex flex-col overflow-hidden rounded-2xl border border-zinc-300 bg-white shadow-2xl dark:border-zinc-700 dark:bg-zinc-900'
-          : 'overflow-hidden rounded-xl border border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-900'
+          ? 'fixed inset-4 z-[80] flex flex-col overflow-hidden rounded-2xl border border-line-strong bg-surface shadow-2xl'
+          : 'overflow-hidden rounded-xl border border-line bg-surface'
       }
     >
-      <div className="print-only rounded-xl border border-dashed border-zinc-400 p-4 text-xs text-zinc-700">
-        <strong>Thí nghiệm tương tác:</strong> {title || 'Phòng thí nghiệm ảo MetaLearn AI'} — Vui lòng mở phiên bản trực tuyến để thao tác mô phỏng trực tiếp.
+      <div className="print-only rounded-xl border border-dashed border-line-strong p-4 text-xs text-ink-secondary">
+        <strong>Mô phỏng tương tác:</strong> {title || 'Phòng thí nghiệm số MetaLearn AI'} — Mở trên phiên bản trực tuyến để thao tác trực tiếp.
       </div>
-      <div className="no-print flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 bg-zinc-50 px-3.5 py-2.5 dark:border-zinc-800 dark:bg-zinc-900/80">
+      <div className="no-print flex flex-wrap items-center justify-between gap-2 border-b border-line bg-surface-muted/70 px-3.5 py-2.5">
         <div className="flex min-w-0 items-center gap-2">
           <FlaskConical className="h-4 w-4 shrink-0 text-accent-600 dark:text-accent-400" />
-          <span className="truncate text-sm font-medium text-zinc-900 dark:text-zinc-100">
-            {title || 'Thí nghiệm ảo tương tác'}
+          <span className="truncate text-sm font-medium text-ink">
+            {title || 'Mô phỏng tương tác'}
           </span>
           {source && (
             <span className={isReuse || isVerified ? 'badge-success' : isAi ? 'badge-accent' : 'badge-neutral'}>
               {isReuse ? (
-                <Zap className="h-3 w-3" />
+                <BookOpen className="h-3 w-3" />
               ) : isAi ? (
                 <Sparkles className="h-3 w-3" />
               ) : (
                 <ShieldCheck className="h-3 w-3" />
               )}
               {isReuse
-                ? 'Thư viện (0 Token)'
+                ? 'Từ Thư viện'
                 : isVerified
-                ? 'Verified Lab'
+                ? 'Đã xác thực'
                 : isAi
-                ? 'AI Generated'
-                : 'Template Lab'}
+                ? 'Mô phỏng AI'
+                : 'Mô phỏng chuẩn'}
             </span>
           )}
         </div>
 
         <div className="flex items-center gap-1">
-          <span className="hidden rounded border border-zinc-200 px-2 py-0.5 font-mono text-[10px] text-zinc-500 sm:inline-flex dark:border-zinc-700 dark:text-zinc-400">
-            sandboxed
-          </span>
           <button
             type="button"
             onClick={() => setReloadKey((k) => k + 1)}
@@ -113,14 +110,14 @@ export function VirtualLabSandbox({ html, title, source, loading = false }: Virt
 
       <div className={`no-print relative w-full bg-white ${expanded ? 'flex-1' : 'h-[440px]'}`}>
         {loading && (
-          <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 bg-white/90 text-sm text-zinc-600 dark:bg-zinc-950/90 dark:text-zinc-300">
-            <div className="h-6 w-6 animate-spin rounded-full border-2 border-zinc-300 border-t-accent-600" />
+          <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 bg-surface/90 text-sm text-ink-secondary">
+            <div className="h-6 w-6 animate-spin rounded-full border-2 border-line-strong border-t-accent-600" />
             <span>Đang khởi tạo mô phỏng tương tác...</span>
           </div>
         )}
         <iframe
           key={reloadKey}
-          title={title || 'Phòng thí nghiệm ảo MetaLearn AI'}
+          title={title || 'Mô phỏng tương tác MetaLearn AI'}
           sandbox="allow-scripts"
           srcDoc={sanitizedHtml}
           className="h-full w-full border-0 bg-white"

@@ -4,35 +4,56 @@ import {
   ArrowDown,
   ArrowLeft,
   ArrowUp,
-  Cpu,
+  CheckCircle2,
+  Download,
   Edit3,
+  FileCode2,
+  FileSpreadsheet,
+  FileText,
   FileUp,
   Layers,
+  Link2,
+  Loader2,
   Lock,
   Plus,
+  Printer,
   RefreshCw,
   Save,
   ShieldAlert,
   Sparkles,
   Trophy,
   Upload,
+  Wand2,
+  XCircle,
 } from 'lucide-react';
 import { Layout } from '@/components/Layout';
-import { EngineBadge } from '@/components/EngineBadge';
 import { ExamQuestionEditor } from '@/components/ExamQuestionEditor';
-import { ImportPreviewModal } from '@/components/ImportPreviewModal';
+import { ImportPreviewModal, type UnifiedImportPreview } from '@/components/ImportPreviewModal';
 import { LoadingSpinner } from '@/components/EmptyState';
 import { useAuth } from '@/contexts/AuthContext';
 import { useToast } from '@/contexts/ToastContext';
-import { api } from '@/lib/api';
+import {
+  api,
+  checkExamCode,
+  downloadExamTemplate,
+  exportExamPrint,
+  parseExamFileV2,
+} from '@/lib/api';
+import { triggerDownload } from '@/lib/export';
 import { createId } from '@/lib/id';
 import { parseExamText } from '@/lib/wasm';
-import type { Difficulty, Exam, Question, QuestionType } from '@/types';
+import type {
+  CodeAvailabilityResponse,
+  Difficulty,
+  Exam,
+  ExamParseV2Metadata,
+  Question,
+  QuestionType,
+} from '@/types';
 import type {
   AntiCheatConfig,
   ExamMode,
   ExamSection,
-  ImportPreviewResult,
   LeaderboardConfig,
   LeaderboardCriterion,
   LeaderboardTieBreaker,
@@ -61,6 +82,24 @@ import {
 
 type CreatorTab = 'upload' | 'ai' | 'manual';
 
+const UNAMBIGUOUS_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const ACCEPTED_IMPORT_EXTENSIONS =
+  '.docx,.xlsx,.pdf,.txt,.md,.json,.png,.jpg,.jpeg,.webp,.zip';
+
+function generateAutoExamCode(len = 10): string {
+  const bytes = new Uint8Array(len);
+  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < len; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  let out = '';
+  for (let i = 0; i < len; i++) {
+    out += UNAMBIGUOUS_ALPHABET[bytes[i] % UNAMBIGUOUS_ALPHABET.length];
+  }
+  return out;
+}
+
 export function ExamCreatorPage() {
   const { id } = useParams<{ id: string }>();
   const isEditing = Boolean(id);
@@ -70,24 +109,32 @@ export function ExamCreatorPage() {
 
   const [loading, setLoading] = useState(isEditing);
   const [saving, setSaving] = useState(false);
+  const [exportingPrint, setExportingPrint] = useState<'docx' | 'html' | null>(null);
+  const [downloadingTemplate, setDownloadingTemplate] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<CreatorTab>(isEditing ? 'manual' : 'upload');
 
-  // Core metadata & v2 config
+  // Core metadata & config
   const [title, setTitle] = useState('');
   const [subject, setSubject] = useState('');
   const [grade, setGrade] = useState('');
   const [description, setDescription] = useState('');
+  const [customSlug, setCustomSlug] = useState('');
+  const [codeCheck, setCodeCheck] = useState<CodeAvailabilityResponse | null>(null);
+  const [checkingCode, setCheckingCode] = useState(false);
+
   const [durationMinutes, setDurationMinutes] = useState(45);
   const [shuffleQuestions, setShuffleQuestions] = useState(true);
   const [shuffleOptions, setShuffleOptions] = useState(true);
   const [shuffleTfItems, setShuffleTfItems] = useState(false);
   const [requireLogin, setRequireLogin] = useState(false);
   const [askClassName, setAskClassName] = useState(true);
-  const [maxAttempts, setMaxAttempts] = useState(0); // 0 = Unlimited
+  const [maxAttempts, setMaxAttempts] = useState(0);
   const [visibility, setVisibility] = useState<Visibility>('LINK_ONLY');
   const [examMode, setExamMode] = useState<ExamMode>('EXAM');
   const [reviewPolicy, setReviewPolicy] = useState<ReviewPolicy>('IMMEDIATE_FULL');
-  const [leaderboardConfig, setLeaderboardConfig] = useState<LeaderboardConfig>(DEFAULT_LEADERBOARD_CONFIG);
+  const [leaderboardConfig, setLeaderboardConfig] = useState<LeaderboardConfig>(
+    DEFAULT_LEADERBOARD_CONFIG
+  );
   const [subExamConfig, setSubExamConfig] = useState<SubExamConfig>(DEFAULT_SUB_EXAM_CONFIG);
   const [redrawingFixed, setRedrawingFixed] = useState(false);
   const [accessPassword, setAccessPassword] = useState('');
@@ -98,11 +145,20 @@ export function ExamCreatorPage() {
   const [questions, setQuestions] = useState<Question[]>([]);
   const [banks, setBanks] = useState<QuestionBank[]>([]);
 
+  // Batch point setter per Part
+  const [batchPoints, setBatchPoints] = useState<Record<ExamSection, string>>({
+    PART_I: '0.25',
+    PART_II: '1',
+    PART_III: '0.5',
+    PART_IV: '2',
+  });
+
   // Import state
   const [rawPaste, setRawPaste] = useState('');
-  const [useAiFallback, setUseAiFallback] = useState(false);
+  const [autoEnrichOnImport, setAutoEnrichOnImport] = useState(false);
   const [parsing, setParsing] = useState(false);
-  const [importPreview, setImportPreview] = useState<ImportPreviewResult | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
+  const [importPreview, setImportPreview] = useState<UnifiedImportPreview | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
 
   // AI tab
@@ -114,7 +170,7 @@ export function ExamCreatorPage() {
   useEffect(() => {
     api
       .get<QuestionBank[]>('/api/banks')
-      .then(setBanks)
+      .then((res) => setBanks(Array.isArray(res) ? res : []))
       .catch(() => {});
   }, []);
 
@@ -127,8 +183,9 @@ export function ExamCreatorPage() {
         if (!active) return;
         setTitle(res.title || '');
         setSubject(res.subject || '');
-        setGrade(res.grade || '');
+        setGrade(res.grade_level || res.grade || '');
         setDescription(res.description || '');
+        setCustomSlug(res.custom_slug || res.share_code || '');
         setDurationMinutes(res.duration_minutes ?? 45);
         setShuffleQuestions(res.shuffle_questions ?? true);
         setShuffleOptions(res.shuffle_options ?? true);
@@ -138,7 +195,10 @@ export function ExamCreatorPage() {
         setMaxAttempts(res.max_attempts ?? 0);
         setVisibility(res.visibility || 'LINK_ONLY');
         setExamMode(res.exam_mode || 'EXAM');
-        setReviewPolicy(res.review_policy || (res.show_result_immediately === false ? 'SCORE_ONLY' : 'IMMEDIATE_FULL'));
+        setReviewPolicy(
+          res.review_policy ||
+            (res.show_result_immediately === false ? 'SCORE_ONLY' : 'IMMEDIATE_FULL')
+        );
         if (res.leaderboard_config?.priority_order?.length) {
           setLeaderboardConfig({
             enabled: res.leaderboard_config.enabled ?? res.leaderboard_public ?? true,
@@ -162,7 +222,7 @@ export function ExamCreatorPage() {
         setAvailableTo(res.available_to ? res.available_to.slice(0, 16) : '');
         if (res.anti_cheat_config) setAntiCheat(res.anti_cheat_config);
         if (res.scoring_rule) setScoringRule(res.scoring_rule);
-        setQuestions(res.questions || []);
+        setQuestions(Array.isArray(res.questions) ? res.questions : []);
       } catch (err) {
         toast.error(err instanceof Error ? err.message : 'Không tải được đề thi.');
       } finally {
@@ -174,24 +234,104 @@ export function ExamCreatorPage() {
     };
   }, [id, toast]);
 
-  const handleUploadFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  // Live 300ms debounced custom code availability check
+  useEffect(() => {
+    const trimmed = customSlug.trim();
+    if (!trimmed) {
+      setCodeCheck(null);
+      setCheckingCode(false);
+      return;
+    }
+    let active = true;
+    setCheckingCode(true);
+    const timer = setTimeout(async () => {
+      try {
+        const res = await checkExamCode(trimmed, id);
+        if (active) setCodeCheck(res);
+      } catch {
+        if (active) setCodeCheck(null);
+      } finally {
+        if (active) setCheckingCode(false);
+      }
+    }, 300);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [customSlug, id]);
+
+  const handleDownloadTemplate = async (format: 'docx' | 'xlsx' | 'json') => {
+    setDownloadingTemplate(format);
+    try {
+      const blob = await downloadExamTemplate(format);
+      triggerDownload(blob, `mau-de-thi-metalearn-a50.${format}`);
+      toast.success(`Đã tải tệp mẫu .${format.toUpperCase()} chuẩn Bộ GD&ĐT!`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Không tải được tệp mẫu.');
+    } finally {
+      setDownloadingTemplate(null);
+    }
+  };
+
+  const handleExportPrint = async (format: 'docx' | 'html') => {
+    if (!id) return;
+    setExportingPrint(format);
+    try {
+      const blob = await exportExamPrint(id, format);
+      const slug = customSlug.trim() || id;
+      if (format === 'html') {
+        const url = URL.createObjectURL(blob);
+        window.open(url, '_blank', 'noopener,noreferrer');
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
+      } else {
+        triggerDownload(blob, `de-in-giay-${slug}.docx`);
+      }
+      toast.success(
+        format === 'docx'
+          ? 'Đã xuất tệp Word đề in giấy chuẩn Bộ GD&ĐT!'
+          : 'Đã mở bản xem in giấy trong thẻ mới!'
+      );
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Không xuất được đề in giấy.');
+    } finally {
+      setExportingPrint(null);
+    }
+  };
+
+  const processImportedFile = async (file: File) => {
     setParsing(true);
     try {
-      if (!title.trim()) setTitle(file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' '));
-      const fd = new FormData();
-      fd.append('file', file);
-      if (useAiFallback) fd.append('use_ai', 'true');
-      const res = await api.post<ImportPreviewResult>('/api/exams/parse-file-v2', fd);
-      setImportPreview(res);
-      toast.success(`Đã bóc tách ${res.questions.length} câu hỏi từ "${file.name}" — hãy kiểm tra & lưu!`);
+      if (!title.trim()) {
+        setTitle(file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' '));
+      }
+      const res = await parseExamFileV2(file, autoEnrichOnImport);
+      setImportPreview({
+        metadata: res.metadata,
+        questions: Array.isArray(res.questions) ? res.questions : [],
+        warnings: Array.isArray(res.warnings) ? res.warnings : [],
+        extracted_media_count: res.extracted_media_count || 0,
+        missing_fields: res.missing_fields || [],
+        source: file.name,
+      });
+      toast.success(`Đã bóc tách ${res.questions?.length || 0} câu hỏi từ "${file.name}"!`);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Lỗi đọc tệp đề thi.');
     } finally {
       setParsing(false);
       if (fileRef.current) fileRef.current.value = '';
     }
+  };
+
+  const handleUploadFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (file) await processImportedFile(file);
+  };
+
+  const handleDropFile = async (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setIsDragging(false);
+    const file = e.dataTransfer.files?.[0];
+    if (file) await processImportedFile(file);
   };
 
   const handleParsePasted = async () => {
@@ -201,47 +341,66 @@ export function ExamCreatorPage() {
     }
     setParsing(true);
     try {
-      if (useAiFallback) {
-        const res = await api.post<ImportPreviewResult>('/api/exams/parse-file-v2', {
+      try {
+        const res = await api.post<{
+          metadata?: ExamParseV2Metadata;
+          questions?: Question[];
+          warnings?: string[];
+          extracted_media_count?: number;
+          missing_fields?: string[];
+          confidence?: number;
+        }>('/api/exams/parse-file-v2', {
           text: rawPaste,
-          use_ai: true,
+          use_ai: autoEnrichOnImport,
+          auto_enrich: autoEnrichOnImport,
         });
-        setImportPreview(res);
-      } else {
-        // Use server v2 parser for full Part I–IV A50 support, fall back to local WASM if offline
-        try {
-          const res = await api.post<ImportPreviewResult>('/api/exams/parse-file-v2', {
-            text: rawPaste,
-            use_ai: false,
-          });
-          setImportPreview(res);
-        } catch {
-          const local = await parseExamText(rawPaste);
-          setImportPreview({
-            questions: local.questions.map((q) => ({
-              id: q.id || createId('q'),
-              content: q.content,
-              options: q.options.length >= 2 ? q.options : ['', '', '', ''],
-              correct_index: q.correct_index ?? 0,
-              explanation: q.explanation || '',
-              topic_tag: q.topic_tag || subject,
-              difficulty: q.difficulty || 'medium',
-              question_type: 'MCQ_SINGLE',
-              section: 'PART_I',
-              points_centi: 25,
-            })),
-            confidence: local.confidence,
-            warnings: local.warnings || [],
-            structured_warnings: [],
-            detected_answer_key_count: local.detected_answer_key_count,
-            extracted_media_count: 0,
-            source: 'wasm-local',
-            media_assets: [],
-          });
-        }
+        setImportPreview({
+          metadata: res.metadata,
+          questions: Array.isArray(res.questions) ? res.questions : [],
+          warnings: Array.isArray(res.warnings) ? res.warnings : [],
+          extracted_media_count: res.extracted_media_count || 0,
+          missing_fields: res.missing_fields || [],
+          confidence: res.confidence,
+          source: 'Văn bản dán trực tiếp',
+        });
+      } catch {
+        const local = await parseExamText(rawPaste);
+        setImportPreview({
+          questions: local.questions.map((q) => ({
+            id: q.id || createId('q'),
+            content: q.content,
+            options: q.options.length >= 2 ? q.options : ['', '', '', ''],
+            correct_index: q.correct_index ?? 0,
+            explanation: q.explanation || '',
+            topic_tag: q.topic_tag || subject,
+            difficulty: q.difficulty || 'medium',
+            question_type: 'MCQ_SINGLE',
+            section: 'PART_I',
+            points_centi: 25,
+          })),
+          confidence: local.confidence,
+          warnings: local.warnings || [],
+          extracted_media_count: 0,
+          source: 'Trình phân tích nhanh',
+        });
       }
     } finally {
       setParsing(false);
+    }
+  };
+
+  const applyImportMetadata = (meta?: ExamParseV2Metadata) => {
+    if (!meta) return;
+    if (meta.title && (!title.trim() || !isEditing)) setTitle(meta.title);
+    if (meta.subject) setSubject(meta.subject);
+    if (meta.grade_level) setGrade(meta.grade_level);
+    if (meta.description) setDescription(meta.description);
+    if (meta.custom_slug) setCustomSlug(meta.custom_slug);
+    if (typeof meta.duration_minutes === 'number') setDurationMinutes(Math.max(0, meta.duration_minutes));
+    if (meta.mode) setExamMode(meta.mode);
+    if (meta.review_policy) setReviewPolicy(meta.review_policy);
+    if (meta.sub_exam_config) {
+      setSubExamConfig((prev) => ({ ...prev, ...meta.sub_exam_config! }));
     }
   };
 
@@ -317,10 +476,33 @@ export function ExamCreatorPage() {
             : [],
         accepted_answers: [],
         numeric_tolerance: 0,
-        rubric_criteria: qt === 'ESSAY' ? [{ id: createId('rub'), description: 'Lập luận đúng', max_score_centi: 100 }] : [],
+        rubric_criteria:
+          qt === 'ESSAY'
+            ? [{ id: createId('rub'), description: 'Lập luận đúng', max_score_centi: 100 }]
+            : [],
         allow_essay_images: qt === 'ESSAY',
       },
     ]);
+  };
+
+  const applyBatchPointsForPart = (sec: ExamSection) => {
+    const parsed = Number(batchPoints[sec]);
+    if (!Number.isFinite(parsed) || parsed < 0) {
+      toast.warning('Nhập số điểm hợp lệ (>= 0).');
+      return;
+    }
+    const centi = Math.round(parsed * 100);
+    let updated = 0;
+    setQuestions((prev) =>
+      prev.map((q) => {
+        if ((q.section || 'PART_I') === sec) {
+          updated += 1;
+          return { ...q, points_centi: centi };
+        }
+        return q;
+      })
+    );
+    toast.success(`Đã cập nhật ${updated} câu thuộc ${SECTION_SHORT_LABELS[sec]} thành ${parsed} điểm/câu.`);
   };
 
   const handleSaveToBank = async (bankId: string, edited: Question[]) => {
@@ -393,9 +575,13 @@ export function ExamCreatorPage() {
       toast.warning('Đề thi cần ít nhất 1 câu hỏi.');
       return;
     }
+    if (customSlug.trim() && codeCheck && !codeCheck.available) {
+      toast.warning('Mã đề tùy chỉnh đã tồn tại. Hãy chọn mã khác hoặc một trong các gợi ý.');
+      return;
+    }
     if (subExamConfig.enabled) {
-      if (!Number.isFinite(subExamConfig.total_score) || subExamConfig.total_score <= 0) {
-        toast.warning('Tổng điểm đề con phải lớn hơn 0.');
+      if (!Number.isFinite(subExamConfig.total_score) || subExamConfig.total_score < 0) {
+        toast.warning('Tổng điểm đề con phải lớn hơn hoặc bằng 0.');
         return;
       }
       if (subExamConfig.mode === 'total') {
@@ -408,7 +594,9 @@ export function ExamCreatorPage() {
         for (const sec of ['PART_I', 'PART_II', 'PART_III', 'PART_IV'] as ExamSection[]) {
           const reqCount = getGroupCount(sec);
           if (reqCount > sectionCounts[sec]) {
-            toast.warning(`${SECTION_SHORT_LABELS[sec]} chỉ có ${sectionCounts[sec]} câu, không thể rút ${reqCount} câu.`);
+            toast.warning(
+              `${SECTION_SHORT_LABELS[sec]} chỉ có ${sectionCounts[sec]} câu, không thể rút ${reqCount} câu.`
+            );
             return;
           }
           sum += reqCount;
@@ -419,6 +607,7 @@ export function ExamCreatorPage() {
         }
       }
     }
+
     setSaving(true);
     try {
       const normalizedLb: LeaderboardConfig = {
@@ -429,8 +618,9 @@ export function ExamCreatorPage() {
         title: title.trim(),
         subject: subject.trim(),
         grade: grade.trim(),
+        grade_level: grade.trim(),
         description: description.trim(),
-        duration_minutes: durationMinutes,
+        duration_minutes: Math.max(0, Number(durationMinutes) || 0),
         shuffle_questions: shuffleQuestions,
         shuffle_options: shuffleOptions,
         shuffle_true_false_items: shuffleTfItems,
@@ -452,12 +642,18 @@ export function ExamCreatorPage() {
         questions,
         is_published: true,
       };
-      if (accessPassword.trim() || isEditing) {
-        if (accessPassword.trim()) payload.access_password = accessPassword.trim();
+
+      if (customSlug.trim()) {
+        payload.custom_slug = customSlug.trim();
+        payload.share_code = customSlug.trim();
       }
+      if (accessPassword.trim()) {
+        payload.access_password = accessPassword.trim();
+      }
+
       if (isEditing && id) {
         await api.patch(`/api/exams/${id}`, payload);
-        toast.success('Đã cập nhật đề thi Exam Engine v2!');
+        toast.success('Đã cập nhật đề thi thành công!');
       } else {
         await api.post('/api/exams', payload);
         toast.success('Đã xuất bản đề thi mới chuẩn A50!');
@@ -481,28 +677,103 @@ export function ExamCreatorPage() {
   return (
     <Layout>
       <div className="space-y-6">
+        {/* Top Bar */}
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
             <Link
               to={user?.role === 'STUDENT' ? '/dashboard' : '/teacher'}
-              className="mb-1.5 inline-flex items-center gap-1.5 text-xs font-medium text-zinc-500 hover:text-zinc-900 dark:text-zinc-400"
+              className="mb-1.5 inline-flex items-center gap-1.5 text-xs font-medium text-ink-muted hover:text-ink"
             >
               <ArrowLeft className="h-3.5 w-3.5" /> Quay lại
             </Link>
-            <h1 className="text-2xl font-semibold text-zinc-900 dark:text-zinc-100">
+            <h1 className="text-2xl font-semibold text-ink">
               {isEditing ? 'Chỉnh sửa đề thi (A50)' : 'Tạo đề thi chuẩn THPT 2025+ (A50)'}
             </h1>
           </div>
-          <div className="flex items-center gap-2">
-            <EngineBadge />
+
+          <div className="flex flex-wrap items-center gap-2">
+            {isEditing && id && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => handleExportPrint('docx')}
+                  disabled={exportingPrint !== null}
+                  className="btn-secondary text-xs"
+                >
+                  <Printer className="h-3.5 w-3.5" />
+                  {exportingPrint === 'docx'
+                    ? 'Đang xuất Word...'
+                    : '🖨️ Xuất đề in giấy chuẩn Bộ GD&ĐT (.docx)'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleExportPrint('html')}
+                  disabled={exportingPrint !== null}
+                  className="btn-ghost text-xs"
+                  title="Mở bản in giấy HTML trực tiếp trên trình duyệt"
+                >
+                  <Printer className="h-3.5 w-3.5" /> Xem bản in (HTML)
+                </button>
+              </>
+            )}
             <button type="button" onClick={handleSaveExam} disabled={saving} className="btn-accent">
               <Save className="h-4 w-4" />
-              {saving ? 'Đang lưu...' : isEditing ? 'Lưu thay đổi' : `Xuất bản (${questions.length} câu)`}
+              {saving
+                ? 'Đang lưu...'
+                : isEditing
+                ? 'Lưu thay đổi'
+                : `Xuất bản (${questions.length} câu)`}
             </button>
           </div>
         </div>
 
-        {/* Metadata & Full v2 Settings */}
+        {/* 3 Official Template Downloads Strip */}
+        <div className="card border-accent-200/80 bg-accent-50/40 p-4 dark:border-accent-900/60 dark:bg-accent-950/25">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold text-ink">
+                Tải bộ tệp mẫu nhập đề chính thức chuẩn A50
+              </h2>
+              <p className="text-xs text-ink-muted">
+                Điền sẵn cấu trúc Phần I / II / III, điểm câu hỏi và siêu dữ liệu để tải lên 1 chạm.
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => handleDownloadTemplate('docx')}
+                disabled={downloadingTemplate !== null}
+                className="btn-secondary px-3 py-1.5 text-xs"
+              >
+                <FileText className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+                {downloadingTemplate === 'docx' ? 'Đang tải...' : 'Word (.docx) chuẩn A50 có ảnh mẫu'}
+                <Download className="h-3 w-3 opacity-60" />
+              </button>
+              <button
+                type="button"
+                onClick={() => handleDownloadTemplate('xlsx')}
+                disabled={downloadingTemplate !== null}
+                className="btn-secondary px-3 py-1.5 text-xs"
+              >
+                <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                {downloadingTemplate === 'xlsx' ? 'Đang tải...' : 'Excel (.xlsx) 2 sheet'}
+                <Download className="h-3 w-3 opacity-60" />
+              </button>
+              <button
+                type="button"
+                onClick={() => handleDownloadTemplate('json')}
+                disabled={downloadingTemplate !== null}
+                className="btn-secondary px-3 py-1.5 text-xs"
+              >
+                <FileCode2 className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+                {downloadingTemplate === 'json' ? 'Đang tải...' : 'JSON siêu tốc'}
+                <Download className="h-3 w-3 opacity-60" />
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* Metadata & Settings */}
         <div className="card space-y-5 p-5">
           <div className="grid gap-4 md:grid-cols-4">
             <div className="md:col-span-2">
@@ -516,32 +787,118 @@ export function ExamCreatorPage() {
             </div>
             <div>
               <label className="label">Môn học</label>
-              <input className="input" value={subject} onChange={(e) => setSubject(e.target.value)} placeholder="Toán học" />
-            </div>
-            <div>
-              <label className="label">Thời lượng (phút)</label>
               <input
-                type="number"
-                min={1}
-                max={300}
-                className="input tabular-nums"
-                value={durationMinutes}
-                onChange={(e) => setDurationMinutes(Math.max(1, Number(e.target.value) || 45))}
+                className="input"
+                value={subject}
+                onChange={(e) => setSubject(e.target.value)}
+                placeholder="Toán học"
               />
             </div>
+            <div>
+              <label className="label">Thời lượng (phút · 0 = Không giới hạn)</label>
+              <input
+                type="number"
+                min={0}
+                max={600}
+                className="input tabular-nums"
+                value={durationMinutes}
+                onChange={(e) => {
+                  const val = Number(e.target.value);
+                  setDurationMinutes(Number.isFinite(val) ? Math.max(0, Math.min(600, val)) : 0);
+                }}
+              />
+              {durationMinutes === 0 && (
+                <p className="mt-1 text-[11px] font-medium text-accent-600 dark:text-accent-400">
+                  Không giới hạn thời gian làm bài
+                </p>
+              )}
+            </div>
+          </div>
+
+          {/* Unlimited Custom Code / URI with live 300ms availability check */}
+          <div className="rounded-xl border border-line bg-surface-muted/40 p-4 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="label mb-0 flex items-center gap-1.5">
+                <Link2 className="h-3.5 w-3.5 text-accent-600 dark:text-accent-400" />
+                Mã phòng thi / Đường dẫn tùy chỉnh (không giới hạn độ dài)
+              </label>
+              <button
+                type="button"
+                onClick={() => setCustomSlug(generateAutoExamCode(10))}
+                className="btn-secondary px-2.5 py-1 text-xs"
+              >
+                <Wand2 className="h-3.5 w-3.5" /> Sinh mã tự động (8–12 ký tự)
+              </button>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex min-w-[260px] flex-1 items-center overflow-hidden rounded-lg border border-line bg-surface focus-within:border-accent-500 focus-within:ring-2 focus-within:ring-accent-500/20">
+                <span className="border-r border-line bg-surface-muted px-3 py-2 font-mono text-xs text-ink-muted">
+                  /exam/
+                </span>
+                <input
+                  className="w-full bg-transparent px-3 py-2 font-mono text-sm text-ink outline-none"
+                  value={customSlug}
+                  onChange={(e) => setCustomSlug(e.target.value)}
+                  placeholder="vd: de-thi-giua-ki-1-toan-12-nam-2026 (để trống = sinh mã tự động)"
+                />
+              </div>
+
+              {checkingCode && (
+                <span className="inline-flex items-center gap-1 text-xs text-ink-muted">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" /> Đang kiểm tra...
+                </span>
+              )}
+              {!checkingCode && customSlug.trim() && codeCheck && (
+                <span className={codeCheck.available ? 'badge-success' : 'badge-danger'}>
+                  {codeCheck.available ? (
+                    <>
+                      <CheckCircle2 className="h-3.5 w-3.5" /> Có thể dùng ({codeCheck.normalized})
+                    </>
+                  ) : (
+                    <>
+                      <XCircle className="h-3.5 w-3.5" /> Mã đã được sử dụng
+                    </>
+                  )}
+                </span>
+              )}
+            </div>
+
+            {!checkingCode && codeCheck && !codeCheck.available && codeCheck.suggestions?.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                <span className="text-ink-muted">Gợi ý mã khả dụng:</span>
+                {codeCheck.suggestions.slice(0, 3).map((sug) => (
+                  <button
+                    key={sug}
+                    type="button"
+                    onClick={() => setCustomSlug(sug)}
+                    className="rounded-md border border-accent-300 bg-accent-50 px-2 py-0.5 font-mono text-xs font-semibold text-accent-700 hover:bg-accent-100 dark:border-accent-800 dark:bg-accent-950/60 dark:text-accent-300"
+                  >
+                    {sug}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
 
           <div className="grid gap-3 md:grid-cols-3 text-xs">
             <div>
               <label className="label">Chế độ phòng</label>
-              <select className="input text-xs" value={examMode} onChange={(e) => setExamMode(e.target.value as ExamMode)}>
+              <select
+                className="input text-xs"
+                value={examMode}
+                onChange={(e) => setExamMode(e.target.value as ExamMode)}
+              >
                 <option value="EXAM">Phòng thi (nghiêm ngặt)</option>
-                <option value="PRACTICE">Luyện tập (gợi ý tức thì)</option>
+                <option value="PRACTICE">Luyện tập (gợi ý từng bước)</option>
               </select>
             </div>
             <div>
               <label className="label">Phạm vi hiển thị</label>
-              <select className="input text-xs" value={visibility} onChange={(e) => setVisibility(e.target.value as Visibility)}>
+              <select
+                className="input text-xs"
+                value={visibility}
+                onChange={(e) => setVisibility(e.target.value as Visibility)}
+              >
                 {(Object.keys(VISIBILITY_LABELS) as Visibility[]).map((v) => (
                   <option key={v} value={v}>
                     {VISIBILITY_LABELS[v]}
@@ -551,7 +908,11 @@ export function ExamCreatorPage() {
             </div>
             <div>
               <label className="label">Chính sách xem lại</label>
-              <select className="input text-xs" value={reviewPolicy} onChange={(e) => setReviewPolicy(e.target.value as ReviewPolicy)}>
+              <select
+                className="input text-xs"
+                value={reviewPolicy}
+                onChange={(e) => setReviewPolicy(e.target.value as ReviewPolicy)}
+              >
                 {(Object.keys(REVIEW_POLICY_LABELS) as ReviewPolicy[]).map((r) => (
                   <option key={r} value={r}>
                     {REVIEW_POLICY_LABELS[r]}
@@ -561,83 +922,85 @@ export function ExamCreatorPage() {
             </div>
           </div>
 
-          {/* v2.6 Feature 1: 3-Metric Priority Leaderboard Config */}
-          <div className="rounded-xl border border-zinc-200 bg-zinc-50/70 p-4 text-xs dark:border-zinc-800 dark:bg-zinc-950/60">
-            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+          {/* 3-Metric Priority Leaderboard Config */}
+          <div className="rounded-xl border border-line bg-surface-muted/40 p-4 text-xs">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <Trophy className="h-4 w-4 text-amber-500" />
                 <div>
-                  <p className="font-semibold text-zinc-900 dark:text-zinc-100">
-                    Cấu hình BXH Azota (Gộp 3 chỉ số · Thứ tự ưu tiên 1 → 2 → 3)
+                  <p className="font-semibold text-ink">
+                    Cấu hình Bảng xếp hạng (Gộp 3 chỉ số · Thứ tự ưu tiên 1 → 2 → 3)
                   </p>
-                  <p className="text-[11px] text-zinc-500">
-                    Bảng xếp hạng hiển thị đủ 3 cột (Cao nhất, Đầu tiên, Gần nhất) và sắp xếp theo thứ tự ưu tiên bên dưới.
+                  <p className="text-[11px] text-ink-muted">
+                    Hiển thị đủ 3 cột điểm (Cao nhất, Đầu tiên, Gần nhất) và sắp xếp theo thứ tự ưu tiên.
                   </p>
                 </div>
               </div>
-              <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-zinc-200 bg-white px-2.5 py-1 dark:border-zinc-700 dark:bg-zinc-900">
+              <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-line bg-surface px-2.5 py-1">
                 <input
                   type="checkbox"
                   checked={leaderboardConfig.enabled}
-                  onChange={(e) => setLeaderboardConfig((p) => ({ ...p, enabled: e.target.checked }))}
+                  onChange={(e) =>
+                    setLeaderboardConfig((p) => ({ ...p, enabled: e.target.checked }))
+                  }
                 />
-                <span>Công khai BXH</span>
+                <span>Công khai bảng xếp hạng</span>
               </label>
             </div>
 
-            <div className="grid gap-3 md:grid-cols-[1.6fr_1fr] items-start">
+            <div className="grid items-start gap-3 md:grid-cols-[1.6fr_1fr]">
               <div className="space-y-1.5">
-                {normalizePriorityOrder(leaderboardConfig.priority_order).map((crit: LeaderboardCriterion, idx: number) => (
-                  <div
-                    key={crit}
-                    className={`flex items-center justify-between rounded-lg border px-3 py-2 ${
-                      idx === 0
-                        ? 'border-accent-400 bg-accent-50/80 dark:border-accent-700 dark:bg-accent-950/40'
-                        : 'border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-900'
-                    }`}
-                  >
-                    <div className="flex items-center gap-2">
-                      <span
-                        className={`inline-flex h-5 w-5 items-center justify-center rounded-full font-mono text-[11px] font-bold ${
-                          idx === 0
-                            ? 'bg-accent-600 text-white'
-                            : 'bg-zinc-200 text-zinc-700 dark:bg-zinc-700 dark:text-zinc-200'
-                        }`}
-                      >
-                        {idx + 1}
-                      </span>
-                      <span className="font-semibold">
-                        Ưu tiên #{idx + 1}: {LEADERBOARD_CRITERION_LABELS[crit]}
-                      </span>
-                      {idx === 0 && (
-                        <span className="badge-accent text-[10px] py-0">Cột nổi bật</span>
-                      )}
+                {normalizePriorityOrder(leaderboardConfig.priority_order).map(
+                  (crit: LeaderboardCriterion, idx: number) => (
+                    <div
+                      key={crit}
+                      className={`flex items-center justify-between rounded-lg border px-3 py-2 ${
+                        idx === 0
+                          ? 'border-accent-400 bg-accent-50/80 dark:border-accent-700 dark:bg-accent-950/40'
+                          : 'border-line bg-surface'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`inline-flex h-5 w-5 items-center justify-center rounded-full font-mono text-[11px] font-bold ${
+                            idx === 0
+                              ? 'bg-accent-600 text-white'
+                              : 'bg-surface-muted text-ink-secondary'
+                          }`}
+                        >
+                          {idx + 1}
+                        </span>
+                        <span className="font-semibold text-ink">
+                          Ưu tiên #{idx + 1}: {LEADERBOARD_CRITERION_LABELS[crit]}
+                        </span>
+                        {idx === 0 && <span className="badge-accent py-0 text-[10px]">Cột nổi bật</span>}
+                      </div>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => movePriority(idx, -1)}
+                          disabled={idx === 0}
+                          className="rounded border border-line p-1 hover:bg-surface-muted disabled:opacity-30"
+                          title="Tăng mức ưu tiên"
+                        >
+                          <ArrowUp className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => movePriority(idx, 1)}
+                          disabled={idx === 2}
+                          className="rounded border border-line p-1 hover:bg-surface-muted disabled:opacity-30"
+                          title="Giảm mức ưu tiên"
+                        >
+                          <ArrowDown className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
                     </div>
-                    <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => movePriority(idx, -1)}
-                        disabled={idx === 0}
-                        className="rounded border border-zinc-200 p-1 hover:bg-zinc-100 disabled:opacity-30 dark:border-zinc-700 dark:hover:bg-zinc-800"
-                        title="Tăng mức ưu tiên"
-                      >
-                        <ArrowUp className="h-3.5 w-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => movePriority(idx, 1)}
-                        disabled={idx === 2}
-                        className="rounded border border-zinc-200 p-1 hover:bg-zinc-100 disabled:opacity-30 dark:border-zinc-700 dark:hover:bg-zinc-800"
-                        title="Giảm mức ưu tiên"
-                      >
-                        <ArrowDown className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  </div>
-                ))}
+                  )
+                )}
               </div>
               <div className="space-y-1.5">
-                <label className="label text-[11px]">Khi cả 3 điểm đều bằng nhau (Tie-breaker)</label>
+                <label className="label text-[11px]">Tiêu chí phân hạng khi bằng điểm</label>
                 <select
                   className="input text-xs"
                   value={leaderboardConfig.tie_breaker}
@@ -648,14 +1011,16 @@ export function ExamCreatorPage() {
                     }))
                   }
                 >
-                  {(Object.keys(LEADERBOARD_TIE_BREAKER_LABELS) as LeaderboardTieBreaker[]).map((tb) => (
-                    <option key={tb} value={tb}>
-                      {LEADERBOARD_TIE_BREAKER_LABELS[tb]}
-                    </option>
-                  ))}
+                  {(Object.keys(LEADERBOARD_TIE_BREAKER_LABELS) as LeaderboardTieBreaker[]).map(
+                    (tb) => (
+                      <option key={tb} value={tb}>
+                        {LEADERBOARD_TIE_BREAKER_LABELS[tb]}
+                      </option>
+                    )
+                  )}
                 </select>
-                <p className="text-[11px] text-zinc-500">
-                  Đồng hạng 1-2-2-4 khi bằng cả 3 điểm, thời gian (giây nguyên) và mốc nộp bài (giây nguyên).
+                <p className="text-[11px] text-ink-muted">
+                  Đồng hạng 1-2-2-4 khi bằng cả 3 điểm, thời gian làm và thời điểm nộp bài.
                 </p>
               </div>
             </div>
@@ -713,28 +1078,33 @@ export function ExamCreatorPage() {
               { label: 'Bắt buộc đăng nhập', checked: requireLogin, set: setRequireLogin },
               { label: 'Bắt buộc nhập lớp', checked: askClassName, set: setAskClassName },
             ].map((item) => (
-              <label key={item.label} className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-zinc-200 px-3 py-1.5 dark:border-zinc-800">
-                <input type="checkbox" checked={item.checked} onChange={(e) => item.set(e.target.checked)} />
+              <label
+                key={item.label}
+                className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-line px-3 py-1.5 text-ink-secondary"
+              >
+                <input
+                  type="checkbox"
+                  checked={item.checked}
+                  onChange={(e) => item.set(e.target.checked)}
+                />
                 <span>{item.label}</span>
               </label>
             ))}
           </div>
 
-          {/* v2.6 Feature 2: Azota Sub-Exam & Group Shuffling */}
-          <div className="rounded-xl border border-zinc-200 bg-zinc-50/70 p-4 text-xs dark:border-zinc-800 dark:bg-zinc-950/60 space-y-4">
+          {/* Sub-Exam & Group Shuffling */}
+          <div className="space-y-4 rounded-xl border border-line bg-surface-muted/40 p-4 text-xs">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div className="flex items-start gap-2">
                 <Layers className="mt-0.5 h-4 w-4 text-accent-600 dark:text-accent-400" />
                 <div>
-                  <p className="font-semibold text-zinc-900 dark:text-zinc-100">
-                    Đề con & Trộn nhóm (Chuẩn Azota)
-                  </p>
-                  <p className="text-[11px] text-zinc-500">
-                    Tạo đề con ngẫu nhiên từ đề gốc (VD: đề gốc 100 câu → mỗi học sinh rút ngẫu nhiên 40 câu). Tự động quy đổi điểm chính xác theo centi-point.
+                  <p className="font-semibold text-ink">Cấu hình Đề con & Trộn nhóm câu hỏi</p>
+                  <p className="text-[11px] text-ink-muted">
+                    Tạo đề con ngẫu nhiên từ đề gốc (VD: đề gốc 100 câu → mỗi học sinh làm 40 câu) và tự quy đổi điểm chính xác.
                   </p>
                 </div>
               </div>
-              <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 font-semibold dark:border-zinc-700 dark:bg-zinc-900">
+              <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-line bg-surface px-3 py-1.5 font-semibold text-ink">
                 <input
                   type="checkbox"
                   checked={subExamConfig.enabled}
@@ -748,12 +1118,12 @@ export function ExamCreatorPage() {
                     }));
                   }}
                 />
-                <span>Tạo đề con</span>
+                <span>Bật chế độ đề con</span>
               </label>
             </div>
 
             {subExamConfig.enabled && (
-              <div className="space-y-4 border-t border-zinc-200 pt-3 dark:border-zinc-800">
+              <div className="space-y-4 border-t border-line pt-3">
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
@@ -761,7 +1131,7 @@ export function ExamCreatorPage() {
                     className={`rounded-lg border px-3 py-1.5 font-medium transition-colors ${
                       subExamConfig.mode === 'total'
                         ? 'border-accent-500 bg-accent-600 text-white'
-                        : 'border-zinc-200 bg-white text-zinc-700 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300'
+                        : 'border-line bg-surface text-ink-secondary'
                     }`}
                   >
                     Nhập số lượng câu
@@ -772,7 +1142,7 @@ export function ExamCreatorPage() {
                     className={`rounded-lg border px-3 py-1.5 font-medium transition-colors ${
                       subExamConfig.mode === 'by_group'
                         ? 'border-accent-500 bg-accent-600 text-white'
-                        : 'border-zinc-200 bg-white text-zinc-700 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300'
+                        : 'border-line bg-surface text-ink-secondary'
                     }`}
                   >
                     Lấy theo nhóm / Phần
@@ -781,7 +1151,7 @@ export function ExamCreatorPage() {
 
                 {subExamConfig.mode === 'total' ? (
                   <div className="space-y-1">
-                    <label className="label">Nhập số lượng câu</label>
+                    <label className="label">Số lượng câu mỗi đề con</label>
                     <input
                       type="number"
                       min={1}
@@ -795,8 +1165,8 @@ export function ExamCreatorPage() {
                         }))
                       }
                     />
-                    <p className="text-[11px] text-zinc-500">
-                      Giá trị nhập phải lớn hơn 0 và nhỏ hơn hoặc bằng tổng số câu hiện có ({questions.length} câu).
+                    <p className="text-[11px] text-ink-muted">
+                      Từ 1 đến tổng số câu hiện có ({questions.length} câu).
                     </p>
                   </div>
                 ) : (
@@ -806,10 +1176,10 @@ export function ExamCreatorPage() {
                       const val = getGroupCount(sec);
                       const over = val > avail;
                       return (
-                        <div key={sec} className="rounded-lg border border-zinc-200 bg-white p-2.5 dark:border-zinc-800 dark:bg-zinc-900">
-                          <label className="flex items-center justify-between text-[11px] font-medium mb-1">
+                        <div key={sec} className="rounded-lg border border-line bg-surface p-2.5">
+                          <label className="mb-1 flex items-center justify-between text-[11px] font-medium">
                             <span>{SECTION_SHORT_LABELS[sec]}</span>
-                            <span className="font-mono text-zinc-400">/{avail}</span>
+                            <span className="font-mono text-ink-muted">/{avail}</span>
                           </label>
                           <input
                             type="number"
@@ -820,7 +1190,7 @@ export function ExamCreatorPage() {
                             onChange={(e) => setGroupCount(sec, Number(e.target.value) || 0)}
                           />
                           {over && (
-                            <p className="mt-1 text-[10px] text-rose-600">Vượt quá {avail} câu hiện có</p>
+                            <p className="mt-1 text-[10px] text-rose-600">Vượt quá {avail} câu</p>
                           )}
                         </div>
                       );
@@ -830,27 +1200,25 @@ export function ExamCreatorPage() {
 
                 <div className="grid gap-4 md:grid-cols-2">
                   <div className="space-y-1">
-                    <label className="label">Nhập tổng điểm đề con</label>
+                    <label className="label">Tổng điểm đề con (có thể nhập 0 cho khảo sát)</label>
                     <input
                       type="number"
                       step="0.5"
-                      min="0.5"
+                      min="0"
                       max="1000"
                       className="input max-w-xs font-mono text-xs"
                       value={subExamConfig.total_score}
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
                         setSubExamConfig((p) => ({
                           ...p,
-                          total_score: Number(e.target.value) || 10,
-                        }))
-                      }
+                          total_score: Number.isFinite(v) ? Math.max(0, v) : 0,
+                        }));
+                      }}
                     />
-                    <p className="text-[11px] text-zinc-500">
-                      Lưu ý: Thay đổi điểm đề con chỉ áp dụng cho lượt thi mới, không ảnh hưởng bài đã nộp hoặc mã đề cũ.
-                    </p>
                   </div>
 
-                  <div className="space-y-2 rounded-lg border border-zinc-200 bg-white p-3 dark:border-zinc-800 dark:bg-zinc-900">
+                  <div className="space-y-2 rounded-lg border border-line bg-surface p-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <label className="inline-flex cursor-pointer items-center gap-2 font-semibold">
                         <input
@@ -860,7 +1228,7 @@ export function ExamCreatorPage() {
                             setSubExamConfig((p) => ({ ...p, fixed_questions: e.target.checked }))
                           }
                         />
-                        <span>Cố định câu hỏi trong đề con</span>
+                        <span>Cố định tập câu hỏi đề con</span>
                       </label>
                       {subExamConfig.fixed_questions && (
                         <button
@@ -874,11 +1242,11 @@ export function ExamCreatorPage() {
                         </button>
                       )}
                     </div>
-                    <p className="text-[11px] text-zinc-500">
+                    <p className="text-[11px] text-ink-muted">
                       {subExamConfig.fixed_questions
                         ? subExamConfig.fixed_question_ids.length > 0
-                          ? `Đang cố định ${subExamConfig.fixed_question_ids.length} câu — mọi học sinh làm chung tập câu này (chỉ đảo thứ tự).`
-                          : 'Tập câu cố định sẽ được rút tự động khi lưu đề thi.'
+                          ? `Đang cố định ${subExamConfig.fixed_question_ids.length} câu — mọi thí sinh làm chung tập này.`
+                          : 'Tập câu cố định sẽ được rút tự động khi lưu đề.'
                         : 'Mỗi thí sinh nhận một tập câu hỏi ngẫu nhiên khác nhau.'}
                     </p>
                   </div>
@@ -886,9 +1254,9 @@ export function ExamCreatorPage() {
               </div>
             )}
 
-            <div className="grid gap-3 md:grid-cols-2 border-t border-zinc-200 pt-3 dark:border-zinc-800">
+            <div className="grid gap-3 border-t border-line pt-3 md:grid-cols-2">
               <div className="space-y-1.5">
-                <p className="font-semibold text-zinc-700 dark:text-zinc-300">Đảo vị trí nhóm</p>
+                <p className="font-semibold text-ink-secondary">Đảo vị trí nhóm</p>
                 <div className="flex flex-wrap gap-3">
                   {(['none', 'all', 'by_set'] as ShuffleGroupsMode[]).map((mode) => (
                     <label key={mode} className="inline-flex cursor-pointer items-center gap-1.5">
@@ -902,15 +1270,8 @@ export function ExamCreatorPage() {
                     </label>
                   ))}
                 </div>
-                <p className="text-[11px] text-zinc-500">
-                  {subExamConfig.shuffle_groups === 'none'
-                    ? 'Giữ nguyên thứ tự Phần I → II → III → IV như đề gốc.'
-                    : subExamConfig.shuffle_groups === 'all'
-                    ? 'Đảo ngẫu nhiên vị trí tất cả các nhóm câu hỏi có trong đề.'
-                    : 'Đảo các Phần trắc nghiệm (I/II/III), giữ Phần IV (Tự luận) ở cuối đề.'}
-                </p>
               </div>
-              <div className="flex flex-col gap-2 justify-center">
+              <div className="flex flex-col justify-center gap-2">
                 <label className="inline-flex cursor-pointer items-center gap-2">
                   <input
                     type="checkbox"
@@ -919,7 +1280,7 @@ export function ExamCreatorPage() {
                       setSubExamConfig((p) => ({ ...p, hide_group_titles: e.target.checked }))
                     }
                   />
-                  <span>Ẩn tiêu đề nhóm (khi học sinh làm bài)</span>
+                  <span>Ẩn tiêu đề nhóm khi học sinh làm bài</span>
                 </label>
                 <label className="inline-flex cursor-pointer items-center gap-2">
                   <input
@@ -932,45 +1293,71 @@ export function ExamCreatorPage() {
                       }))
                     }
                   />
-                  <span>Các phần bắt đầu từ câu 1</span>
+                  <span>Đánh số lại từ Câu 1 ở mỗi phần</span>
                 </label>
               </div>
             </div>
           </div>
 
-          <details className="rounded-xl border border-zinc-200 px-4 py-3 text-xs dark:border-zinc-800">
-            <summary className="flex cursor-pointer items-center gap-2 font-semibold text-zinc-700 dark:text-zinc-300">
+          <details className="rounded-xl border border-line px-4 py-3 text-xs">
+            <summary className="flex cursor-pointer items-center gap-2 font-semibold text-ink-secondary">
               <ShieldAlert className="h-4 w-4 text-amber-500" />
-              Cấu hình Giám sát thi (Anti-Cheat) & Bảng điểm Phần II Đúng/Sai
+              Cấu hình Giám sát thi & Bảng điểm Phần II Đúng/Sai
             </summary>
             <div className="mt-3 grid gap-4 md:grid-cols-2">
               <div className="space-y-2">
-                <p className="font-semibold">Giám sát thi</p>
+                <p className="font-semibold text-ink">Giám sát thi</p>
                 <div className="flex flex-wrap gap-2">
                   <label className="inline-flex items-center gap-1.5">
-                    <input type="checkbox" checked={antiCheat.enabled} onChange={(e) => setAntiCheat({ ...antiCheat, enabled: e.target.checked })} />
-                    Bật Anti-Cheat
+                    <input
+                      type="checkbox"
+                      checked={antiCheat.enabled}
+                      onChange={(e) => setAntiCheat({ ...antiCheat, enabled: e.target.checked })}
+                    />
+                    Bật giám sát
                   </label>
                   <label className="inline-flex items-center gap-1.5">
-                    <input type="checkbox" checked={antiCheat.track_tab_switch} onChange={(e) => setAntiCheat({ ...antiCheat, track_tab_switch: e.target.checked })} />
+                    <input
+                      type="checkbox"
+                      checked={antiCheat.track_tab_switch}
+                      onChange={(e) =>
+                        setAntiCheat({ ...antiCheat, track_tab_switch: e.target.checked })
+                      }
+                    />
                     Chuyển tab
                   </label>
                   <label className="inline-flex items-center gap-1.5">
-                    <input type="checkbox" checked={antiCheat.track_blur} onChange={(e) => setAntiCheat({ ...antiCheat, track_blur: e.target.checked })} />
-                    Mất focus cửa sổ
+                    <input
+                      type="checkbox"
+                      checked={antiCheat.track_blur}
+                      onChange={(e) => setAntiCheat({ ...antiCheat, track_blur: e.target.checked })}
+                    />
+                    Rời cửa sổ
                   </label>
                   <label className="inline-flex items-center gap-1.5">
-                    <input type="checkbox" checked={antiCheat.require_fullscreen} onChange={(e) => setAntiCheat({ ...antiCheat, require_fullscreen: e.target.checked })} />
+                    <input
+                      type="checkbox"
+                      checked={antiCheat.require_fullscreen}
+                      onChange={(e) =>
+                        setAntiCheat({ ...antiCheat, require_fullscreen: e.target.checked })
+                      }
+                    />
                     Toàn màn hình
                   </label>
                   <label className="inline-flex items-center gap-1.5">
-                    <input type="checkbox" checked={antiCheat.block_copy_context} onChange={(e) => setAntiCheat({ ...antiCheat, block_copy_context: e.target.checked })} />
-                    Chặn copy / chuột phải
+                    <input
+                      type="checkbox"
+                      checked={antiCheat.block_copy_context}
+                      onChange={(e) =>
+                        setAntiCheat({ ...antiCheat, block_copy_context: e.target.checked })
+                      }
+                    />
+                    Chặn sao chép
                   </label>
                 </div>
                 <div className="flex flex-wrap items-center gap-3 pt-1">
                   <label className="inline-flex items-center gap-1.5">
-                    Giới hạn vi phạm:
+                    Giới hạn cảnh báo:
                     <input
                       type="number"
                       min={0}
@@ -987,18 +1374,23 @@ export function ExamCreatorPage() {
                     <input
                       type="checkbox"
                       checked={antiCheat.auto_submit_on_max}
-                      onChange={(e) => setAntiCheat({ ...antiCheat, auto_submit_on_max: e.target.checked })}
+                      onChange={(e) =>
+                        setAntiCheat({ ...antiCheat, auto_submit_on_max: e.target.checked })
+                      }
                     />
                     Tự nộp bài khi vượt ngưỡng
                   </label>
                 </div>
               </div>
+
               <div className="space-y-2">
-                <p className="font-semibold">Thang điểm lũy tiến Phần II Đúng/Sai (chuẩn Bộ GD&ĐT: 0 / 0.1 / 0.25 / 0.5 / 1.0)</p>
+                <p className="font-semibold text-ink">
+                  Thang điểm lũy tiến Phần II Đúng/Sai (chuẩn Bộ GD&ĐT: 0 / 0.1 / 0.25 / 0.5 / 1.0)
+                </p>
                 <div className="grid grid-cols-5 gap-1.5">
                   {[0, 1, 2, 3, 4].map((cnt) => (
                     <label key={cnt} className="space-y-1 text-center">
-                      <span className="text-[10px] text-zinc-500">Đúng {cnt}/4</span>
+                      <span className="text-[10px] text-ink-muted">Đúng {cnt}/4</span>
                       <input
                         type="number"
                         step="0.05"
@@ -1006,7 +1398,13 @@ export function ExamCreatorPage() {
                         className="input px-1 py-1 text-center font-mono text-xs"
                         value={scoringRule.true_false_points_centi[cnt] / 100}
                         onChange={(e) => {
-                          const next = [...scoringRule.true_false_points_centi] as [number, number, number, number, number];
+                          const next = [...scoringRule.true_false_points_centi] as [
+                            number,
+                            number,
+                            number,
+                            number,
+                            number,
+                          ];
                           next[cnt] = Math.max(0, Math.round((Number(e.target.value) || 0) * 100));
                           setScoringRule({ true_false_points_centi: next });
                         }}
@@ -1020,11 +1418,11 @@ export function ExamCreatorPage() {
         </div>
 
         {/* 3-Way Creator Tabs */}
-        <div className="flex flex-wrap gap-1 border-b border-zinc-200 dark:border-zinc-800">
+        <div className="flex flex-wrap gap-1 border-b border-line">
           {[
-            { id: 'upload' as CreatorTab, label: 'Import thông minh (.docx/.doc/.pdf/text)', icon: FileUp },
+            { id: 'upload' as CreatorTab, label: 'Nhập tệp thông minh (Word/Excel/PDF/Ảnh/ZIP)', icon: FileUp },
             { id: 'ai' as CreatorTab, label: 'Sinh đề bằng AI', icon: Sparkles },
-            { id: 'manual' as CreatorTab, label: `Biên tập (${questions.length})`, icon: Edit3 },
+            { id: 'manual' as CreatorTab, label: `Biên tập câu hỏi (${questions.length})`, icon: Edit3 },
           ].map((t) => {
             const Icon = t.icon;
             return (
@@ -1035,7 +1433,7 @@ export function ExamCreatorPage() {
                 className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-sm font-medium transition-colors ${
                   activeTab === t.id
                     ? 'border-accent-600 text-accent-600 dark:border-accent-400 dark:text-accent-400'
-                    : 'border-transparent text-zinc-500 hover:text-zinc-900 dark:text-zinc-400'
+                    : 'border-transparent text-ink-muted hover:text-ink'
                 }`}
               >
                 <Icon className="h-4 w-4" />
@@ -1047,35 +1445,63 @@ export function ExamCreatorPage() {
 
         {activeTab === 'upload' && (
           <div className="card space-y-4 p-5">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h2 className="text-base font-semibold">Smart Document Parser v2 (XML + OMML → LaTeX + Ảnh)</h2>
-                <p className="text-xs text-zinc-500">
-                  Nhận diện đáp án tô màu đỏ (dải đỏ), in đậm, gạch chân, highlight, `*A.`, `[x]`, bảng đáp án cuối file (Phần I/II/III), và mở màn hình duyệt trước khi lưu!
-                </p>
+            {/* Drag & Drop Zone */}
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                setIsDragging(true);
+              }}
+              onDragLeave={() => setIsDragging(false)}
+              onDrop={handleDropFile}
+              onClick={() => fileRef.current?.click()}
+              className={`flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed px-6 py-8 text-center transition-colors ${
+                isDragging
+                  ? 'border-accent-500 bg-accent-50/70 dark:bg-accent-950/35'
+                  : 'border-line-strong bg-surface-muted/40 hover:border-accent-400'
+              }`}
+            >
+              <input
+                ref={fileRef}
+                type="file"
+                accept={ACCEPTED_IMPORT_EXTENSIONS}
+                onChange={handleUploadFile}
+                className="hidden"
+              />
+              <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-accent-50 text-accent-600 dark:bg-accent-950/60 dark:text-accent-400">
+                {parsing ? <Loader2 className="h-6 w-6 animate-spin" /> : <Upload className="h-6 w-6" />}
               </div>
-              <input ref={fileRef} type="file" accept=".docx,.doc,.pdf,.txt" onChange={handleUploadFile} className="hidden" />
-              <button type="button" onClick={() => fileRef.current?.click()} disabled={parsing} className="btn-primary text-xs">
-                <Upload className="h-3.5 w-3.5" />
-                {parsing ? 'Đang bóc tách...' : 'Chọn DOCX / DOC / PDF / TXT'}
-              </button>
+              <p className="text-sm font-semibold text-ink">
+                {parsing ? 'Đang đọc và bóc tách nội dung đề thi...' : 'Kéo thả tệp vào đây hoặc nhấn để chọn'}
+              </p>
+              <p className="mt-1 text-xs text-ink-muted">
+                Hỗ trợ Word (.docx), Excel (.xlsx), PDF, Text/Markdown, JSON, Ảnh đề chụp (.png/.jpg/.webp) và gói .zip kèm ảnh.
+              </p>
             </div>
 
             <textarea
-              className="input min-h-[160px] font-mono text-xs leading-relaxed"
+              className="input min-h-[150px] font-mono text-xs leading-relaxed"
               value={rawPaste}
               onChange={(e) => setRawPaste(e.target.value)}
-              placeholder={`PHẦN I. TRẮC NGHIỆM NHIỀU LỰA CHỌN\nCâu 1: ...\n*A. ...\nB. ...\nPHẦN II. ĐÚNG/SAI\nCâu 1: ...\na) ... [Đ]\nb) ... [S]\nPHẦN III. TRẢ LỜI NGẮN\nCâu 1: ...\nĐáp án: 12,5`}
+              placeholder={`Hoặc dán trực tiếp nội dung đề thi vào đây:\nPHẦN I. TRẮC NGHIỆM NHIỀU LỰA CHỌN\nCâu 1: ...\n*A. ...\nB. ...\nPHẦN II. ĐÚNG/SAI\nCâu 1: ...\n*a) ...\nb) ...\nPHẦN III. TRẢ LỜI NGẮN\nCâu 1: ...\n@DAP_AN: 12,5`}
             />
 
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <label className="inline-flex cursor-pointer items-center gap-2 text-xs">
-                <input type="checkbox" checked={useAiFallback} onChange={(e) => setUseAiFallback(e.target.checked)} />
-                Bật AI Fallback Parser (chạy theo chunk khi đề PDF / bố cục tự do)
+              <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-ink-secondary">
+                <input
+                  type="checkbox"
+                  checked={autoEnrichOnImport}
+                  onChange={(e) => setAutoEnrichOnImport(e.target.checked)}
+                />
+                Tự động dùng AI bổ sung mô tả, gợi ý và lời giải còn thiếu ngay khi đọc tệp
               </label>
-              <button type="button" onClick={handleParsePasted} disabled={parsing} className="btn-accent text-xs">
-                <Cpu className="h-3.5 w-3.5" />
-                Bóc tách & Mở màn hình duyệt
+              <button
+                type="button"
+                onClick={handleParsePasted}
+                disabled={parsing}
+                className="btn-accent text-xs"
+              >
+                <FileUp className="h-3.5 w-3.5" />
+                Phân tích & Mở màn hình duyệt
               </button>
             </div>
           </div>
@@ -1092,17 +1518,33 @@ export function ExamCreatorPage() {
             <div className="flex flex-wrap items-end gap-4">
               <div>
                 <label className="label">Số câu</label>
-                <input type="number" min={3} max={30} className="input w-24" value={aiCount} onChange={(e) => setAiCount(Number(e.target.value) || 10)} />
+                <input
+                  type="number"
+                  min={3}
+                  max={30}
+                  className="input w-24"
+                  value={aiCount}
+                  onChange={(e) => setAiCount(Number(e.target.value) || 10)}
+                />
               </div>
               <div>
                 <label className="label">Độ khó</label>
-                <select className="input w-40" value={aiDifficulty} onChange={(e) => setAiDifficulty(e.target.value as Difficulty)}>
+                <select
+                  className="input w-40"
+                  value={aiDifficulty}
+                  onChange={(e) => setAiDifficulty(e.target.value as Difficulty)}
+                >
                   <option value="easy">Nhận biết / Dễ</option>
                   <option value="medium">Thông hiểu</option>
                   <option value="hard">Vận dụng</option>
                 </select>
               </div>
-              <button type="button" onClick={handleGenerateAi} disabled={generatingAi} className="btn-accent">
+              <button
+                type="button"
+                onClick={handleGenerateAi}
+                disabled={generatingAi}
+                className="btn-accent"
+              >
                 <Sparkles className="h-4 w-4" />
                 {generatingAi ? 'Đang sinh câu hỏi...' : 'Tạo bộ câu hỏi AI'}
               </button>
@@ -1110,29 +1552,83 @@ export function ExamCreatorPage() {
           </div>
         )}
 
-        {/* Questions List */}
+        {/* Batch Points Per Part + Questions List */}
         <section className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-lg font-semibold">Danh sách câu hỏi ({questions.length})</h2>
+            <h2 className="text-lg font-semibold text-ink">
+              Danh sách câu hỏi ({questions.length})
+            </h2>
             <div className="flex flex-wrap gap-1.5">
-              <button type="button" onClick={() => addQuestionByType('MCQ_SINGLE')} className="btn-secondary text-xs">
+              <button
+                type="button"
+                onClick={() => addQuestionByType('MCQ_SINGLE')}
+                className="btn-secondary text-xs"
+              >
                 <Plus className="h-3.5 w-3.5" /> Phần I (MCQ)
               </button>
-              <button type="button" onClick={() => addQuestionByType('TRUE_FALSE_GROUP')} className="btn-secondary text-xs">
+              <button
+                type="button"
+                onClick={() => addQuestionByType('TRUE_FALSE_GROUP')}
+                className="btn-secondary text-xs"
+              >
                 <Plus className="h-3.5 w-3.5" /> Phần II (Đ/S)
               </button>
-              <button type="button" onClick={() => addQuestionByType('SHORT_ANSWER')} className="btn-secondary text-xs">
-                <Plus className="h-3.5 w-3.5" /> Phần III (Ngắn)
+              <button
+                type="button"
+                onClick={() => addQuestionByType('SHORT_ANSWER')}
+                className="btn-secondary text-xs"
+              >
+                <Plus className="h-3.5 w-3.5" /> Phần III (A50)
               </button>
-              <button type="button" onClick={() => addQuestionByType('ESSAY')} className="btn-secondary text-xs">
+              <button
+                type="button"
+                onClick={() => addQuestionByType('ESSAY')}
+                className="btn-secondary text-xs"
+              >
                 <Plus className="h-3.5 w-3.5" /> Phần IV (Tự luận)
               </button>
             </div>
           </div>
 
+          {questions.length > 0 && (
+            <div className="card-muted flex flex-wrap items-center gap-3 p-3.5 text-xs">
+              <span className="font-semibold text-ink">Đặt điểm nhanh theo Phần:</span>
+              {(['PART_I', 'PART_II', 'PART_III'] as ExamSection[]).map((sec) => {
+                if (sectionCounts[sec] === 0) return null;
+                return (
+                  <div
+                    key={sec}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 py-1"
+                  >
+                    <span className="font-medium text-ink-secondary">
+                      {SECTION_SHORT_LABELS[sec]} ({sectionCounts[sec]}c):
+                    </span>
+                    <input
+                      type="number"
+                      step="0.05"
+                      min="0"
+                      className="w-14 rounded border border-line bg-surface-muted px-1.5 py-0.5 font-mono text-xs text-ink"
+                      value={batchPoints[sec]}
+                      onChange={(e) =>
+                        setBatchPoints((p) => ({ ...p, [sec]: e.target.value }))
+                      }
+                    />
+                    <button
+                      type="button"
+                      onClick={() => applyBatchPointsForPart(sec)}
+                      className="font-semibold text-accent-600 hover:underline dark:text-accent-400"
+                    >
+                      Áp dụng
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
           {questions.length === 0 ? (
-            <div className="card-muted p-8 text-center text-sm text-zinc-500">
-              Chưa có câu hỏi nào. Hãy Import DOCX/PDF/Text, sinh đề AI hoặc thêm câu hỏi theo từng Phần ở trên.
+            <div className="card-muted p-8 text-center text-sm text-ink-muted">
+              Chưa có câu hỏi nào. Hãy nhập tệp Word/Excel/PDF, sinh đề AI hoặc thêm câu hỏi theo từng Phần ở trên.
             </div>
           ) : (
             <div className="space-y-4">
@@ -1141,7 +1637,9 @@ export function ExamCreatorPage() {
                   key={q.id}
                   question={q}
                   index={idx}
-                  onChange={(updated) => setQuestions((prev) => prev.map((item, i) => (i === idx ? updated : item)))}
+                  onChange={(updated) =>
+                    setQuestions((prev) => prev.map((item, i) => (i === idx ? updated : item)))
+                  }
                   onDelete={() => setQuestions((prev) => prev.filter((_, i) => i !== idx))}
                 />
               ))}
@@ -1155,7 +1653,8 @@ export function ExamCreatorPage() {
           preview={importPreview}
           banks={banks}
           onClose={() => setImportPreview(null)}
-          onSaveToExam={(edited) => {
+          onSaveToExam={(edited, meta) => {
+            applyImportMetadata(meta);
             setQuestions((prev) => [...prev, ...edited]);
             setActiveTab('manual');
             toast.success(`Đã đưa ${edited.length} câu hỏi vào đề thi!`);

@@ -1,3 +1,5 @@
+# MetaLearn AI v2.0 Production Ultra — Render Deployment Blueprint
+# © 2026 MetaLearn AI — Phát triển bởi Đội ngũ DNT. Bảo lưu mọi quyền.
 services:
   - type: web
     name: metalearn-ai
@@ -5,33 +7,55 @@ services:
     plan: free
     dockerfilePath: ./Dockerfile
     dockerContext: .
-    healthCheckPath: /api/health
+    healthCheckPath: /healthz
     autoDeploy: true
     envVars:
       - key: PORT
         value: "8080"
+      - key: APP_PUBLIC_URL
+        value: https://metalearn.vn
       - key: STATIC_DIR
         value: /app/static
+      - key: MEDIA_STORAGE_DIR
+        value: /app/media
       - key: RUST_LOG
         value: info
+      - key: CORS_ORIGIN
+        value: "*"
+      # MongoDB Atlas
       - key: MONGODB_URI
         sync: false
       - key: MONGODB_MIN_POOL_SIZE
         value: "2"
       - key: MONGODB_MAX_POOL_SIZE
         value: "20"
-      # Đặt "false" khi deploy production nghiêm ngặt để ẩn API / nút đăng nhập Demo
-      - key: ENABLE_DEMO_LOGIN
-        value: "true"
+      # Gemini Multi-Key Pool
       - key: GEMINI_API_KEYS
         sync: false
       - key: GEMINI_MODEL
         value: gemini-2.5-flash
+      # Security & Bootstrap Super Admin (chỉ kích hoạt khi đặt đủ username & password)
       - key: JWT_SECRET
         generateValue: true
       - key: ADMIN_INIT_USERNAME
-        value: admin
+        sync: false
       - key: ADMIN_INIT_PASSWORD
         sync: false
-      - key: CORS_ORIGIN
-        value: "*"
+      # Real Email OTP Delivery (Resend HTTPS ưu tiên, SMTP dự phòng)
+      - key: RESEND_API_KEY
+        sync: false
+      - key: RESEND_FROM_EMAIL
+        value: "MetaLearn AI <no-reply@metalearn.vn>"
+      - key: SMTP_HOST
+        sync: false
+      - key: SMTP_PORT
+        value: "587"
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASS
+        sync: false
+      - key: SMTP_FROM
+        sync: false
+      # Optional Cloudinary / S3 Media Storage
+      - key: CLOUDINARY_URL
+        sync: false

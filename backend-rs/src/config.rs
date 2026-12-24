@@ -6,21 +6,48 @@ use std::path::PathBuf;
 #[derive(Clone, Debug)]
 pub struct AppConfig {
     pub port: u16,
+    pub app_public_url: String,
     pub mongodb_uri: Option<String>,
     pub mongodb_db_name: String,
     pub mongodb_min_pool_size: u32,
     pub mongodb_max_pool_size: u32,
-    pub enable_demo_login: bool,
     pub gemini_api_keys: Vec<String>,
     pub gemini_model: String,
     pub gemini_fast_model: String,
     pub gemini_deep_model: String,
     pub jwt_secret: String,
     pub jwt_ephemeral: bool,
-    pub admin_init_username: String,
-    pub admin_init_password: String,
+    pub admin_init_username: Option<String>,
+    pub admin_init_password: Option<String>,
+    pub admin_init_email: Option<String>,
+    pub resend_api_key: Option<String>,
+    pub resend_from_email: String,
+    pub smtp_host: Option<String>,
+    pub smtp_port: u16,
+    pub smtp_user: Option<String>,
+    pub smtp_pass: Option<String>,
+    pub smtp_from: Option<String>,
+    #[allow(dead_code)]
+    pub media_storage_dir: Option<PathBuf>,
+    #[allow(dead_code)]
+    pub s3_endpoint: Option<String>,
+    #[allow(dead_code)]
+    pub s3_bucket: Option<String>,
+    #[allow(dead_code)]
+    pub s3_access_key: Option<String>,
+    #[allow(dead_code)]
+    pub s3_secret_key: Option<String>,
+    #[allow(dead_code)]
+    pub cloudinary_url: Option<String>,
     pub static_dir: PathBuf,
     pub cors_origin: String,
+}
+
+fn opt_env(key: &str) -> Option<String> {
+    env::var(key)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 impl AppConfig {
@@ -30,15 +57,13 @@ impl AppConfig {
             .and_then(|v| v.trim().parse::<u16>().ok())
             .unwrap_or(8080);
 
-        let mongodb_uri = env::var("MONGODB_URI")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty());
+        let app_public_url = opt_env("APP_PUBLIC_URL")
+            .map(|u| u.trim_end_matches('/').to_string())
+            .unwrap_or_else(|| format!("http://localhost:{port}"));
 
-        let mongodb_db_name = env::var("MONGODB_DB_NAME")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
+        let mongodb_uri = opt_env("MONGODB_URI");
+
+        let mongodb_db_name = opt_env("MONGODB_DB_NAME")
             .or_else(|| mongodb_uri.as_deref().and_then(extract_db_name_from_uri))
             .unwrap_or_else(|| "metalearn_ai".to_string());
 
@@ -54,16 +79,6 @@ impl AppConfig {
             .unwrap_or(20)
             .clamp(mongodb_min_pool_size, 200);
 
-        let enable_demo_login = env::var("ENABLE_DEMO_LOGIN")
-            .ok()
-            .map(|v| {
-                !matches!(
-                    v.trim().to_ascii_lowercase().as_str(),
-                    "false" | "0" | "no" | "off"
-                )
-            })
-            .unwrap_or(true);
-
         let gemini_api_keys = env::var("GEMINI_API_KEYS")
             .unwrap_or_default()
             .split(';')
@@ -71,29 +86,13 @@ impl AppConfig {
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>();
 
-        let gemini_model = env::var("GEMINI_MODEL")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| "gemini-2.5-flash".to_string());
+        let gemini_model = opt_env("GEMINI_MODEL").unwrap_or_else(|| "gemini-2.5-flash".to_string());
+        let gemini_fast_model =
+            opt_env("GEMINI_FAST_MODEL").unwrap_or_else(|| gemini_model.clone());
+        let gemini_deep_model =
+            opt_env("GEMINI_DEEP_MODEL").unwrap_or_else(|| gemini_model.clone());
 
-        let gemini_fast_model = env::var("GEMINI_FAST_MODEL")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| gemini_model.clone());
-
-        let gemini_deep_model = env::var("GEMINI_DEEP_MODEL")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| gemini_model.clone());
-
-        let (jwt_secret, jwt_ephemeral) = match env::var("JWT_SECRET")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| v.len() >= 16)
-        {
+        let (jwt_secret, jwt_ephemeral) = match opt_env("JWT_SECRET").filter(|v| v.len() >= 16) {
             Some(secret) => (secret, false),
             None => {
                 let mut bytes = [0u8; 48];
@@ -102,33 +101,41 @@ impl AppConfig {
             }
         };
 
-        let admin_init_username = env::var("ADMIN_INIT_USERNAME")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| "admin".to_string());
+        // Zero hardcoded default admin credentials — bootstrap ONLY when explicitly provided via env!
+        let admin_init_username = opt_env("ADMIN_INIT_USERNAME");
+        let admin_init_password = opt_env("ADMIN_INIT_PASSWORD");
+        let admin_init_email = opt_env("ADMIN_INIT_EMAIL");
 
-        let admin_init_password = env::var("ADMIN_INIT_PASSWORD")
+        let resend_api_key = opt_env("RESEND_API_KEY");
+        let smtp_host = opt_env("SMTP_HOST");
+        let smtp_port = env::var("SMTP_PORT")
             .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| "Admin@123456".to_string());
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .unwrap_or(587);
+        let smtp_user = opt_env("SMTP_USER");
+        let smtp_pass = opt_env("SMTP_PASS");
+        let smtp_from = opt_env("SMTP_FROM");
+        let resend_from_email = opt_env("RESEND_FROM_EMAIL")
+            .or_else(|| smtp_from.clone())
+            .unwrap_or_else(|| "MetaLearn AI <no-reply@metalearn.vn>".to_string());
 
-        let static_dir = resolve_static_dir(env::var("STATIC_DIR").ok());
+        let media_storage_dir = opt_env("MEDIA_STORAGE_DIR").map(PathBuf::from);
+        let s3_endpoint = opt_env("S3_ENDPOINT");
+        let s3_bucket = opt_env("S3_BUCKET");
+        let s3_access_key = opt_env("S3_ACCESS_KEY");
+        let s3_secret_key = opt_env("S3_SECRET_KEY");
+        let cloudinary_url = opt_env("CLOUDINARY_URL");
 
-        let cors_origin = env::var("CORS_ORIGIN")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| "*".to_string());
+        let static_dir = resolve_static_dir(opt_env("STATIC_DIR"));
+        let cors_origin = opt_env("CORS_ORIGIN").unwrap_or_else(|| "*".to_string());
 
         Self {
             port,
+            app_public_url,
             mongodb_uri,
             mongodb_db_name,
             mongodb_min_pool_size,
             mongodb_max_pool_size,
-            enable_demo_login,
             gemini_api_keys,
             gemini_model,
             gemini_fast_model,
@@ -137,19 +144,40 @@ impl AppConfig {
             jwt_ephemeral,
             admin_init_username,
             admin_init_password,
+            admin_init_email,
+            resend_api_key,
+            resend_from_email,
+            smtp_host,
+            smtp_port,
+            smtp_user,
+            smtp_pass,
+            smtp_from,
+            media_storage_dir,
+            s3_endpoint,
+            s3_bucket,
+            s3_access_key,
+            s3_secret_key,
+            cloudinary_url,
             static_dir,
             cors_origin,
         }
     }
+
+    pub fn has_email_transport(&self) -> bool {
+        self.resend_api_key.is_some()
+            || (self.smtp_host.is_some() && self.smtp_user.is_some() && self.smtp_pass.is_some())
+    }
 }
 
 fn resolve_static_dir(configured: Option<String>) -> PathBuf {
-    if let Some(dir) = configured.map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
+    if let Some(dir) = configured
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    {
         let path = PathBuf::from(dir);
         if path.exists() {
             return path;
         }
-        // Keep configured path if fallback doesn't exist either
         let fallback = PathBuf::from("../frontend/dist");
         if fallback.exists() {
             return fallback;
@@ -186,7 +214,9 @@ mod tests {
     #[test]
     fn parses_db_name_from_uri() {
         assert_eq!(
-            extract_db_name_from_uri("mongodb+srv://u:p@cluster.mongodb.net/my_db?retryWrites=true"),
+            extract_db_name_from_uri(
+                "mongodb+srv://u:p@cluster.mongodb.net/my_db?retryWrites=true"
+            ),
             Some("my_db".to_string())
         );
         assert_eq!(

@@ -53,6 +53,16 @@ pub struct User {
     pub password_hash: String,
     #[serde(default = "default_true")]
     pub is_active: bool,
+    #[serde(default)]
+    pub email_verified: bool,
+    #[serde(default)]
+    pub education_level: String,
+    #[serde(default)]
+    pub grade_level: String,
+    #[serde(default)]
+    pub school_name: Option<String>,
+    #[serde(default)]
+    pub token_version: u32,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -65,6 +75,14 @@ pub struct UserPublic {
     pub full_name: String,
     pub role: Role,
     pub is_active: bool,
+    #[serde(default)]
+    pub email_verified: bool,
+    #[serde(default)]
+    pub education_level: String,
+    #[serde(default)]
+    pub grade_level: String,
+    #[serde(default)]
+    pub school_name: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -78,6 +96,10 @@ impl From<User> for UserPublic {
             full_name: u.full_name,
             role: u.role,
             is_active: u.is_active,
+            email_verified: u.email_verified,
+            education_level: u.education_level,
+            grade_level: u.grade_level,
+            school_name: u.school_name,
             created_at: u.created_at,
             updated_at: u.updated_at,
         }
@@ -93,10 +115,38 @@ impl From<&User> for UserPublic {
             full_name: u.full_name.clone(),
             role: u.role,
             is_active: u.is_active,
+            email_verified: u.email_verified,
+            education_level: u.education_level.clone(),
+            grade_level: u.grade_level.clone(),
+            school_name: u.school_name.clone(),
             created_at: u.created_at.clone(),
             updated_at: u.updated_at.clone(),
         }
     }
+}
+
+fn default_otp_max_attempts() -> u32 {
+    5
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmailOtpDoc {
+    pub id: String,
+    pub email: String,
+    pub purpose: String, // "register" | "reset_password"
+    pub code_hash: String,
+    #[serde(default)]
+    pub attempts: u32,
+    #[serde(default = "default_otp_max_attempts")]
+    pub max_attempts: u32,
+    #[serde(default)]
+    pub consumed: bool,
+    #[serde(default)]
+    pub consumed_at: Option<String>,
+    #[serde(default)]
+    pub request_ip: String,
+    pub created_at: mongodb::bson::DateTime,
+    pub expires_at: mongodb::bson::DateTime,
 }
 
 // =========================================================================
@@ -118,6 +168,16 @@ pub struct Classroom {
     pub teacher_name: String,
     pub join_code: String,
     #[serde(default)]
+    pub join_code_normalized: Option<String>,
+    #[serde(default)]
+    pub custom_slug: Option<String>,
+    #[serde(default)]
+    pub cover_image: Option<String>,
+    #[serde(default)]
+    pub theme_color: Option<String>,
+    #[serde(default = "default_true")]
+    pub show_leaderboard: bool,
+    #[serde(default)]
     pub student_ids: Vec<String>,
     // Classroom LMS v2.5 (defaulted for 100% backward compatibility)
     #[serde(default)]
@@ -138,9 +198,11 @@ pub struct Classroom {
 // QUESTIONS & EXAMS
 // =========================================================================
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Question {
+    #[serde(default)]
     pub id: String,
+    #[serde(default)]
     pub content: String,
     #[serde(default)]
     pub options: Vec<String>,
@@ -196,9 +258,11 @@ pub struct Question {
 }
 
 impl Question {
+    /// Respects `Some(0)` as 0 centi-points (unscored/diagnostic question);
+    /// only falls back to question type default when `None` or negative.
     pub fn effective_points_centi(&self) -> i64 {
         self.points_centi
-            .filter(|&p| p > 0)
+            .filter(|&p| p >= 0)
             .unwrap_or_else(|| self.question_type.default_points_centi())
     }
 
@@ -363,12 +427,22 @@ pub struct Exam {
     pub subject: String,
     #[serde(default)]
     pub grade: String,
+    #[serde(default)]
+    pub education_level: String,
+    #[serde(default)]
+    pub grade_level: String,
     pub creator_id: String,
     #[serde(default)]
     pub creator_name: String,
     #[serde(default)]
     pub class_id: Option<String>,
     pub share_code: String,
+    #[serde(default)]
+    pub share_code_normalized: Option<String>,
+    #[serde(default)]
+    pub custom_slug: Option<String>,
+    #[serde(default = "default_true")]
+    pub allow_clone: bool,
     #[serde(default = "default_duration")]
     pub duration_minutes: u32,
     #[serde(default = "default_true")]
@@ -753,6 +827,20 @@ pub struct MiniCheckQuestion {
     pub explanation: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct MindmapNode {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub color_group: Option<String>,
+    #[serde(default)]
+    pub children: Vec<MindmapNode>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LearningModule {
     pub id: String,
@@ -768,6 +856,8 @@ pub struct LearningModule {
     pub visual_mermaid: Option<String>,
     #[serde(default)]
     pub visual_svg: Option<String>,
+    #[serde(default)]
+    pub mindmap_tree: Option<MindmapNode>,
     #[serde(default)]
     pub key_formulas: Vec<String>,
     #[serde(default)]
@@ -890,6 +980,20 @@ pub struct SharedLabItem {
     #[serde(default)]
     pub grade_level: String,
     #[serde(default)]
+    pub education_level: String,
+    #[serde(default)]
+    pub chapter: String,
+    #[serde(default)]
+    pub content_type: String,
+    #[serde(default)]
+    pub model_3d_config: Option<serde_json::Value>,
+    #[serde(default)]
+    pub mindmap_tree: Option<MindmapNode>,
+    #[serde(default)]
+    pub anonymous_author: bool,
+    #[serde(default)]
+    pub source_hash: Option<String>,
+    #[serde(default)]
     pub description: String,
     #[serde(default)]
     pub keywords: Vec<String>,
@@ -936,6 +1040,14 @@ pub struct SharedLabManifestItem {
     pub subject: String,
     pub grade: String,
     pub grade_level: String,
+    #[serde(default)]
+    pub education_level: String,
+    #[serde(default)]
+    pub chapter: String,
+    #[serde(default)]
+    pub content_type: String,
+    #[serde(default)]
+    pub anonymous_author: bool,
     pub description: String,
     pub keywords: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_normalized_keywords")]
@@ -966,6 +1078,11 @@ impl From<&SharedLabItem> for SharedLabManifestItem {
         } else {
             item.grade.clone()
         };
+        let creator_name = if item.anonymous_author {
+            "Đóng góp ẩn danh".to_string()
+        } else {
+            item.creator_name.clone()
+        };
         Self {
             id: item.id.clone(),
             slug: item.slug.clone(),
@@ -978,6 +1095,10 @@ impl From<&SharedLabItem> for SharedLabManifestItem {
             subject: item.subject.clone(),
             grade,
             grade_level,
+            education_level: item.education_level.clone(),
+            chapter: item.chapter.clone(),
+            content_type: item.content_type.clone(),
+            anonymous_author: item.anonymous_author,
             description: item.description.clone(),
             keywords: item.keywords.clone(),
             normalized_keywords: item.normalized_keywords.clone(),
@@ -989,7 +1110,7 @@ impl From<&SharedLabItem> for SharedLabManifestItem {
             upvoted: false,
             can_delete: false,
             flag_count: item.flag_count,
-            creator_name: item.creator_name.clone(),
+            creator_name,
             updated_at: item.updated_at.clone(),
         }
     }

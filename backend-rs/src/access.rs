@@ -163,6 +163,55 @@ pub fn can_view_bank(bank: &QuestionBank, user: &User) -> bool {
     matches!(bank.visibility, Visibility::PublicCommunity | Visibility::LinkOnly)
 }
 
+/// Asynchronous bank viewer check that also resolves `Visibility::ClassAssigned`
+/// (students/co-teachers enrolled in any class owned by the bank's owner).
+pub async fn can_view_bank_with_db(
+    db: &mongodb::Database,
+    bank: &QuestionBank,
+    user: &User,
+) -> bool {
+    if can_view_bank(bank, user) {
+        return true;
+    }
+    if bank.visibility == Visibility::ClassAssigned {
+        let filter = mongodb::bson::doc! {
+            "teacher_id": &bank.owner_id,
+            "$or": [
+                { "student_ids": &user.id },
+                { "co_teacher_ids": &user.id }
+            ]
+        };
+        if let Ok(Some(_)) = db
+            .collection::<mongodb::bson::Document>("classes")
+            .find_one(filter)
+            .await
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn can_manage_matrix(matrix: &crate::models::ExamMatrix, user: &User) -> bool {
+    user.role == Role::Admin || matrix.owner_id == user.id
+}
+
+pub fn can_view_matrix(matrix: &crate::models::ExamMatrix, user: &User) -> bool {
+    if can_manage_matrix(matrix, user) {
+        return true;
+    }
+    matches!(
+        matrix.visibility,
+        Visibility::PublicCommunity | Visibility::LinkOnly
+    )
+}
+
+/// Checks if a MongoDB error is a duplicate key error (E11000).
+pub fn is_duplicate_key_error(err: &mongodb::error::Error) -> bool {
+    let msg = err.to_string();
+    msg.contains("E11000") || msg.contains("duplicate key")
+}
+
 /// Strictly validates roles allowed on public self-registration (`/api/auth/register`).
 /// `ADMIN` (or any unknown role) is strictly forbidden (`403 FORBIDDEN`) to prevent privilege escalation.
 pub fn parse_public_register_role(raw: Option<&str>) -> AppResult<Role> {
@@ -217,6 +266,11 @@ mod tests {
             role,
             password_hash: String::new(),
             is_active: true,
+            email_verified: false,
+            education_level: String::new(),
+            grade_level: String::new(),
+            school_name: None,
+            token_version: 0,
             created_at: now_iso(),
             updated_at: now_iso(),
         }
@@ -280,7 +334,14 @@ mod tests {
             description: String::new(),
             subject: "Toán".into(),
             grade: "12".into(),
+            grade_level: "12".into(),
             visibility: Visibility::Private,
+            share_slug: None,
+            share_slug_normalized: None,
+            allow_clone: true,
+            author_display: "A".into(),
+            clone_count: 0,
+            cloned_from_id: None,
             tags: vec![],
             created_at: now_iso(),
             updated_at: now_iso(),

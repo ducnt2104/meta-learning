@@ -8,6 +8,23 @@ export type LeaderboardCriterion = 'highest' | 'first' | 'latest';
 export type LeaderboardTieBreaker = 'duration_asc' | 'submitted_asc';
 export type SubExamMode = 'total' | 'by_group';
 export type ShuffleGroupsMode = 'none' | 'all' | 'by_set';
+export type EducationLevel = 'TIEU_HOC' | 'THCS' | 'THPT' | 'DAI_HOC' | 'TU_HOC';
+
+export const EDUCATION_LEVEL_LABELS: Record<EducationLevel, string> = {
+  TIEU_HOC: 'Tiểu học (Lớp 1–5)',
+  THCS: 'THCS (Lớp 6–9)',
+  THPT: 'THPT (Lớp 10–12)',
+  DAI_HOC: 'Đại học / Cao đẳng',
+  TU_HOC: 'Tự học / Bồi dưỡng',
+};
+
+export const GRADE_OPTIONS_BY_LEVEL: Record<EducationLevel, string[]> = {
+  TIEU_HOC: ['Lớp 1', 'Lớp 2', 'Lớp 3', 'Lớp 4', 'Lớp 5'],
+  THCS: ['Lớp 6', 'Lớp 7', 'Lớp 8', 'Lớp 9'],
+  THPT: ['Lớp 10', 'Lớp 11', 'Lớp 12'],
+  DAI_HOC: ['Năm 1', 'Năm 2', 'Năm 3', 'Năm 4', 'Sau đại học'],
+  TU_HOC: ['Cơ bản', 'Nâng cao', 'Ôn thi chứng chỉ', 'Khác'],
+};
 
 export interface LeaderboardConfig {
   enabled: boolean;
@@ -89,6 +106,7 @@ export const DEFAULT_SUB_EXAM_CONFIG: SubExamConfig = {
   hide_group_titles: false,
   restart_numbering_per_part: false,
 };
+
 export type ExamMode = 'EXAM' | 'PRACTICE';
 export type GradingStatus = 'PENDING_AI' | 'GRADING_AI' | 'GRADED' | 'PENDING_MANUAL_REVIEW' | 'FAILED_AI';
 export type GradedBy = 'AUTO' | 'AI' | 'TEACHER' | 'HYBRID';
@@ -208,7 +226,7 @@ export interface BreakdownEntry {
   question_count: number;
 }
 
-export interface AzotaLeaderboardEntry {
+export interface ExamLeaderboardEntry {
   rank: number;
   submission_id: string;
   student_id?: string | null;
@@ -243,14 +261,14 @@ export interface AzotaLeaderboardEntry {
   attempt_count: number;
 }
 
-export interface AzotaLeaderboardResponse {
+export interface ExamLeaderboardResponse {
   mode: LeaderboardMode;
   enabled: boolean;
   priority_order: LeaderboardCriterion[];
   tie_breaker: LeaderboardTieBreaker;
   total_participants: number;
   viewer_rank?: number | null;
-  entries: AzotaLeaderboardEntry[];
+  entries: ExamLeaderboardEntry[];
   available_classes: string[];
 }
 
@@ -287,7 +305,13 @@ export interface QuestionBank {
   description: string;
   subject: string;
   grade: string;
+  grade_level?: string;
+  education_level?: EducationLevel | string;
   visibility: Visibility;
+  share_slug?: string | null;
+  allow_clone?: boolean;
+  clone_count?: number;
+  question_count?: number;
   tags: string[];
   created_at: string;
   updated_at: string;
@@ -305,8 +329,16 @@ export interface MatrixRule {
 export interface ExamMatrix {
   id: string;
   owner_id: string;
+  owner_name?: string;
+  author_display?: string;
   name: string;
   description: string;
+  subject?: string;
+  grade_level?: string;
+  visibility?: Visibility;
+  share_slug?: string | null;
+  allow_clone?: boolean;
+  clone_count?: number;
   bank_ids: string[];
   source_exam_id?: string | null;
   rules: MatrixRule[];
@@ -339,6 +371,7 @@ export interface MistakeNotebookEntry {
   cognitive_level: CognitiveLevel;
   topic_tag: string;
   chapter: string;
+  /** Guard at runtime in case legacy records omit question_snapshot. */
   question_snapshot: import('./index').Question;
   last_user_answer_summary: string;
   last_score_centi: number;
@@ -356,6 +389,350 @@ export interface AttemptAnswerState {
   short: Record<string, string>;
   essayText: Record<string, string>;
   essayMedia: Record<string, Array<{ id: string; url: string; file_name?: string }>>;
+}
+
+// ============================================================
+// MetaLearn AI v2.0 Production Ultra Contracts
+// ============================================================
+
+export type OtpPurpose = 'register' | 'reset_password';
+
+export interface RequestOtpPayload {
+  email: string;
+  purpose: OtpPurpose;
+}
+
+export interface RequestOtpResponse {
+  sent: boolean;
+  expires_in_seconds: number;
+  cooldown_seconds: number;
+  message?: string;
+}
+
+export interface RegisterV2Payload {
+  username: string;
+  password: string;
+  full_name: string;
+  email: string;
+  otp_code?: string;
+  role?: 'STUDENT' | 'TEACHER';
+  education_level?: EducationLevel;
+  grade_level?: string;
+  school_name?: string;
+}
+
+export interface ResetPasswordPayload {
+  email: string;
+  otp_code: string;
+  new_password: string;
+}
+
+export interface UpdateProfilePayload {
+  full_name?: string;
+  education_level?: EducationLevel;
+  grade_level?: string;
+  school_name?: string;
+}
+
+export interface CodeAvailabilityResponse {
+  available: boolean;
+  normalized: string;
+  suggestions: string[];
+}
+
+export interface ExamParseV2Metadata {
+  title?: string;
+  description?: string;
+  subject?: string;
+  education_level?: EducationLevel | string;
+  grade_level?: string;
+  custom_slug?: string;
+  duration_minutes?: number;
+  mode?: ExamMode;
+  review_policy?: ReviewPolicy;
+  sub_exam_config?: SubExamConfig | null;
+}
+
+export interface ExamParseV2Response {
+  metadata: ExamParseV2Metadata;
+  questions: import('./index').Question[];
+  warnings: string[];
+  extracted_media_count: number;
+  missing_fields: string[];
+  media_assets?: ExtractedMediaRef[];
+}
+
+export interface ExamAiEnrichResponse {
+  metadata: ExamParseV2Metadata;
+  questions: import('./index').Question[];
+  enriched_fields: string[];
+}
+
+export interface ExplainQuestionPayload {
+  exam_id?: string;
+  submission_id?: string;
+  question_id?: string;
+  question_content: string;
+  question_type?: QuestionType;
+  options?: string[];
+  statements?: TrueFalseSubItem[];
+  selected_index?: number | null;
+  correct_index?: number | null;
+  selected_statements?: Record<string, boolean> | null;
+  tf_answers?: Record<string, boolean> | null;
+  user_short_answer?: string | null;
+  accepted_answers?: string[];
+  essay_text?: string | null;
+  sample_answer?: string | null;
+  user_answer?: unknown;
+  correct_answer?: unknown;
+  subject?: string;
+  grade_level?: string;
+}
+
+export interface ExplainQuestionResponse {
+  explanation?: string;
+  explanation_markdown?: string;
+  source?: string;
+  key_takeaway?: string;
+  cached?: boolean;
+}
+
+export interface PaginatedResponse<T> {
+  items: T[];
+  total: number;
+  page: number;
+  limit: number;
+}
+
+export interface PublicBankDetail {
+  bank: QuestionBank;
+  questions: import('./index').Question[];
+}
+
+export interface MistakeListResponse {
+  items: MistakeNotebookEntry[];
+  total: number;
+  due_today: number;
+  mastered_count: number;
+  page: number;
+  limit: number;
+}
+
+export interface ShareMistakeDeckPayload {
+  title: string;
+  description?: string;
+  subject?: string;
+  custom_slug?: string;
+  mistake_ids?: string[];
+}
+
+export interface SharedMistakeQuestion {
+  question_id: string;
+  question_type?: QuestionType;
+  section?: ExamSection;
+  cognitive_level?: CognitiveLevel;
+  topic_tag?: string;
+  chapter?: string;
+  content: string;
+  options: string[];
+  question_image_url?: string | null;
+  correct_answer_display?: string;
+  explanation_snapshot?: string;
+  question_snapshot?: import('./index').Question;
+}
+
+export interface SharedMistakeDeck {
+  id: string;
+  slug: string;
+  title: string;
+  description?: string;
+  subject?: string;
+  grade_level?: string;
+  author_display?: string;
+  creator_display?: string;
+  question_count?: number;
+  questions?: Array<import('./index').Question & Partial<SharedMistakeQuestion>>;
+  clone_count?: number;
+  view_count?: number;
+  created_at: string;
+  updated_at?: string;
+}
+
+export type PublicMistakeDeck = SharedMistakeDeck;
+
+export interface CreateManualMistakePayload {
+  subject?: string;
+  topic?: string;
+  topic_tag?: string;
+  chapter?: string;
+  question_content: string;
+  question_image_url?: string | null;
+  correct_answer_display?: string;
+  explanation_snapshot?: string;
+  question_snapshot?: Partial<import('./index').Question>;
+}
+
+export interface MindmapNode {
+  id: string;
+  label: string;
+  summary?: string;
+  color_group?: string;
+  children: MindmapNode[];
+}
+
+export interface SocraticHintPayload {
+  question_content: string;
+  options?: string[];
+  subject?: string;
+  grade_level?: string;
+  hint_step: 1 | 2 | 3;
+}
+
+export interface SocraticHintResponse {
+  hint: string;
+  step: number;
+  has_next_step: boolean;
+}
+
+export interface PhotoToStudyResponse {
+  extracted_latex: string;
+  explanation_markdown: string;
+  key_concepts: string[];
+  suggested_mistake_snapshot?: Partial<import('./index').Question> | null;
+}
+
+export interface StudentSearchHit {
+  id: string;
+  username: string;
+  full_name: string;
+  email_masked: string;
+  grade_level?: string;
+}
+
+export interface AddStudentResponse {
+  added: boolean;
+  student: StudentSearchHit;
+}
+
+export interface ImportStudentsFileResponse {
+  imported_count: number;
+  skipped: number;
+  skipped_count?: number;
+  skipped_details?: Array<{ row?: number; identifier?: string; reason?: string }>;
+  students: StudentSearchHit[];
+}
+
+export interface LessonBlock {
+  id: string;
+  type: 'markdown' | 'formula' | 'mindmap' | 'lab_embed' | 'callout' | 'quiz';
+  title?: string;
+  content: string;
+  mindmap_tree?: MindmapNode | null;
+  lab_id?: string | null;
+}
+
+export interface InteractiveLesson {
+  id: string;
+  owner_id: string;
+  owner_name?: string;
+  title: string;
+  summary?: string;
+  subject: string;
+  education_level?: EducationLevel | string;
+  grade_level?: string;
+  chapter?: string;
+  content_markdown?: string;
+  blocks?: LessonBlock[];
+  mindmap_tree?: MindmapNode | null;
+  assigned_class_ids?: string[];
+  published_library_id?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateLessonPayload {
+  title: string;
+  summary?: string;
+  subject: string;
+  education_level?: EducationLevel | string;
+  grade_level?: string;
+  chapter?: string;
+  content_markdown?: string;
+  blocks?: LessonBlock[];
+  mindmap_tree?: MindmapNode | null;
+}
+
+export type FeedbackCategory = 'bug' | 'feature' | 'content' | 'ui' | 'other';
+export type FeedbackStatus = 'open' | 'in_progress' | 'resolved' | 'closed';
+
+export interface FeedbackItem {
+  id: string;
+  user_id?: string | null;
+  user_name?: string | null;
+  user_email?: string | null;
+  category: FeedbackCategory | string;
+  page_url: string;
+  context_id?: string | null;
+  message: string;
+  status: FeedbackStatus;
+  admin_note?: string | null;
+  created_at: string;
+  updated_at?: string;
+}
+
+export interface CreateFeedbackPayload {
+  category: FeedbackCategory;
+  page_url: string;
+  context_id?: string;
+  message: string;
+}
+
+export interface UpdateFeedbackPayload {
+  status: FeedbackStatus;
+  admin_note?: string;
+}
+
+export type LiveParticipantStatus = 'online' | 'away' | 'submitted' | 'disconnected';
+
+export interface LiveParticipant {
+  attempt_id: string;
+  exam_id?: string;
+  student_id?: string | null;
+  student_name: string;
+  class_name?: string;
+  status: LiveParticipantStatus | 'ACTIVE' | 'IDLE' | 'SUBMITTED' | 'DISCONNECTED' | string;
+  answered_count: number;
+  total_questions: number;
+  violation_count: number;
+  last_event?: string | null;
+  joined_at_ms?: number;
+  last_seen_ms?: number;
+  updated_at_ms?: number;
+}
+
+export type ProctorParticipant = LiveParticipant;
+
+export type ProctorEventType =
+  | 'snapshot'
+  | 'joined'
+  | 'heartbeat'
+  | 'progress'
+  | 'violation'
+  | 'submitted'
+  | 'disconnected';
+
+export interface ProctorEvent {
+  event_type?: ProctorEventType | string;
+  /** Legacy alias kept for graceful fallback */
+  type?: 'snapshot' | 'join' | 'progress' | 'violation' | 'submit' | 'leave' | string;
+  exam_id?: string;
+  attempt_id?: string | null;
+  student_name?: string | null;
+  participant?: LiveParticipant | null;
+  participants?: LiveParticipant[] | null;
+  detail?: string | null;
+  timestamp_ms?: number;
 }
 
 export const SECTION_LABELS: Record<ExamSection, string> = {
@@ -387,7 +764,7 @@ export const VISIBILITY_LABELS: Record<Visibility, string> = {
 };
 
 export const REVIEW_POLICY_LABELS: Record<ReviewPolicy, string> = {
-  IMMEDIATE_FULL: 'Xem full điểm, đáp án & lời giải ngay',
+  IMMEDIATE_FULL: 'Xem đầy đủ điểm, đáp án & lời giải ngay',
   SCORE_ONLY: 'Chỉ xem tổng điểm & phân tích phần',
   AFTER_DEADLINE: 'Chỉ mở đáp án sau giờ đóng đề',
   DISABLED: 'Không cho xem lại',
@@ -414,6 +791,21 @@ export const SHUFFLE_GROUPS_LABELS: Record<ShuffleGroupsMode, string> = {
   none: 'Không đảo',
   all: 'Đảo tất cả các nhóm',
   by_set: 'Đảo theo bộ nhóm',
+};
+
+export const FEEDBACK_CATEGORY_LABELS: Record<FeedbackCategory, string> = {
+  bug: 'Báo lỗi',
+  feature: 'Đề xuất tính năng',
+  ui: 'Giao diện & Trải nghiệm',
+  content: 'Nội dung học liệu / đề thi',
+  other: 'Khác',
+};
+
+export const FEEDBACK_STATUS_LABELS: Record<FeedbackStatus, string> = {
+  open: 'Mới tiếp nhận',
+  in_progress: 'Đang xử lý',
+  resolved: 'Đã giải quyết',
+  closed: 'Đã đóng',
 };
 
 export function formatCenti(centi: number | null | undefined): string {

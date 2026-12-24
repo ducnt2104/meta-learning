@@ -308,3 +308,149 @@ pub fn compute_sm2_next(
     };
     (((new_ef * 100.0).round()) / 100.0, new_interval, new_reps)
 }
+
+// =========================================================================
+// 6. INTERACTIVE LESSON STUDIO V2.0
+// =========================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct QuickCheckQuestion {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub correct_index: usize,
+    #[serde(default)]
+    pub accepted_answer: String,
+    #[serde(default)]
+    pub question_kind: Option<String>,
+    #[serde(default)]
+    pub explanation: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum LessonBlock {
+    MarkdownFormula {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        markdown: String,
+        #[serde(default)]
+        key_formulas: Vec<String>,
+    },
+    MindmapTree {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        title: Option<String>,
+        root: crate::models::MindmapNode,
+    },
+    DataChart {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        chart_kind: String, // "bar" | "line" | "pie" | "function"
+        #[serde(default)]
+        config: serde_json::Value,
+    },
+    InteractiveModel {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        model_kind: String, // "2d_sim" | "3d_model" | "library_ref"
+        #[serde(default)]
+        library_slug: Option<String>,
+        #[serde(default)]
+        html_code: Option<String>,
+        #[serde(default)]
+        model_3d_config: Option<serde_json::Value>,
+    },
+    QuickCheck {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        questions: Vec<QuickCheckQuestion>,
+    },
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct InteractiveLesson {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub author_id: String,
+    #[serde(default)]
+    pub author_name: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub education_level: String,
+    #[serde(default)]
+    pub grade_level: String,
+    #[serde(default)]
+    pub subject: String,
+    #[serde(default)]
+    pub chapter: String,
+    #[serde(default)]
+    pub blocks: Vec<LessonBlock>,
+    #[serde(default)]
+    pub assigned_class_ids: Vec<String>,
+    #[serde(default)]
+    pub published_library_id: Option<String>,
+    #[serde(default)]
+    pub anonymous_publish: bool,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+// =========================================================================
+// 7. USER FEEDBACK / BUG REPORTS (ĐỘI NGŨ DNT)
+// =========================================================================
+
+fn default_feedback_status() -> String {
+    "open".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct FeedbackItem {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub user_id: Option<String>,
+    #[serde(default)]
+    pub user_name: String,
+    #[serde(default)]
+    pub category: String, // "bug" | "feature" | "content" | "ui" | "other"
+    #[serde(default)]
+    pub page_url: String,
+    #[serde(default)]
+    pub context_id: Option<String>,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default = "default_feedback_status")]
+    pub status: String, // "open" | "in_progress" | "resolved" | "closed"
+    #[serde(default)]
+    pub admin_note: Option<String>,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+}

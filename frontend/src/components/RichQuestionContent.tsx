@@ -1,6 +1,6 @@
 import React, { Suspense } from 'react';
 import { MathText } from './MathText';
-import { MermaidBlock } from './MermaidBlock';
+import { InteractiveMindmap, parseLegacyDiagramToTree } from './InteractiveMindmap';
 import type { InteractiveGraphSpec } from '@/types/v2';
 
 const LazyGraph = React.lazy(() => import('./InteractiveGraphBlock'));
@@ -14,11 +14,8 @@ interface RichQuestionContentProps {
 }
 
 /**
- * Renders question or explanation content with:
- * - KaTeX math (`MathText`)
- * - Extracted DOCX or uploaded image (`imageUrl`)
- * - Lazy-loaded Mermaid diagram (`mermaidDiagram`)
- * - Lazy-loaded JSXGraph interactive widget (`interactiveGraph`)
+ * Renders question or explanation content with math formulas, images,
+ * interactive diagrams, and dynamic function plots.
  */
 export function RichQuestionContent({
   content,
@@ -28,21 +25,23 @@ export function RichQuestionContent({
   className = '',
 }: RichQuestionContentProps) {
   return (
-    <div className={`space-y-3 ${className}`}>
+    <div className={`exam-question-stem space-y-3 ${className}`}>
       <MathText text={content} block />
       {imageUrl && (
         <img
           src={imageUrl}
           alt="Hình minh họa câu hỏi"
-          className="max-h-72 rounded-lg border border-zinc-200 object-contain dark:border-zinc-800"
+          className="max-h-72 rounded-lg border border-line object-contain"
           loading="lazy"
         />
       )}
-      {mermaidDiagram && mermaidDiagram.trim() && <MermaidBlock chart={mermaidDiagram} />}
+      {mermaidDiagram && mermaidDiagram.trim() && (
+        <InteractiveMindmap data={parseLegacyDiagramToTree(mermaidDiagram)} height={300} />
+      )}
       {interactiveGraph && interactiveGraph.expression && (
         <Suspense
           fallback={
-            <div className="flex h-40 items-center justify-center rounded-xl border border-zinc-200 bg-zinc-50 text-xs text-zinc-500 dark:border-zinc-800 dark:bg-zinc-900">
+            <div className="flex h-40 items-center justify-center rounded-xl border border-line bg-surface-muted text-xs text-ink-muted">
               Đang tải đồ thị tương tác...
             </div>
           }

@@ -4,7 +4,6 @@ use crate::error::{AppError, AppResult};
 use crate::gemini::PoolSummary;
 use crate::matching::estimate_tokens_saved;
 use crate::models::{now_iso, AuditEvent, Role, SharedLabItem, User, UserPublic};
-use crate::seed::SeedSummary;
 use crate::state::AppState;
 use axum::extract::{Path, Query, State};
 use axum::Json;
@@ -31,6 +30,7 @@ pub struct AdminStatsResponse {
     pub verified_library_assets: u64,
     pub hidden_library_assets: u64,
     pub estimated_tokens_saved: u64,
+    pub open_feedbacks: u64,
     pub cache_stats: CacheStats,
     pub recent_events: Vec<AuditEvent>,
     pub gemini_pool: PoolSummary,
@@ -63,6 +63,12 @@ pub struct CreateUserRequest {
     pub password: String,
     #[serde(default = "default_true")]
     pub is_active: bool,
+    #[serde(default)]
+    pub education_level: String,
+    #[serde(default)]
+    pub grade_level: String,
+    #[serde(default)]
+    pub school_name: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -80,6 +86,12 @@ pub struct BulkUserItem {
     pub role: String,
     #[serde(default)]
     pub password: String,
+    #[serde(default)]
+    pub education_level: String,
+    #[serde(default)]
+    pub grade_level: String,
+    #[serde(default)]
+    pub school_name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -107,6 +119,9 @@ pub struct UpdateUserRequest {
     pub email: Option<String>,
     pub role: Option<String>,
     pub is_active: Option<bool>,
+    pub education_level: Option<String>,
+    pub grade_level: Option<String>,
+    pub school_name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -121,7 +136,10 @@ pub struct AddKeyRequest {
     pub label: Option<String>,
 }
 
-pub async fn get_stats(State(state): State<AppState>, auth: AuthUser) -> AppResult<Json<AdminStatsResponse>> {
+pub async fn get_stats(
+    State(state): State<AppState>,
+    auth: AuthUser,
+) -> AppResult<Json<AdminStatsResponse>> {
     auth.require_admin()?;
     let db = state.db.get().await?;
     let users = db.collection::<Document>("users");
@@ -131,6 +149,7 @@ pub async fn get_stats(State(state): State<AppState>, auth: AuthUser) -> AppResu
     let paths_col = db.collection::<Document>("learning_paths");
     let lib_col = db.collection::<Document>("shared_library");
     let lib_typed_col = db.collection::<SharedLabItem>("shared_library");
+    let feedback_col = db.collection::<Document>("feedbacks");
 
     let (
         total_users,
@@ -143,6 +162,7 @@ pub async fn get_stats(State(state): State<AppState>, auth: AuthUser) -> AppResu
         total_submissions,
         total_learning_paths,
         total_library_labs,
+        open_feedbacks,
         lib_items,
         gemini_pool,
     ) = tokio::join!(
@@ -156,6 +176,7 @@ pub async fn get_stats(State(state): State<AppState>, auth: AuthUser) -> AppResu
         subs_col.count_documents(doc! {}),
         paths_col.count_documents(doc! {}),
         lib_col.count_documents(doc! {}),
+        feedback_col.count_documents(doc! { "status": "open" }),
         async {
             match lib_typed_col.find(doc! {}).await {
                 Ok(cur) => cur.try_collect::<Vec<SharedLabItem>>().await,
@@ -209,6 +230,7 @@ pub async fn get_stats(State(state): State<AppState>, auth: AuthUser) -> AppResu
         verified_library_assets,
         hidden_library_assets,
         estimated_tokens_saved,
+        open_feedbacks: open_feedbacks.unwrap_or(0),
         cache_stats: state.cache.stats(),
         recent_events: state.worker.recent_events(),
         gemini_pool: gemini_pool.unwrap_or(PoolSummary {
@@ -230,7 +252,11 @@ pub async fn list_users(
     let users_col = db.collection::<User>("users");
 
     let mut filter = doc! {};
-    if let Some(role_str) = q.role.as_deref().filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("ALL")) {
+    if let Some(role_str) = q
+        .role
+        .as_deref()
+        .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("ALL"))
+    {
         if let Some(role) = Role::from_str_flex(role_str) {
             filter.insert("role", role.as_str());
         }
@@ -311,11 +337,19 @@ pub async fn create_user(
     let user = User {
         id: Uuid::new_v4().to_string(),
         username,
-        email,
+        email: email.clone(),
         full_name,
         role,
         password_hash: hash_password(&req.password)?,
         is_active: req.is_active,
+        email_verified: !email.is_empty(),
+        education_level: req.education_level.trim().to_ascii_uppercase(),
+        grade_level: req.grade_level.trim().to_string(),
+        school_name: req
+            .school_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        token_version: 0,
         created_at: now.clone(),
         updated_at: now,
     };
@@ -353,17 +387,13 @@ pub async fn bulk_create_users(
             continue;
         }
         let email = normalize_email(&item.email);
-        let password = if item.password.trim().is_empty() {
-            "MetaLearn@123".to_string()
-        } else {
-            item.password.trim().to_string()
-        };
+        let password = item.password.trim().to_string();
         if password.len() < 6 {
             skipped += 1;
             errors.push(BulkUserError {
                 row,
                 username,
-                message: "Mật khẩu phải ít nhất 6 ký tự.".to_string(),
+                message: "Thiếu mật khẩu hợp lệ (phải có ít nhất 6 ký tự).".to_string(),
             });
             continue;
         }
@@ -391,7 +421,7 @@ pub async fn bulk_create_users(
         let user = User {
             id: Uuid::new_v4().to_string(),
             username: username.clone(),
-            email,
+            email: email.clone(),
             full_name: if item.full_name.trim().is_empty() {
                 username.clone()
             } else {
@@ -400,6 +430,14 @@ pub async fn bulk_create_users(
             role,
             password_hash: hash_password(&password)?,
             is_active: true,
+            email_verified: !email.is_empty(),
+            education_level: item.education_level.trim().to_ascii_uppercase(),
+            grade_level: item.grade_level.trim().to_string(),
+            school_name: item
+                .school_name
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            token_version: 0,
             created_at: now.clone(),
             updated_at: now.clone(),
         };
@@ -448,7 +486,11 @@ pub async fn update_user(
     if let Some(email_raw) = req.email {
         let email = normalize_email(&email_raw);
         if !email.is_empty() && email != target.email {
-            if users.find_one(doc! { "email": &email, "id": { "$ne": &id } }).await?.is_some() {
+            if users
+                .find_one(doc! { "email": &email, "id": { "$ne": &id } })
+                .await?
+                .is_some()
+            {
                 return Err(AppError::conflict("Email đã được dùng bởi tài khoản khác."));
             }
         }
@@ -458,15 +500,33 @@ pub async fn update_user(
         let role = Role::from_str_flex(&role_raw)
             .ok_or_else(|| AppError::bad_request("Vai trò không hợp lệ."))?;
         if target.id == auth.user.id && role != Role::Admin {
-            return Err(AppError::bad_request("Không thể tự hạ quyền tài khoản Admin đang đăng nhập."));
+            return Err(AppError::bad_request(
+                "Không thể tự hạ quyền tài khoản Admin đang đăng nhập.",
+            ));
         }
         set_doc.insert("role", role.as_str());
     }
     if let Some(is_active) = req.is_active {
         if target.id == auth.user.id && !is_active {
-            return Err(AppError::bad_request("Không thể tự khóa tài khoản đang đăng nhập."));
+            return Err(AppError::bad_request(
+                "Không thể tự khóa tài khoản đang đăng nhập.",
+            ));
         }
         set_doc.insert("is_active", is_active);
+    }
+    if let Some(edu) = req.education_level {
+        set_doc.insert("education_level", edu.trim().to_ascii_uppercase());
+    }
+    if let Some(grade) = req.grade_level {
+        set_doc.insert("grade_level", grade.trim());
+    }
+    if let Some(school) = req.school_name {
+        let trimmed = school.trim();
+        if trimmed.is_empty() {
+            set_doc.insert("school_name", mongodb::bson::Bson::Null);
+        } else {
+            set_doc.insert("school_name", trimmed);
+        }
     }
 
     users
@@ -496,13 +556,22 @@ pub async fn reset_user_password(
     let res = users
         .update_one(
             doc! { "id": &id },
-            doc! { "$set": { "password_hash": hash_password(&req.new_password)?, "updated_at": now_iso() } },
+            doc! {
+                "$set": {
+                    "password_hash": hash_password(&req.new_password)?,
+                    "updated_at": now_iso()
+                },
+                "$inc": { "token_version": 1_i32 }
+            },
         )
         .await?;
     if res.matched_count == 0 {
         return Err(AppError::not_found("Không tìm thấy người dùng."));
     }
-    Ok(Json(serde_json::json!({ "ok": true, "message": "Đã đặt lại mật khẩu thành công." })))
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "message": "Đã đặt lại mật khẩu thành công."
+    })))
 }
 
 pub async fn delete_user(
@@ -512,7 +581,9 @@ pub async fn delete_user(
 ) -> AppResult<Json<serde_json::Value>> {
     auth.require_admin()?;
     if id == auth.user.id {
-        return Err(AppError::bad_request("Không thể tự xóa tài khoản Admin đang đăng nhập."));
+        return Err(AppError::bad_request(
+            "Không thể tự xóa tài khoản Admin đang đăng nhập.",
+        ));
     }
     let db = state.db.get().await?;
     let res = db
@@ -605,31 +676,4 @@ pub async fn reset_key(
         .ok_or_else(|| AppError::not_found("Không tìm thấy API key trong pool."))?;
     let summary = state.gemini.summary().await;
     Ok(Json(serde_json::json!({ "key": key, "summary": summary })))
-}
-
-#[derive(Deserialize, Default)]
-pub struct SeedDemoRequest {
-    #[serde(default)]
-    pub reset: bool,
-}
-
-pub async fn seed_demo_endpoint(
-    State(state): State<AppState>,
-    auth: AuthUser,
-    body: Option<Json<SeedDemoRequest>>,
-) -> AppResult<Json<SeedSummary>> {
-    auth.require_admin()?;
-    let reset = body.map(|b| b.reset).unwrap_or(false);
-    let db = state.db.get().await?;
-    let summary = crate::seed::seed_demo(&db, &state.config, reset).await?;
-    state.cache.invalidate_all().await;
-    state.worker.try_send(crate::worker::BgJob::RecordAuditEvent {
-        kind: "DEMO_SEEDED".to_string(),
-        message: format!(
-            "Nạp dữ liệu mẫu (reset={reset}): {} labs, {} exams, {} submissions",
-            summary.labs_inserted, summary.exams_inserted, summary.submissions_inserted
-        ),
-        actor: Some(auth.user.username),
-    });
-    Ok(Json(summary))
 }

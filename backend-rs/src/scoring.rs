@@ -30,20 +30,104 @@ pub fn round_and_clamp_centi(raw_centi: i64, step_centi: i64, max_centi: i64) ->
 
 /// Scores a Part II True/False 4-statement group using integer centi-points.
 /// Default rule: 0->0, 1->10 (0.1), 2->25 (0.25), 3->50 (0.5), 4->100 (1.0).
+/// When `max_points_centi <= 0` (diagnostic/survey 0-point question), ALWAYS awards 0!
 pub fn score_true_false_group(
     correct_sub_count: usize,
     rule: &ScoringRule,
     max_points_centi: i64,
 ) -> i64 {
+    if max_points_centi <= 0 {
+        return 0;
+    }
     let idx = correct_sub_count.min(4);
     let base_centi = rule.true_false_points_centi[idx].max(0);
-    if max_points_centi == 100 || max_points_centi <= 0 {
+    if max_points_centi == 100 {
         base_centi
     } else {
         // Scale proportionally relative to the rule's max entry (normally 100)
         let rule_max = rule.true_false_points_centi[4].max(1);
         (base_centi * max_points_centi + rule_max / 2) / rule_max
     }
+}
+
+/// Validates and normalizes a Part III Short Answer strictly per Vietnam Ministry A50 standard:
+/// - Maximum 4 characters
+/// - Only ASCII digits `0-9`, optional leading `-` at index 0, and at most one decimal comma `,`
+/// - Automatically normalizes `.` -> `,` and Unicode minus (`−`, `–`) -> `-`
+/// - Rejects leading/trailing `,`, bare `-`, `-,`, or strings longer than 4 chars.
+pub fn validate_a50_short_answer(raw: &str) -> Result<String, String> {
+    let normalized = raw
+        .trim()
+        .replace('\u{00a0}', "")
+        .replace(' ', "")
+        .replace('−', "-")
+        .replace('–', "-")
+        .replace('.', ",");
+
+    if normalized.is_empty() {
+        return Err("Đáp án trả lời ngắn chuẩn A50 không được để trống.".to_string());
+    }
+    if normalized.chars().count() > 4 {
+        return Err(format!(
+            "Đáp án '{}' vượt quá 4 ký tự theo chuẩn phiếu A50 Bộ GD&ĐT (tối đa 4 ô: số 0-9, dấu '-' ở đầu và tối đa 1 dấu ',').",
+            raw.trim()
+        ));
+    }
+
+    let chars: Vec<char> = normalized.chars().collect();
+    let mut comma_count = 0usize;
+    let mut digit_count = 0usize;
+
+    for (idx, &ch) in chars.iter().enumerate() {
+        match ch {
+            '0'..='9' => digit_count += 1,
+            '-' => {
+                if idx != 0 {
+                    return Err(format!(
+                        "Dấu '-' trong đáp án '{}' chỉ được phép đứng ở vị trí đầu tiên (chuẩn A50).",
+                        raw.trim()
+                    ));
+                }
+            }
+            ',' => {
+                comma_count += 1;
+                if comma_count > 1 {
+                    return Err(format!(
+                        "Đáp án '{}' chỉ được phép chứa tối đa 1 dấu phẩy thập phân ','.",
+                        raw.trim()
+                    ));
+                }
+                if idx == 0 || idx == chars.len() - 1 {
+                    return Err(format!(
+                        "Dấu ',' trong đáp án '{}' không được nằm ở đầu hoặc cuối.",
+                        raw.trim()
+                    ));
+                }
+                if idx == 1 && chars[0] == '-' {
+                    return Err(format!(
+                        "Đáp án '{}' không hợp lệ (dấu ',' không thể đứng ngay sau dấu '-').",
+                        raw.trim()
+                    ));
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "Đáp án '{}' chứa ký tự '{}' không hợp lệ theo chuẩn A50 (chỉ cho phép 0-9, '-' ở đầu và ',').",
+                    raw.trim(),
+                    ch
+                ));
+            }
+        }
+    }
+
+    if digit_count == 0 {
+        return Err(format!(
+            "Đáp án '{}' phải chứa ít nhất một chữ số 0-9.",
+            raw.trim()
+        ));
+    }
+
+    Ok(normalized)
 }
 
 /// Normalizes a Part III short answer: trims whitespace, collapses spaces, converts Vietnamese
@@ -113,6 +197,7 @@ fn normalize_numeric_str(s: &str) -> String {
     stripped.to_string()
 }
 
+#[allow(dead_code)]
 pub fn parse_short_number(raw: &str) -> Option<f64> {
     let norm = normalize_short_answer(raw);
     if norm.is_empty() {
@@ -609,6 +694,34 @@ mod tests {
         };
         assert_eq!(score_true_false_group(2, &custom, 100), 40);
         assert_eq!(score_true_false_group(3, &custom, 200), 140);
+
+        // Diagnostic 0-point True/False question MUST award 0 even when all 4 statements are right!
+        assert_eq!(score_true_false_group(4, &rule, 0), 0);
+        assert_eq!(score_true_false_group(2, &rule, 0), 0);
+        assert_eq!(score_true_false_group(4, &rule, -10), 0);
+    }
+
+    #[test]
+    fn a50_short_answer_4_char_standard_validation() {
+        assert_eq!(validate_a50_short_answer("2,5").unwrap(), "2,5");
+        assert_eq!(validate_a50_short_answer("2.5").unwrap(), "2,5");
+        assert_eq!(validate_a50_short_answer("-1,5").unwrap(), "-1,5");
+        assert_eq!(validate_a50_short_answer("−0.5").unwrap(), "-0,5");
+        assert_eq!(validate_a50_short_answer("1234").unwrap(), "1234");
+        assert_eq!(validate_a50_short_answer("-999").unwrap(), "-999");
+        assert_eq!(validate_a50_short_answer(" 0 ").unwrap(), "0");
+
+        // Invalid per A50
+        assert!(validate_a50_short_answer("").is_err());
+        assert!(validate_a50_short_answer("12345").is_err());
+        assert!(validate_a50_short_answer("-12,5").is_err()); // 5 chars
+        assert!(validate_a50_short_answer("1-2").is_err()); // '-' not at index 0
+        assert!(validate_a50_short_answer(",5").is_err()); // leading comma
+        assert!(validate_a50_short_answer("5,").is_err()); // trailing comma
+        assert!(validate_a50_short_answer("-,5").is_err()); // comma after minus
+        assert!(validate_a50_short_answer("1,2,").is_err()); // multiple commas
+        assert!(validate_a50_short_answer("12a").is_err()); // alpha char
+        assert!(validate_a50_short_answer("-").is_err()); // bare minus
     }
 
     #[test]

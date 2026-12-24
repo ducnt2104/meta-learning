@@ -1,11 +1,13 @@
 use crate::error::{AppError, AppResult};
-use crate::models::Question;
+use crate::models::{Exam, ExamSection, Question, QuestionType};
+use crate::scoring::centi_to_points;
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use regex::Regex;
 use serde::Serialize;
+use serde_json::json;
 use std::collections::HashMap;
-use std::io::{Cursor, Read};
+use std::io::{Cursor, Read, Write};
 use std::sync::OnceLock;
 use uuid::Uuid;
 
@@ -580,6 +582,902 @@ fn strip_correct_markers(raw: &str) -> (String, bool) {
     (s.trim().to_string(), marked)
 }
 
+/// Minimal valid 1x1 blue PNG image bytes for embedding inside official `.docx` templates.
+const SAMPLE_DIAGRAM_PNG: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, // PNG signature
+    0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, // IHDR len + type
+    0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, // 4x4 px
+    0x08, 0x02, 0x00, 0x00, 0x00, 0x26, 0x93, 0x09, 0x29, // 8-bit RGB + CRC
+    0x00, 0x00, 0x00, 0x15, 0x49, 0x44, 0x41, 0x54, // IDAT len + type
+    0x78, 0x9C, 0x63, 0x64, 0xD8, 0xFC, 0xCF, 0x80, 0x09, 0xC6, 0x40, 0x24, 0x06, 0x06, 0x06, 0x00,
+    0x33, 0x6B, 0x05, 0xF5, 0xD5, 0xAF, 0x7A, 0x9A, // zlib + CRC
+    0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, // IEND
+    0xAE, 0x42, 0x60, 0x82,
+];
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn docx_paragraph(text: &str, bold: bool, font_size_half_pt: u32, center: bool) -> String {
+    let align = if center {
+        r#"<w:pPr><w:jc w:val="center"/></w:pPr>"#
+    } else {
+        ""
+    };
+    let b_xml = if bold { "<w:b/>" } else { "" };
+    format!(
+        r#"<w:p>{align}<w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:cs="Times New Roman"/>{b_xml}<w:sz w:val="{font_size_half_pt}"/><w:szCs w:val="{font_size_half_pt}"/></w:rPr><w:t xml:space="preserve">{}</w:t></w:r></w:p>"#,
+        xml_escape(text)
+    )
+}
+
+fn docx_image_paragraph(rel_id: &str) -> String {
+    format!(
+        r#"<w:p><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"><wp:extent cx="914400" cy="914400"/><wp:docPr id="1" name="sample_diagram.png"/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="0" name="sample_diagram.png"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="{rel_id}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="914400"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#
+    )
+}
+
+/// Builds a valid OOXML `.docx` official template branded **MetaLearn AI — Đội ngũ DNT**
+/// with directives (`@TIEU_DE`, `@MON`, `@KHOI`, `@MA_URI`, `@THOI_GIAN`, `@CHE_DO`, `@DE_CON`, `@MO_TA`),
+/// `[PHAN I]` (with embedded diagram image + `*B.` + `@GOI_Y` + `@LOI_GIAI`),
+/// `[PHAN II]` (`*a)`, `b)`, `*c)`, `d)`), and `[PHAN III]` (`Điểm: 0`, `@DAP_AN: 2,5`).
+pub fn build_official_docx_template() -> AppResult<Vec<u8>> {
+    let mut body = String::new();
+    body.push_str(&docx_paragraph(
+        "MẪU ĐỀ THI CHUẨN A50 — MetaLearn AI — Đội ngũ DNT",
+        true,
+        28,
+        true,
+    ));
+    body.push_str(&docx_paragraph(
+        "© 2026 MetaLearn AI — Phát triển bởi Đội ngũ DNT. Bảo lưu mọi quyền.",
+        false,
+        20,
+        true,
+    ));
+    body.push_str(&docx_paragraph(
+        "Địa chỉ: Xã Nam Cát Tiên, Thành phố Đồng Nai | Email: dongnaitechnology.vn@gmail.com | Hotline: 0332484932",
+        false,
+        20,
+        true,
+    ));
+    body.push_str(&docx_paragraph(
+        "@TIEU_DE: Đề minh họa chuẩn A50 — MetaLearn AI (Đội ngũ DNT)",
+        false,
+        24,
+        false,
+    ));
+    body.push_str(&docx_paragraph("@MON: Toán học", false, 24, false));
+    body.push_str(&docx_paragraph("@KHOI: Lớp 12", false, 24, false));
+    body.push_str(&docx_paragraph("@MA_URI: de-minh-hoa-a50-metalearn-ai-dnt", false, 24, false));
+    body.push_str(&docx_paragraph("@THOI_GIAN: 50", false, 24, false));
+    body.push_str(&docx_paragraph("@CHE_DO: Thi", false, 24, false));
+    body.push_str(&docx_paragraph("@DE_CON: 3 câu / 10 điểm", false, 24, false));
+    body.push_str(&docx_paragraph(
+        "@MO_TA: Mẫu đề thi chuẩn cấu trúc Bộ GD&ĐT 2025+ biên soạn bởi MetaLearn AI — Đội ngũ DNT.",
+        false,
+        24,
+        false,
+    ));
+
+    body.push_str(&docx_paragraph(
+        "[PHAN I] TRẮC NGHIỆM NHIỀU LỰA CHỌN (Điểm: 0.25)",
+        true,
+        24,
+        false,
+    ));
+    body.push_str(&docx_paragraph(
+        "Câu 1 (Điểm: 0.25 | Chủ đề: Hàm số bậc nhất): Cho đồ thị minh họa bên dưới. Nghiệm của phương trình $2x - 4 = 0$ là:",
+        false,
+        24,
+        false,
+    ));
+    body.push_str(&docx_image_paragraph("rId1"));
+    body.push_str(&docx_paragraph("A. $x = 1$", false, 24, false));
+    body.push_str(&docx_paragraph("*B. $x = 2$", true, 24, false));
+    body.push_str(&docx_paragraph("C. $x = 3$", false, 24, false));
+    body.push_str(&docx_paragraph("D. $x = 4$", false, 24, false));
+    body.push_str(&docx_paragraph(
+        "@GOI_Y: Chuyển hằng số sang vế phải rồi chia hai vế cho 2.",
+        false,
+        24,
+        false,
+    ));
+    body.push_str(&docx_paragraph(
+        "@LOI_GIAI: Ta có $2x - 4 = 0 \\Leftrightarrow 2x = 4 \\Leftrightarrow x = 2$. Chọn B.",
+        false,
+        24,
+        false,
+    ));
+
+    body.push_str(&docx_paragraph(
+        "[PHAN II] TRẮC NGHIỆM ĐÚNG/SAI (Điểm: 1.0)",
+        true,
+        24,
+        false,
+    ));
+    body.push_str(&docx_paragraph(
+        "Câu 2 (Điểm: 1.0 | Chủ đề: Khảo sát hàm số): Cho hàm số $y = x^2 - 4x + 3$. Xét tính đúng sai của các mệnh đề sau:",
+        false,
+        24,
+        false,
+    ));
+    body.push_str(&docx_paragraph("*a) Đồ thị hàm số là parabol có bề lõm hướng lên trên.", false, 24, false));
+    body.push_str(&docx_paragraph("b) Đỉnh của parabol có tọa độ $I(2; 1)$.", false, 24, false));
+    body.push_str(&docx_paragraph("*c) Hàm số cắt trục hoành tại hai điểm $x = 1$ và $x = 3$.", false, 24, false));
+    body.push_str(&docx_paragraph("d) Hàm số nghịch biến trên khoảng $(2; +\\infty)$.", false, 24, false));
+    body.push_str(&docx_paragraph(
+        "@LOI_GIAI: Đỉnh parabol là $I(2; -1)$, phương trình $x^2-4x+3=0$ có nghiệm 1 và 3, đồng biến trên $(2; +\\infty)$.",
+        false,
+        24,
+        false,
+    ));
+
+    body.push_str(&docx_paragraph(
+        "[PHAN III] TRẢ LỜI NGẮN — CHUẨN A50 (Tối đa 4 ký tự: 0-9, '-', ',')",
+        true,
+        24,
+        false,
+    ));
+    body.push_str(&docx_paragraph(
+        "Câu 3 (Điểm: 0 | Chủ đề: Khảo sát chẩn đoán): Tính giá trị biểu thức $\\frac{5}{2}$ dưới dạng số thập phân (câu khảo sát 0 điểm):",
+        false,
+        24,
+        false,
+    ));
+    body.push_str(&docx_paragraph("@DAP_AN: 2,5", false, 24, false));
+    body.push_str(&docx_paragraph(
+        "@GOI_Y: Chia 5 cho 2 và dùng dấu phẩy thập phân theo chuẩn phiếu A50.",
+        false,
+        24,
+        false,
+    ));
+    body.push_str(&docx_paragraph(
+        "@LOI_GIAI: $5 / 2 = 2,5$ (3 ký tự hợp lệ trên phiếu A50).",
+        false,
+        24,
+        false,
+    ));
+
+    let doc_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <w:body>{body}<w:sectPr/></w:body>
+</w:document>"#
+    );
+
+    let content_types = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Default Extension="png" ContentType="image/png"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>"#;
+
+    let root_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"#;
+
+    let doc_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/sample_diagram.png"/>
+</Relationships>"#;
+
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut cursor);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+
+        zw.start_file("[Content_Types].xml", opts)
+            .map_err(|e| AppError::internal(format!("ZIP err: {e}")))?;
+        zw.write_all(content_types.as_bytes())
+            .map_err(|e| AppError::internal(format!("ZIP write err: {e}")))?;
+
+        zw.start_file("_rels/.rels", opts)
+            .map_err(|e| AppError::internal(format!("ZIP err: {e}")))?;
+        zw.write_all(root_rels.as_bytes())
+            .map_err(|e| AppError::internal(format!("ZIP write err: {e}")))?;
+
+        zw.start_file("word/_rels/document.xml.rels", opts)
+            .map_err(|e| AppError::internal(format!("ZIP err: {e}")))?;
+        zw.write_all(doc_rels.as_bytes())
+            .map_err(|e| AppError::internal(format!("ZIP write err: {e}")))?;
+
+        zw.start_file("word/media/sample_diagram.png", opts)
+            .map_err(|e| AppError::internal(format!("ZIP err: {e}")))?;
+        zw.write_all(SAMPLE_DIAGRAM_PNG)
+            .map_err(|e| AppError::internal(format!("ZIP write err: {e}")))?;
+
+        zw.start_file("word/document.xml", opts)
+            .map_err(|e| AppError::internal(format!("ZIP err: {e}")))?;
+        zw.write_all(doc_xml.as_bytes())
+            .map_err(|e| AppError::internal(format!("ZIP write err: {e}")))?;
+
+        zw.finish()
+            .map_err(|e| AppError::internal(format!("ZIP finish err: {e}")))?;
+    }
+    Ok(cursor.into_inner())
+}
+
+fn col_index_to_excel_letter(mut idx: usize) -> String {
+    let mut s = String::new();
+    loop {
+        let rem = idx % 26;
+        s.insert(0, (b'A' + rem as u8) as char);
+        if idx < 26 {
+            break;
+        }
+        idx = idx / 26 - 1;
+    }
+    s
+}
+
+fn build_xlsx_sheet_xml(rows: &[Vec<&str>]) -> String {
+    let mut sheet_data = String::new();
+    for (r_idx, row) in rows.iter().enumerate() {
+        let r_num = r_idx + 1;
+        sheet_data.push_str(&format!(r#"<row r="{r_num}">"#));
+        for (c_idx, val) in row.iter().enumerate() {
+            let col_ref = format!("{}{}", col_index_to_excel_letter(c_idx), r_num);
+            sheet_data.push_str(&format!(
+                r#"<c r="{col_ref}" t="inlineStr"><is><t xml:space="preserve">{}</t></is></c>"#,
+                xml_escape(val)
+            ));
+        }
+        sheet_data.push_str("</row>");
+    }
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>{sheet_data}</sheetData>
+</worksheet>"#
+    )
+}
+
+/// Builds a valid OOXML `.xlsx` official template with 2 sheets (`CauHinhDe` and `DanhSachCauHoi`)
+/// branded **MetaLearn AI — Đội ngũ DNT**, verified round-trip with `calamine 0.30`.
+pub fn build_official_xlsx_template() -> AppResult<Vec<u8>> {
+    let cfg_rows: Vec<Vec<&str>> = vec![
+        vec!["ThuocTinh", "GiaTri"],
+        vec!["TIEU_DE", "Đề thi mẫu Excel A50 — MetaLearn AI (Đội ngũ DNT)"],
+        vec!["MON", "Toán học"],
+        vec!["CAP", "THPT"],
+        vec!["KHOI", "Lớp 12"],
+        vec!["MA_URI", "de-mau-excel-a50-metalearn-ai"],
+        vec!["THOI_GIAN", "45"],
+        vec!["CHE_DO", "Thi"],
+        vec!["MO_TA", "Mẫu Excel chuẩn A50 phát triển bởi MetaLearn AI — Đội ngũ DNT."],
+        vec!["BAN_QUYEN", "© 2026 MetaLearn AI — Phát triển bởi Đội ngũ DNT. Bảo lưu mọi quyền."],
+        vec!["DIA_CHI", "Xã Nam Cát Tiên, Thành phố Đồng Nai"],
+        vec!["EMAIL", "dongnaitechnology.vn@gmail.com"],
+        vec!["HOTLINE", "0332484932"],
+    ];
+
+    let q_rows: Vec<Vec<&str>> = vec![
+        vec![
+            "Phan",
+            "NoiDung",
+            "A",
+            "B",
+            "C",
+            "D",
+            "DapAn",
+            "Diem",
+            "ChuDe",
+            "MucDo",
+            "GoiY",
+            "LoiGiai",
+            "Anh",
+        ],
+        vec![
+            "PART_I",
+            "Nghiệm của phương trình $2x - 4 = 0$ là:",
+            "x = 1",
+            "x = 2",
+            "x = 3",
+            "x = 4",
+            "B",
+            "0.25",
+            "Phương trình bậc nhất",
+            "REMEMBER",
+            "Chuyển vế và chia cho 2.",
+            "2x = 4 => x = 2. Chọn B.",
+            "",
+        ],
+        vec![
+            "PART_II",
+            "Cho hàm số $y = x^2 - 4x + 3$. Xét các mệnh đề sau:",
+            "Đồ thị là parabol có bề lõm hướng lên.",
+            "Đỉnh parabol là I(2; 1).",
+            "Cắt trục hoành tại x = 1 và x = 3.",
+            "Nghịch biến trên (2; +∞).",
+            "Đ,S,Đ,S",
+            "1.0",
+            "Hàm số bậc hai",
+            "UNDERSTAND",
+            "Kiểm tra tọa độ đỉnh I(-b/2a; -Δ/4a).",
+            "Đỉnh là I(2; -1), nghiệm 1 và 3, đồng biến trên (2; +∞).",
+            "",
+        ],
+        vec![
+            "PART_III",
+            "Tính giá trị $5 / 2$ dưới dạng số thập phân (câu khảo sát 0 điểm):",
+            "",
+            "",
+            "",
+            "",
+            "2,5",
+            "0",
+            "Số thập phân",
+            "APPLY",
+            "Dùng dấu phẩy theo chuẩn A50.",
+            "5 / 2 = 2,5.",
+            "",
+        ],
+    ];
+
+    let sheet1_xml = build_xlsx_sheet_xml(&cfg_rows);
+    let sheet2_xml = build_xlsx_sheet_xml(&q_rows);
+
+    let content_types = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+</Types>"#;
+
+    let root_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#;
+
+    let workbook_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="CauHinhDe" sheetId="1" r:id="rId1"/>
+    <sheet name="DanhSachCauHoi" sheetId="2" r:id="rId2"/>
+  </sheets>
+</workbook>"#;
+
+    let workbook_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+</Relationships>"#;
+
+    let styles_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>
+  <fills count="1"><fill><patternFill patternType="none"/></fill></fills>
+  <borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
+  <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+  <cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs>
+</styleSheet>"#;
+
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut cursor);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+
+        for (path, content) in [
+            ("[Content_Types].xml", content_types),
+            ("_rels/.rels", root_rels),
+            ("xl/workbook.xml", workbook_xml),
+            ("xl/_rels/workbook.xml.rels", workbook_rels),
+            ("xl/styles.xml", styles_xml),
+            ("xl/worksheets/sheet1.xml", sheet1_xml.as_str()),
+            ("xl/worksheets/sheet2.xml", sheet2_xml.as_str()),
+        ] {
+            zw.start_file(path, opts)
+                .map_err(|e| AppError::internal(format!("XLSX ZIP err: {e}")))?;
+            zw.write_all(content.as_bytes())
+                .map_err(|e| AppError::internal(format!("XLSX write err: {e}")))?;
+        }
+        zw.finish()
+            .map_err(|e| AppError::internal(format!("XLSX finish err: {e}")))?;
+    }
+    Ok(cursor.into_inner())
+}
+
+/// Builds a complete official JSON exam template branded **MetaLearn AI — Đội ngũ DNT**.
+pub fn build_official_json_template() -> String {
+    let payload = json!({
+        "brand": "MetaLearn AI — Đội ngũ DNT",
+        "copyright": "© 2026 MetaLearn AI — Phát triển bởi Đội ngũ DNT. Bảo lưu mọi quyền.",
+        "address": "Xã Nam Cát Tiên, Thành phố Đồng Nai",
+        "email": "dongnaitechnology.vn@gmail.com",
+        "hotline": "0332484932",
+        "metadata": {
+            "title": "Đề minh họa JSON A50 — MetaLearn AI (Đội ngũ DNT)",
+            "description": "Mẫu JSON chuẩn cấu trúc Bộ GD&ĐT 2025+ hỗ trợ 4 dạng câu hỏi và điểm 0 chẩn đoán.",
+            "subject": "Toán học",
+            "education_level": "THPT",
+            "grade_level": "Lớp 12",
+            "custom_slug": "de-minh-hoa-json-a50-metalearn-ai",
+            "duration_minutes": 0,
+            "mode": "PRACTICE",
+            "review_policy": "IMMEDIATE_FULL"
+        },
+        "questions": [
+            {
+                "section": "PART_I",
+                "question_type": "MCQ_SINGLE",
+                "content": "Nghiệm của phương trình $2x - 4 = 0$ là:",
+                "options": ["$x = 1$", "$x = 2$", "$x = 3$", "$x = 4$"],
+                "correct_index": 1,
+                "points_centi": 25,
+                "topic_tag": "Phương trình bậc nhất",
+                "cognitive_level": "REMEMBER",
+                "hint": "Chuyển -4 sang vế phải và chia cho 2.",
+                "explanation": "Ta có $2x = 4 \\Rightarrow x = 2$. Chọn B."
+            },
+            {
+                "section": "PART_II",
+                "question_type": "TRUE_FALSE_GROUP",
+                "content": "Cho hàm số $y = x^2 - 4x + 3$. Xét tính Đúng/Sai:",
+                "true_false_items": [
+                    { "id": "a", "content": "Đồ thị là parabol bề lõm hướng lên trên.", "is_true": true },
+                    { "id": "b", "content": "Đỉnh parabol là $I(2; 1)$.", "is_true": false },
+                    { "id": "c", "content": "Đồ thị cắt trục hoành tại $x = 1$ và $x = 3$.", "is_true": true },
+                    { "id": "d", "content": "Hàm số nghịch biến trên $(2; +\\infty)$.", "is_true": false }
+                ],
+                "points_centi": 100,
+                "topic_tag": "Hàm số bậc hai",
+                "cognitive_level": "UNDERSTAND",
+                "explanation": "Đỉnh là $I(2; -1)$, cắt Ox tại 1 và 3."
+            },
+            {
+                "section": "PART_III",
+                "question_type": "SHORT_ANSWER",
+                "content": "Tính giá trị $\\frac{5}{2}$ dưới dạng số thập phân (câu khảo sát 0 điểm):",
+                "accepted_answers": ["2,5"],
+                "points_centi": 0,
+                "topic_tag": "Số học",
+                "cognitive_level": "APPLY",
+                "hint": "Dùng dấu phẩy thập phân chuẩn A50.",
+                "explanation": "$5/2 = 2,5$."
+            }
+        ]
+    });
+    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// Builds a complete official Markdown/Text exam template branded **MetaLearn AI — Đội ngũ DNT**.
+pub fn build_official_markdown_template() -> String {
+    r#"# MẪU ĐỀ THI CHUẨN A50 — MetaLearn AI — Đội ngũ DNT
+# © 2026 MetaLearn AI — Phát triển bởi Đội ngũ DNT. Bảo lưu mọi quyền.
+# Địa chỉ: Xã Nam Cát Tiên, Thành phố Đồng Nai | Email: dongnaitechnology.vn@gmail.com | Hotline: 0332484932
+
+@TIEU_DE: Đề minh họa Markdown A50 — MetaLearn AI (Đội ngũ DNT)
+@MON: Toán học
+@CAP: THPT
+@KHOI: Lớp 12
+@MA_URI: de-minh-hoa-markdown-a50-metalearn-ai
+@THOI_GIAN: 50
+@CHE_DO: Thi
+@DE_CON: 3 câu / 10 điểm
+@MO_TA: Mẫu Markdown chuẩn cấu trúc 3 phần A50 — biên soạn bởi MetaLearn AI — Đội ngũ DNT.
+
+[PHAN I] TRẮC NGHIỆM NHIỀU LỰA CHỌN (Điểm: 0.25)
+
+Câu 1 (Điểm: 0.25 | Chủ đề: Phương trình bậc nhất): Nghiệm của phương trình $2x - 4 = 0$ là:
+A. $x = 1$
+*B. $x = 2$
+C. $x = 3$
+D. $x = 4$
+@GOI_Y: Chuyển -4 sang vế phải rồi chia hai vế cho 2.
+@LOI_GIAI: Ta có $2x - 4 = 0 \Leftrightarrow x = 2$. Chọn B.
+
+[PHAN II] TRẮC NGHIỆM ĐÚNG/SAI (Điểm: 1.0)
+
+Câu 2 (Điểm: 1.0 | Chủ đề: Hàm số bậc hai): Cho hàm số $y = x^2 - 4x + 3$. Xét các mệnh đề sau:
+*a) Đồ thị hàm số là parabol có bề lõm hướng lên trên.
+b) Đỉnh của parabol có tọa độ $I(2; 1)$.
+*c) Đồ thị cắt trục hoành tại $x = 1$ và $x = 3$.
+d) Hàm số nghịch biến trên $(2; +\infty)$.
+@LOI_GIAI: Đỉnh parabol là $I(2; -1)$, đồ thị cắt trục hoành tại $x = 1$ và $x = 3$.
+
+[PHAN III] TRẢ LỜI NGẮN — CHUẨN A50 (Điểm: 0.5)
+
+Câu 3 (Điểm: 0 | Chủ đề: Khảo sát chẩn đoán): Tính giá trị $\frac{5}{2}$ dưới dạng số thập phân (câu 0 điểm):
+@DAP_AN: 2,5
+@GOI_Y: Viết bằng dấu phẩy thập phân chuẩn A50 (tối đa 4 ký tự).
+@LOI_GIAI: $5 / 2 = 2,5$.
+"#
+    .to_string()
+}
+
+/// Exports a clean B&W Vietnam Ministry (Bộ GD&ĐT) Times New Roman 12pt print-ready `.docx` exam paper
+/// split by Part I / II / III / IV + Answer Key & Grading Table page (MetaLearn AI — Đội ngũ DNT).
+pub fn build_print_exam_docx(exam: &Exam) -> AppResult<Vec<u8>> {
+    let mut body = String::new();
+    let duration_label = if exam.duration_minutes == 0 {
+        "Không giới hạn thời gian".to_string()
+    } else {
+        format!("{} phút (không kể thời gian phát đề)", exam.duration_minutes)
+    };
+    let grade_label = if !exam.grade_level.trim().is_empty() {
+        exam.grade_level.as_str()
+    } else {
+        exam.grade.as_str()
+    };
+
+    body.push_str(&docx_paragraph(
+        "BỘ GIÁO DỤC VÀ ĐÀO TẠO — ĐỀ KIỂM TRA CHUẨN A50",
+        true,
+        24,
+        true,
+    ));
+    body.push_str(&docx_paragraph(&exam.title.to_uppercase(), true, 28, true));
+    body.push_str(&docx_paragraph(
+        &format!(
+            "Môn: {} | Khối/Lớp: {} | Thời gian làm bài: {} | Mã đề: {}",
+            if exam.subject.trim().is_empty() { "Tổng hợp" } else { exam.subject.trim() },
+            if grade_label.trim().is_empty() { "Tự do" } else { grade_label.trim() },
+            duration_label,
+            exam.share_code
+        ),
+        false,
+        22,
+        true,
+    ));
+    body.push_str(&docx_paragraph(
+        "Họ và tên thí sinh: ....................................................   Số báo danh: ......................   Lớp: ............",
+        false,
+        24,
+        false,
+    ));
+
+    let sections = [
+        (ExamSection::PartI, "PHẦN I. Câu trắc nghiệm nhiều phương án lựa chọn. Thí sinh trả lời từ câu 1 đến hết phần I. Mỗi câu hỏi thí sinh chỉ chọn một phương án."),
+        (ExamSection::PartIi, "PHẦN II. Câu trắc nghiệm đúng sai. Trong mỗi ý a), b), c), d) ở mỗi câu, thí sinh chọn đúng hoặc sai."),
+        (ExamSection::PartIii, "PHẦN III. Câu trắc nghiệm trả lời ngắn (chuẩn phiếu A50 — tối đa 4 ký tự)."),
+        (ExamSection::PartIv, "PHẦN IV. Tự luận."),
+    ];
+
+    let mut answer_rows: Vec<(String, String, String)> = Vec::new();
+    let mut total_points_centi = 0i64;
+
+    for (sec, heading) in sections {
+        let qs: Vec<&Question> = exam
+            .questions
+            .iter()
+            .filter(|q| q.effective_section() == sec)
+            .collect();
+        if qs.is_empty() {
+            continue;
+        }
+        body.push_str(&docx_paragraph(heading, true, 24, false));
+
+        for (idx, q) in qs.iter().enumerate() {
+            let num = idx + 1;
+            let pts = q.effective_points_centi();
+            total_points_centi += pts;
+            let pts_str = format!("{:.2}", centi_to_points(pts));
+            body.push_str(&docx_paragraph(
+                &format!("Câu {num} ({pts_str} điểm): {}", q.content),
+                true,
+                24,
+                false,
+            ));
+            match q.question_type {
+                QuestionType::McqSingle => {
+                    for (oi, opt) in q.options.iter().enumerate() {
+                        let letter = (b'A' + (oi.min(25) as u8)) as char;
+                        body.push_str(&docx_paragraph(&format!("    {letter}. {opt}"), false, 24, false));
+                    }
+                    let cor = (b'A' + (q.correct_index.min(25) as u8)) as char;
+                    answer_rows.push((format!("Phần I — Câu {num}"), cor.to_string(), pts_str));
+                }
+                QuestionType::TrueFalseGroup => {
+                    let mut key_parts = Vec::new();
+                    for item in &q.true_false_items {
+                        body.push_str(&docx_paragraph(
+                            &format!("    {}) {}", item.id, item.content),
+                            false,
+                            24,
+                            false,
+                        ));
+                        key_parts.push(format!("{}-{}", item.id, if item.is_true { "Đ" } else { "S" }));
+                    }
+                    answer_rows.push((format!("Phần II — Câu {num}"), key_parts.join(", "), pts_str));
+                }
+                QuestionType::ShortAnswer => {
+                    body.push_str(&docx_paragraph("    Đáp án (A50 - 4 ô): [   ][   ][   ][   ]", false, 24, false));
+                    let key = q.accepted_answers.join(" ; ");
+                    answer_rows.push((format!("Phần III — Câu {num}"), key, pts_str));
+                }
+                QuestionType::Essay => {
+                    body.push_str(&docx_paragraph("    (Trình bày lời giải chi tiết vào giấy thi)", false, 24, false));
+                    let key = q.sample_answer.clone().unwrap_or_else(|| "Chấm theo biểu điểm".to_string());
+                    answer_rows.push((format!("Phần IV — Câu {num}"), key.chars().take(120).collect(), pts_str));
+                }
+            }
+        }
+    }
+
+    body.push_str(&docx_paragraph("---------- HẾT ----------", true, 24, true));
+    // Page break + Answer Key & Grading Table
+    body.push_str(r#"<w:p><w:r><w:br w:type="page"/></w:r></w:p>"#);
+    body.push_str(&docx_paragraph(
+        &format!("ĐÁP ÁN & BIỂU ĐIỂM CHẤM THI — {}", exam.title.to_uppercase()),
+        true,
+        26,
+        true,
+    ));
+    body.push_str(&docx_paragraph(
+        &format!("Tổng số câu: {} | Tổng điểm tối đa: {:.2} điểm", exam.questions.len(), centi_to_points(total_points_centi)),
+        false,
+        22,
+        true,
+    ));
+
+    body.push_str(r#"<w:tbl><w:tblPr><w:tblBorders><w:top w:val="single" w:sz="4" w:color="000000"/><w:left w:val="single" w:sz="4" w:color="000000"/><w:bottom w:val="single" w:sz="4" w:color="000000"/><w:right w:val="single" w:sz="4" w:color="000000"/><w:insideH w:val="single" w:sz="4" w:color="000000"/><w:insideV w:val="single" w:sz="4" w:color="000000"/></w:tblBorders></w:tblPr>"#);
+    body.push_str(&format!(
+        "<w:tr><w:tc>{}</w:tc><w:tc>{}</w:tc><w:tc>{}</w:tc></w:tr>",
+        docx_paragraph("Câu", true, 22, true),
+        docx_paragraph("Đáp án đúng", true, 22, true),
+        docx_paragraph("Điểm", true, 22, true),
+    ));
+    for (label, ans, pts) in answer_rows {
+        body.push_str(&format!(
+            "<w:tr><w:tc>{}</w:tc><w:tc>{}</w:tc><w:tc>{}</w:tc></w:tr>",
+            docx_paragraph(&label, false, 22, false),
+            docx_paragraph(&ans, true, 22, true),
+            docx_paragraph(&pts, false, 22, true),
+        ));
+    }
+    body.push_str("</w:tbl>");
+    body.push_str(&docx_paragraph(
+        "Xuất bản từ nền tảng MetaLearn AI — Phát triển bởi Đội ngũ DNT.",
+        false,
+        20,
+        true,
+    ));
+
+    let doc_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>{body}<w:sectPr/></w:body>
+</w:document>"#
+    );
+    let content_types = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>"#;
+    let root_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"#;
+
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut cursor);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (path, content) in [
+            ("[Content_Types].xml", content_types),
+            ("_rels/.rels", root_rels),
+            ("word/document.xml", doc_xml.as_str()),
+        ] {
+            zw.start_file(path, opts)
+                .map_err(|e| AppError::internal(format!("DOCX ZIP err: {e}")))?;
+            zw.write_all(content.as_bytes())
+                .map_err(|e| AppError::internal(format!("DOCX write err: {e}")))?;
+        }
+        zw.finish()
+            .map_err(|e| AppError::internal(format!("DOCX finish err: {e}")))?;
+    }
+    Ok(cursor.into_inner())
+}
+
+/// Exports a clean B&W print-ready HTML exam paper (Times New Roman 12pt, `@media print` page breaks)
+/// split by Part I / II / III / IV + Answer Key & Grading Table page (MetaLearn AI — Đội ngũ DNT).
+pub fn build_print_exam_html(exam: &Exam) -> String {
+    let duration_label = if exam.duration_minutes == 0 {
+        "Không giới hạn thời gian".to_string()
+    } else {
+        format!("{} phút (không kể thời gian phát đề)", exam.duration_minutes)
+    };
+    let grade_label = if !exam.grade_level.trim().is_empty() {
+        exam.grade_level.as_str()
+    } else {
+        exam.grade.as_str()
+    };
+
+    let mut sections_html = String::new();
+    let mut key_rows_html = String::new();
+    let mut total_points_centi = 0i64;
+
+    let sections = [
+        (ExamSection::PartI, "PHẦN I. Câu trắc nghiệm nhiều phương án lựa chọn"),
+        (ExamSection::PartIi, "PHẦN II. Câu trắc nghiệm đúng sai"),
+        (ExamSection::PartIii, "PHẦN III. Câu trắc nghiệm trả lời ngắn (chuẩn A50)"),
+        (ExamSection::PartIv, "PHẦN IV. Tự luận"),
+    ];
+
+    for (sec, heading) in sections {
+        let qs: Vec<&Question> = exam
+            .questions
+            .iter()
+            .filter(|q| q.effective_section() == sec)
+            .collect();
+        if qs.is_empty() {
+            continue;
+        }
+        sections_html.push_str(&format!("<h2>{}</h2>", html_escape(heading)));
+        for (idx, q) in qs.iter().enumerate() {
+            let num = idx + 1;
+            let pts = q.effective_points_centi();
+            total_points_centi += pts;
+            let pts_str = format!("{:.2}", centi_to_points(pts));
+            sections_html.push_str(&format!(
+                r#"<div class="question"><p><strong>Câu {num}</strong> <span class="pts">({pts_str} điểm)</span>: {}</p>"#,
+                html_escape(&q.content)
+            ));
+            if let Some(ref img) = q.image_url {
+                if !img.trim().is_empty() {
+                    sections_html.push_str(&format!(
+                        r#"<div class="q-img"><img src="{}" alt="Minh họa câu {num}" /></div>"#,
+                        html_escape(img)
+                    ));
+                }
+            }
+            match q.question_type {
+                QuestionType::McqSingle => {
+                    sections_html.push_str(r#"<div class="options">"#);
+                    for (oi, opt) in q.options.iter().enumerate() {
+                        let letter = (b'A' + (oi.min(25) as u8)) as char;
+                        sections_html.push_str(&format!(
+                            "<div><strong>{letter}.</strong> {}</div>",
+                            html_escape(opt)
+                        ));
+                    }
+                    sections_html.push_str("</div>");
+                    let cor = (b'A' + (q.correct_index.min(25) as u8)) as char;
+                    key_rows_html.push_str(&format!(
+                        "<tr><td>Phần I — Câu {num}</td><td class=\"center\"><strong>{cor}</strong></td><td class=\"center\">{pts_str}</td></tr>"
+                    ));
+                }
+                QuestionType::TrueFalseGroup => {
+                    sections_html.push_str(r#"<div class="tf-list">"#);
+                    let mut keys = Vec::new();
+                    for item in &q.true_false_items {
+                        sections_html.push_str(&format!(
+                            "<div><strong>{})</strong> {}</div>",
+                            html_escape(&item.id),
+                            html_escape(&item.content)
+                        ));
+                        keys.push(format!("{}-{}", item.id, if item.is_true { "Đ" } else { "S" }));
+                    }
+                    sections_html.push_str("</div>");
+                    key_rows_html.push_str(&format!(
+                        "<tr><td>Phần II — Câu {num}</td><td class=\"center\"><strong>{}</strong></td><td class=\"center\">{pts_str}</td></tr>",
+                        html_escape(&keys.join(", "))
+                    ));
+                }
+                QuestionType::ShortAnswer => {
+                    sections_html.push_str(
+                        r#"<div class="a50-boxes">Trả lời (A50): <span></span><span></span><span></span><span></span></div>"#,
+                    );
+                    let key = q.accepted_answers.join(" ; ");
+                    key_rows_html.push_str(&format!(
+                        "<tr><td>Phần III — Câu {num}</td><td class=\"center\"><strong>{}</strong></td><td class=\"center\">{pts_str}</td></tr>",
+                        html_escape(&key)
+                    ));
+                }
+                QuestionType::Essay => {
+                    sections_html.push_str(r#"<div class="essay-lines"></div>"#);
+                    let key = q
+                        .sample_answer
+                        .as_deref()
+                        .unwrap_or("Chấm theo biểu điểm");
+                    key_rows_html.push_str(&format!(
+                        "<tr><td>Phần IV — Câu {num}</td><td>{}</td><td class=\"center\">{pts_str}</td></tr>",
+                        html_escape(key)
+                    ));
+                }
+            }
+            sections_html.push_str("</div>");
+        }
+    }
+
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8" />
+<title>{title} — MetaLearn AI (Đội ngũ DNT)</title>
+<style>
+  @page {{ size: A4; margin: 18mm 18mm 18mm 20mm; }}
+  body {{ font-family: "Times New Roman", Times, serif; font-size: 12pt; line-height: 1.45; color: #000; background: #fff; max-width: 210mm; margin: 0 auto; padding: 16px; }}
+  .header-grid {{ display: flex; justify-content: space-between; border-bottom: 1.5px solid #000; padding-bottom: 8px; margin-bottom: 14px; }}
+  .header-left, .header-right {{ text-align: center; }}
+  .header-left {{ width: 42%; }} .header-right {{ width: 56%; }}
+  h1 {{ font-size: 14pt; text-transform: uppercase; margin: 4px 0; }}
+  h2 {{ font-size: 12.5pt; margin: 16px 0 8px; text-transform: uppercase; }}
+  .meta-line {{ margin: 6px 0 12px; font-style: italic; }}
+  .question {{ margin-bottom: 10px; page-break-inside: avoid; }}
+  .pts {{ font-weight: normal; font-size: 11pt; }}
+  .options {{ display: grid; grid-template-columns: 1fr 1fr; gap: 4px 18px; margin-left: 16px; }}
+  .tf-list {{ margin-left: 16px; }}
+  .a50-boxes {{ margin: 6px 0 0 16px; }}
+  .a50-boxes span {{ display: inline-block; width: 22px; height: 22px; border: 1px solid #000; margin-right: 4px; vertical-align: middle; }}
+  .essay-lines {{ height: 60px; border-bottom: 1px dotted #444; margin: 6px 16px; }}
+  .q-img img {{ max-width: 70%; max-height: 220px; border: 1px solid #ccc; margin: 6px 0; }}
+  .end-mark {{ text-align: center; font-weight: bold; margin: 24px 0 12px; }}
+  .page-break {{ page-break-before: always; border-top: 2px dashed #999; padding-top: 16px; margin-top: 24px; }}
+  @media print {{ .page-break {{ border-top: none; padding-top: 0; margin-top: 0; }} .no-print {{ display: none; }} }}
+  table {{ width: 100%; border-collapse: collapse; margin-top: 12px; }}
+  th, td {{ border: 1px solid #000; padding: 6px 8px; text-align: left; }}
+  th {{ background: #f2f2f2; text-align: center; }}
+  .center {{ text-align: center; }}
+  .footer {{ margin-top: 20px; font-size: 10pt; text-align: center; color: #333; }}
+</style>
+</head>
+<body>
+  <div class="header-grid">
+    <div class="header-left">
+      <div><strong>BỘ GIÁO DỤC VÀ ĐÀO TẠO</strong></div>
+      <div>ĐỀ KIỂM TRA CHUẨN A50</div>
+      <div>Mã đề: <strong>{code}</strong></div>
+    </div>
+    <div class="header-right">
+      <h1>{title}</h1>
+      <div>Môn: <strong>{subject}</strong> — Khối/Lớp: <strong>{grade}</strong></div>
+      <div>Thời gian làm bài: {duration}</div>
+    </div>
+  </div>
+  <div class="meta-line">Họ và tên thí sinh: .................................................... &nbsp;&nbsp; SBD: .................. &nbsp;&nbsp; Lớp: ..........</div>
+  {sections_html}
+  <div class="end-mark">---------- HẾT ----------</div>
+
+  <div class="page-break">
+    <h1 style="text-align:center;">ĐÁP ÁN &amp; BIỂU ĐIỂM CHẤM THI</h1>
+    <p style="text-align:center;">Đề: {title} | Tổng số câu: {q_count} | Tổng điểm: {total_pts:.2} điểm</p>
+    <table>
+      <thead>
+        <tr><th>Câu</th><th>Đáp án đúng</th><th>Điểm</th></tr>
+      </thead>
+      <tbody>{key_rows_html}</tbody>
+    </table>
+    <div class="footer">© 2026 MetaLearn AI — Phát triển bởi Đội ngũ DNT. Bảo lưu mọi quyền.</div>
+  </div>
+</body>
+</html>"#,
+        title = html_escape(&exam.title),
+        code = html_escape(&exam.share_code),
+        subject = html_escape(if exam.subject.trim().is_empty() { "Tổng hợp" } else { exam.subject.trim() }),
+        grade = html_escape(if grade_label.trim().is_empty() { "Tự do" } else { grade_label.trim() }),
+        duration = html_escape(&duration_label),
+        sections_html = sections_html,
+        q_count = exam.questions.len(),
+        total_pts = centi_to_points(total_points_centi),
+        key_rows_html = key_rows_html,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -655,5 +1553,94 @@ BẢNG ĐÁP ÁN
         assert!(parsed.questions[1].explanation.contains("Hà Nội"));
         assert_eq!(parsed.detected_answer_key_count, 2);
         assert!(parsed.confidence >= 0.99);
+    }
+
+    #[test]
+    fn official_docx_and_xlsx_templates_roundtrip_cleanly() {
+        // 1. Official DOCX template -> parse_docx_smart
+        let docx_bytes = build_official_docx_template().expect("build docx template");
+        assert!(docx_bytes.starts_with(b"PK\x03\x04"));
+        let parsed_docx =
+            crate::docx_parser::parse_docx_smart(&docx_bytes, None).expect("parse docx template");
+        assert_eq!(parsed_docx.extracted_media_count, 1);
+        assert_eq!(
+            parsed_docx.metadata.title.as_deref(),
+            Some("Đề minh họa chuẩn A50 — MetaLearn AI (Đội ngũ DNT)")
+        );
+        assert_eq!(parsed_docx.metadata.subject.as_deref(), Some("Toán học"));
+        assert_eq!(parsed_docx.metadata.duration_minutes, Some(50));
+        assert_eq!(parsed_docx.questions.len(), 3);
+        assert_eq!(parsed_docx.questions[0].correct_index, 1);
+        assert!(parsed_docx.questions[0].image_url.is_some());
+        assert!(!parsed_docx.questions[0].hint.is_empty());
+        assert_eq!(parsed_docx.questions[1].question_type, QuestionType::TrueFalseGroup);
+        assert_eq!(parsed_docx.questions[1].true_false_items.len(), 4);
+        assert!(parsed_docx.questions[1].true_false_items[0].is_true);
+        assert!(!parsed_docx.questions[1].true_false_items[1].is_true);
+        assert!(parsed_docx.questions[1].true_false_items[2].is_true);
+        assert!(!parsed_docx.questions[1].true_false_items[3].is_true);
+        assert_eq!(parsed_docx.questions[2].question_type, QuestionType::ShortAnswer);
+        assert_eq!(parsed_docx.questions[2].points_centi, Some(0));
+        assert_eq!(parsed_docx.questions[2].accepted_answers, vec!["2,5"]);
+
+        // 2. Official XLSX template -> parse_xlsx_smart (calamine 0.30 round-trip)
+        let xlsx_bytes = build_official_xlsx_template().expect("build xlsx template");
+        assert!(xlsx_bytes.starts_with(b"PK\x03\x04"));
+        let parsed_xlsx =
+            crate::docx_parser::parse_xlsx_smart(&xlsx_bytes).expect("parse xlsx template");
+        assert_eq!(
+            parsed_xlsx.metadata.custom_slug.as_deref(),
+            Some("de-mau-excel-a50-metalearn-ai")
+        );
+        assert_eq!(parsed_xlsx.metadata.duration_minutes, Some(45));
+        assert_eq!(parsed_xlsx.questions.len(), 3);
+        assert_eq!(parsed_xlsx.questions[0].correct_index, 1);
+        assert_eq!(parsed_xlsx.questions[1].question_type, QuestionType::TrueFalseGroup);
+        assert_eq!(parsed_xlsx.questions[1].true_false_items.len(), 4);
+        assert_eq!(parsed_xlsx.questions[2].points_centi, Some(0));
+        assert_eq!(parsed_xlsx.questions[2].accepted_answers, vec!["2,5"]);
+
+        // 3. Official JSON & MD templates round-trip
+        let json_str = build_official_json_template();
+        let parsed_json =
+            crate::docx_parser::parse_json_exam_smart(&json_str).expect("parse json template");
+        assert_eq!(parsed_json.questions.len(), 3);
+        assert_eq!(parsed_json.metadata.duration_minutes, Some(0));
+        assert_eq!(parsed_json.questions[2].points_centi, Some(0));
+
+        let md_str = build_official_markdown_template();
+        let parsed_md = crate::docx_parser::parse_plain_text_smart(&md_str);
+        assert_eq!(parsed_md.questions.len(), 3);
+        assert_eq!(parsed_md.questions[0].correct_index, 1);
+        assert_eq!(parsed_md.questions[2].points_centi, Some(0));
+        assert_eq!(parsed_md.questions[2].accepted_answers, vec!["2,5"]);
+
+        // 4. Verify verbatim brand & legal strings across ALL 4 templates
+        let docx_text = extract_docx_text(&docx_bytes).expect("docx text").0;
+        let xlsx_xml_joined = {
+            let mut archive = zip::ZipArchive::new(Cursor::new(&xlsx_bytes)).unwrap();
+            let mut s1 = String::new();
+            archive.by_name("xl/worksheets/sheet1.xml").unwrap().read_to_string(&mut s1).unwrap();
+            s1
+        };
+        for (name, haystack) in [
+            ("docx", docx_text.as_str()),
+            ("xlsx", xlsx_xml_joined.as_str()),
+            ("json", json_str.as_str()),
+            ("md", md_str.as_str()),
+        ] {
+            for required in [
+                "Đội ngũ DNT",
+                "© 2026 MetaLearn AI — Phát triển bởi Đội ngũ DNT. Bảo lưu mọi quyền.",
+                "Xã Nam Cát Tiên, Thành phố Đồng Nai",
+                "dongnaitechnology.vn@gmail.com",
+                "0332484932",
+            ] {
+                assert!(
+                    haystack.contains(required),
+                    "Template `{name}` missing required brand/legal string: {required}"
+                );
+            }
+        }
     }
 }

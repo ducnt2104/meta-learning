@@ -8,20 +8,17 @@ import {
   Pause,
   Play,
   RotateCcw,
-  ShieldAlert,
-  Sparkles,
   Timer,
+  TreePine,
   Volume2,
   VolumeX,
-  Wind,
-  Waves,
 } from 'lucide-react';
 import { api } from '@/lib/api';
 import { getGuestSessionId } from '@/lib/indexedDb';
 import { useToast } from '@/contexts/ToastContext';
 import { formatDurationSeconds } from '@/lib/format';
 
-type AudioTrack = 'off' | 'brown' | 'pink' | 'white' | 'lofi';
+type AmbientTrack = 'off' | 'rain' | 'forest' | 'lofi';
 
 interface DistractionEvent {
   reason: 'tab_switch' | 'window_blur' | 'afk';
@@ -37,21 +34,31 @@ interface FocusPreset {
 }
 
 const PRESETS: FocusPreset[] = [
-  { id: '15/3', label: '15/3 Sprint', focus: 15, brk: 3 },
+  { id: '15/3', label: '15/3', focus: 15, brk: 3 },
   { id: '25/5', label: '25/5', focus: 25, brk: 5 },
   { id: '50/10', label: '50/10', focus: 50, brk: 10 },
   { id: '90/20', label: '90/20', focus: 90, brk: 20 },
 ];
 
-const STORAGE_KEY = 'metalearn_deep_focus_v25';
+const AMBIENT_TRACKS: Array<{
+  id: Exclude<AmbientTrack, 'off'>;
+  label: string;
+  icon: React.ComponentType<{ className?: string }>;
+}> = [
+  { id: 'rain', label: 'Mưa nhẹ', icon: CloudRain },
+  { id: 'forest', label: 'Rừng đêm', icon: TreePine },
+  { id: 'lofi', label: 'Lo-fi không lời', icon: Music2 },
+];
 
-function playTone(ctx: AudioContext, f1: number, f2: number, vol = 0.14, dur = 0.85) {
+const STORAGE_KEY = 'metalearn_focus_bar_v2';
+
+function playChime(ctx: AudioContext, f1: number, f2: number, vol = 0.12, dur = 0.75) {
   try {
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     osc.type = 'sine';
     osc.frequency.setValueAtTime(f1, ctx.currentTime);
-    osc.frequency.exponentialRampToValueAtTime(f2, ctx.currentTime + 0.18);
+    osc.frequency.exponentialRampToValueAtTime(f2, ctx.currentTime + 0.16);
     gain.gain.setValueAtTime(0.001, ctx.currentTime);
     gain.gain.exponentialRampToValueAtTime(vol, ctx.currentTime + 0.04);
     gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + dur);
@@ -60,7 +67,7 @@ function playTone(ctx: AudioContext, f1: number, f2: number, vol = 0.14, dur = 0
     osc.start();
     osc.stop(ctx.currentTime + dur + 0.05);
   } catch {
-    // ignore
+    // ignore audio errors
   }
 }
 
@@ -94,21 +101,14 @@ export function StudyFocusBar({
   const [secondsLeft, setSecondsLeft] = useState<number>(saved?.secondsLeft || 25 * 60);
   const [running, setRunning] = useState<boolean>(false);
   const [cycles, setCycles] = useState<number>(saved?.cycles || 0);
-
-  // Deep Focus Distraction Guard
-  const [strictMode, setStrictMode] = useState<boolean>(saved?.strictMode ?? false);
-  const [maxDistractions, setMaxDistractions] = useState<number>(saved?.maxDistractions || 3);
-  const [graceSec, setGraceSec] = useState<number>(saved?.graceSec || 5);
-  const [guardEnabled, setGuardEnabled] = useState<boolean>(saved?.guardEnabled ?? true);
+  const [guardEnabled, setGuardEnabled] = useState<boolean>(saved?.guardEnabled ?? false);
   const [effectiveFocusSec, setEffectiveFocusSec] = useState<number>(0);
   const [totalElapsedSec, setTotalElapsedSec] = useState<number>(0);
   const [distractions, setDistractions] = useState<DistractionEvent[]>([]);
-  const [brokenFocus, setBrokenFocus] = useState<boolean>(false);
-  const [lastSummary, setLastSummary] = useState<{ purity: number; count: number; effective: number; broken: boolean } | null>(null);
 
-  // Zero-network Web Audio Synth
-  const [track, setTrack] = useState<AudioTrack>('off');
-  const [volume, setVolume] = useState(0.35);
+  // Strictly OFF by default — user explicitly opts in
+  const [track, setTrack] = useState<AmbientTrack>('off');
+  const [volume, setVolume] = useState<number>(0.35);
 
   const audioCtxRef = useRef<AudioContext | null>(null);
   const masterGainRef = useRef<GainNode | null>(null);
@@ -116,37 +116,34 @@ export function StudyFocusBar({
   const endTimeRef = useRef<number | null>(null);
   const sessionStartIsoRef = useRef<string>('');
   const awayStartedMsRef = useRef<number | null>(null);
-  const lastActivityMsRef = useRef<number>(Date.now());
   const isDistractedNowRef = useRef<boolean>(false);
   const effectiveRef = useRef<number>(0);
   const totalRef = useRef<number>(0);
   const distractionsRef = useRef<DistractionEvent[]>([]);
-  const brokenRef = useRef<boolean>(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
 
   effectiveRef.current = effectiveFocusSec;
   totalRef.current = totalElapsedSec;
   distractionsRef.current = distractions;
-  brokenRef.current = brokenFocus;
 
-  const purityPercent =
-    totalElapsedSec === 0 ? 100 : Math.round((Math.min(effectiveFocusSec, totalElapsedSec) / totalElapsedSec) * 1000) / 10;
-
-  // Persist user preferences in localStorage
   useEffect(() => {
     try {
       localStorage.setItem(
         STORAGE_KEY,
-        JSON.stringify({ mode, presetId, focusMinutes, breakMinutes, goalTopic, secondsLeft, cycles, strictMode, maxDistractions, graceSec, guardEnabled })
+        JSON.stringify({ mode, presetId, focusMinutes, breakMinutes, goalTopic, secondsLeft, cycles, guardEnabled })
       );
     } catch {
       // ignore
     }
-  }, [mode, presetId, focusMinutes, breakMinutes, goalTopic, secondsLeft, cycles, strictMode, maxDistractions, graceSec, guardEnabled]);
+  }, [mode, presetId, focusMinutes, breakMinutes, goalTopic, secondsLeft, cycles, guardEnabled]);
 
   const stopAmbientAudio = useCallback(() => {
     for (const fn of stopFnsRef.current) {
-      try { fn(); } catch { /* ignore */ }
+      try {
+        fn();
+      } catch {
+        // ignore
+      }
     }
     stopFnsRef.current = [];
     if (audioCtxRef.current) {
@@ -160,23 +157,24 @@ export function StudyFocusBar({
 
   useEffect(() => {
     if (masterGainRef.current && audioCtxRef.current) {
-      masterGainRef.current.gain.setTargetAtTime(volume * 0.28, audioCtxRef.current.currentTime, 0.08);
+      masterGainRef.current.gain.setTargetAtTime(volume * 0.25, audioCtxRef.current.currentTime, 0.08);
     }
   }, [volume]);
 
   const playAlertChime = useCallback((isWarning = false) => {
     try {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const AudioCtx =
+        window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       if (!AudioCtx) return;
       const live = audioCtxRef.current;
       if (live && live.state !== 'closed') {
         live.resume?.().catch(() => {});
-        playTone(live, isWarning ? 392 : 523.25, isWarning ? 293.66 : 659.25, isWarning ? 0.16 : 0.14);
+        playChime(live, isWarning ? 392 : 523.25, isWarning ? 293.66 : 659.25);
       } else {
         const ctx = new AudioCtx();
         ctx.resume?.().catch(() => {});
-        playTone(ctx, isWarning ? 392 : 523.25, isWarning ? 293.66 : 659.25, isWarning ? 0.16 : 0.14);
-        window.setTimeout(() => ctx.close().catch(() => {}), 1100);
+        playChime(ctx, isWarning ? 392 : 523.25, isWarning ? 293.66 : 659.25);
+        window.setTimeout(() => ctx.close().catch(() => {}), 950);
       }
     } catch {
       // ignore
@@ -184,68 +182,119 @@ export function StudyFocusBar({
   }, []);
 
   const selectTrack = useCallback(
-    (next: AudioTrack) => {
+    (next: AmbientTrack) => {
       stopAmbientAudio();
       setTrack(next);
       if (next === 'off') return;
       try {
-        const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        const AudioCtx =
+          window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
         if (!AudioCtx) return;
         const ctx = new AudioCtx();
         ctx.resume?.().catch(() => {});
         const master = ctx.createGain();
-        master.gain.value = volume * 0.28;
+        master.gain.value = volume * 0.25;
         master.connect(ctx.destination);
         audioCtxRef.current = ctx;
         masterGainRef.current = master;
 
-        if (next === 'brown' || next === 'pink' || next === 'white') {
+        if (next === 'rain') {
           const sampleRate = ctx.sampleRate;
-          const bufferSize = sampleRate * 2;
-          const buffer = ctx.createBuffer(1, bufferSize, sampleRate);
+          const buffer = ctx.createBuffer(1, sampleRate * 3, sampleRate);
           const data = buffer.getChannelData(0);
-          let b0 = 0, b1 = 0, b2 = 0, lastOut = 0;
-          for (let i = 0; i < bufferSize; i++) {
-            const white = Math.random() * 2 - 1;
-            if (next === 'brown') {
-              lastOut = (lastOut + 0.025 * white) / 1.025;
-              data[i] = lastOut * 2.8;
-            } else if (next === 'pink') {
-              b0 = 0.997 * b0 + white * 0.029;
-              b1 = 0.985 * b1 + white * 0.032;
-              b2 = 0.95 * b2 + white * 0.048;
-              data[i] = (b0 + b1 + b2 + white * 0.018) * 1.4;
-            } else {
-              data[i] = white * 0.35;
-            }
+          let b0 = 0;
+          let b1 = 0;
+          let b2 = 0;
+          for (let i = 0; i < data.length; i++) {
+            const w = Math.random() * 2 - 1;
+            b0 = 0.996 * b0 + w * 0.032;
+            b1 = 0.985 * b1 + w * 0.03;
+            b2 = 0.94 * b2 + w * 0.045;
+            data[i] = (b0 + b1 + b2) * 1.2;
           }
           const src = ctx.createBufferSource();
           src.buffer = buffer;
           src.loop = true;
           const filter = ctx.createBiquadFilter();
           filter.type = 'lowpass';
-          filter.frequency.value = next === 'brown' ? 520 : next === 'pink' ? 980 : 1600;
+          filter.frequency.value = 780;
           src.connect(filter);
           filter.connect(master);
           src.start();
-          stopFnsRef.current.push(() => { src.stop(); src.disconnect(); filter.disconnect(); });
+          stopFnsRef.current.push(() => {
+            src.stop();
+            src.disconnect();
+            filter.disconnect();
+          });
+        } else if (next === 'forest') {
+          // Gentle night forest breeze + soft distant harmonic shimmer
+          const sampleRate = ctx.sampleRate;
+          const buffer = ctx.createBuffer(1, sampleRate * 4, sampleRate);
+          const data = buffer.getChannelData(0);
+          let last = 0;
+          for (let i = 0; i < data.length; i++) {
+            const w = Math.random() * 2 - 1;
+            last = (last + 0.018 * w) / 1.018;
+            const sway = 0.72 + 0.28 * Math.sin((i / sampleRate) * 0.45);
+            data[i] = last * 2.4 * sway;
+          }
+          const src = ctx.createBufferSource();
+          src.buffer = buffer;
+          src.loop = true;
+          const filter = ctx.createBiquadFilter();
+          filter.type = 'bandpass';
+          filter.frequency.value = 340;
+          filter.Q.value = 0.7;
+          src.connect(filter);
+          filter.connect(master);
+          src.start();
+
+          // Soft night chime pulse every few seconds
+          const chirpTimer = window.setInterval(() => {
+            if (ctx.state !== 'running') return;
+            const now = ctx.currentTime;
+            const osc = ctx.createOscillator();
+            const g = ctx.createGain();
+            osc.type = 'sine';
+            osc.frequency.value = 2850 + Math.random() * 240;
+            g.gain.setValueAtTime(0.0001, now);
+            g.gain.linearRampToValueAtTime(0.014, now + 0.05);
+            g.gain.exponentialRampToValueAtTime(0.0001, now + 0.22);
+            osc.connect(g);
+            g.connect(master);
+            osc.start(now);
+            osc.stop(now + 0.25);
+          }, 2600);
+
+          stopFnsRef.current.push(() => {
+            window.clearInterval(chirpTimer);
+            src.stop();
+            src.disconnect();
+            filter.disconnect();
+          });
         } else {
+          // Lo-fi instrumental warm chords
           const chords = [
             [261.63, 329.63, 392.0, 493.88],
             [220.0, 261.63, 329.63, 392.0],
-            [174.61, 220.0, 261.63, 392.0],
+            [174.61, 220.0, 261.63, 329.63],
             [196.0, 246.94, 293.66, 392.0],
           ];
           const filter = ctx.createBiquadFilter();
           filter.type = 'lowpass';
-          filter.frequency.value = 500;
+          filter.frequency.value = 460;
           filter.connect(master);
           let idx = 0;
           let voices: Array<{ osc: OscillatorNode; g: GainNode }> = [];
           const playChord = () => {
             const now = ctx.currentTime;
             voices.forEach(({ osc, g }) => {
-              try { g.gain.setTargetAtTime(0.0001, now, 0.05); osc.stop(now + 0.25); } catch { /* ignore */ }
+              try {
+                g.gain.setTargetAtTime(0.0001, now, 0.05);
+                osc.stop(now + 0.25);
+              } catch {
+                // ignore
+              }
             });
             voices = [];
             chords[idx++ % chords.length].forEach((f, i) => {
@@ -254,8 +303,8 @@ export function StudyFocusBar({
               osc.type = i === 0 ? 'sine' : 'triangle';
               osc.frequency.value = f * 0.5;
               g.gain.setValueAtTime(0.001, now);
-              g.gain.linearRampToValueAtTime(0.11, now + 0.7);
-              g.gain.exponentialRampToValueAtTime(0.04, now + 3.5);
+              g.gain.linearRampToValueAtTime(0.095, now + 0.75);
+              g.gain.exponentialRampToValueAtTime(0.035, now + 3.6);
               osc.connect(g);
               g.connect(filter);
               osc.start();
@@ -263,10 +312,18 @@ export function StudyFocusBar({
             });
           };
           playChord();
-          const timer = window.setInterval(playChord, 3800);
+          const timer = window.setInterval(playChord, 3900);
           stopFnsRef.current.push(() => {
             window.clearInterval(timer);
-            voices.forEach(({ osc, g }) => { try { osc.stop(); osc.disconnect(); g.disconnect(); } catch { /* ignore */ } });
+            voices.forEach(({ osc, g }) => {
+              try {
+                osc.stop();
+                osc.disconnect();
+                g.disconnect();
+              } catch {
+                // ignore
+              }
+            });
             filter.disconnect();
           });
         }
@@ -278,12 +335,10 @@ export function StudyFocusBar({
   );
 
   const persistSession = useCallback(
-    (completed: boolean, broken: boolean) => {
+    (completed: boolean) => {
       const total = Math.max(1, totalRef.current);
       const eff = Math.min(total, effectiveRef.current);
       const events = distractionsRef.current;
-      const purity = Math.round((eff / total) * 1000) / 10;
-      setLastSummary({ purity, count: events.length, effective: eff, broken });
       api
         .post('/api/focus/sessions', {
           guest_session_id: getGuestSessionId(),
@@ -294,8 +349,8 @@ export function StudyFocusBar({
           effective_focus_seconds: eff,
           distraction_count: events.length,
           distraction_seconds: events.reduce((a, e) => a + e.duration_seconds, 0),
-          strict_mode: strictMode,
-          broken_focus: broken,
+          strict_mode: false,
+          broken_focus: false,
           ambient_track: track,
           distraction_events: events,
           completed,
@@ -304,10 +359,9 @@ export function StudyFocusBar({
         })
         .catch(() => {});
     },
-    [goalTopic, presetId, focusMinutes, strictMode, track]
+    [goalTopic, presetId, focusMinutes, track]
   );
 
-  // Command Palette quick trigger hook
   useEffect(() => {
     const onQuickStart = (ev: Event) => {
       const detail = (ev as CustomEvent<{ minutes?: number; brk?: number }>).detail;
@@ -321,18 +375,16 @@ export function StudyFocusBar({
       setEffectiveFocusSec(0);
       setTotalElapsedSec(0);
       setDistractions([]);
-      setBrokenFocus(false);
       sessionStartIsoRef.current = new Date().toISOString();
       endTimeRef.current = Date.now() + mins * 60 * 1000;
       setRunning(true);
       setExpanded(true);
-      toast.info(`Đã bắt đầu phiên Deep Focus ${mins} phút!`);
+      toast.info(`Đã bắt đầu phiên tập trung ${mins} phút.`);
     };
     window.addEventListener('metalearn:start-pomodoro', onQuickStart);
     return () => window.removeEventListener('metalearn:start-pomodoro', onQuickStart);
   }, [toast]);
 
-  // Close expanded popover on outside click
   useEffect(() => {
     if (!expanded) return;
     const onDown = (e: MouseEvent) => {
@@ -344,7 +396,6 @@ export function StudyFocusBar({
     return () => document.removeEventListener('mousedown', onDown);
   }, [expanded]);
 
-  // Wall-clock tick + Effective Focus vs Distraction/AFK Guard
   useEffect(() => {
     if (!running) {
       endTimeRef.current = null;
@@ -357,65 +408,29 @@ export function StudyFocusBar({
       sessionStartIsoRef.current = new Date().toISOString();
     }
 
-    const markActivity = () => {
-      lastActivityMsRef.current = Date.now();
-    };
-    const recordDistraction = (reason: 'tab_switch' | 'window_blur' | 'afk', durationSec: number) => {
-      if (durationSec < graceSec) return;
-      const ev: DistractionEvent = {
-        reason,
-        started_at: new Date(Date.now() - durationSec * 1000).toISOString(),
-        duration_seconds: Math.round(durationSec),
-      };
-      setDistractions((prev) => {
-        const next = [...prev, ev];
-        if (strictMode && next.length >= maxDistractions && !brokenRef.current) {
-          setBrokenFocus(true);
-          toast.error(`Strict Mode: Rời màn hình ${next.length} lần — phiên đã đánh dấu gián đoạn (Broken Focus)!`);
-        }
-        return next;
-      });
-      playAlertChime(true);
-      if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
-        try {
-          new Notification('MetaLearn Deep Focus', {
-            body: `Bạn vừa rời phiên học ${Math.round(durationSec)}s. Quay lại để giữ Focus Purity Score cao nhé!`,
-          });
-        } catch { /* ignore */ }
-      }
-    };
-
-    const handleAwayStart = () => {
+    const onVis = () => {
       if (!guardEnabled || mode !== 'focus') return;
-      if (awayStartedMsRef.current === null) {
+      if (document.hidden) {
         awayStartedMsRef.current = Date.now();
         isDistractedNowRef.current = true;
-      }
-    };
-    const handleAwayEnd = (reason: 'tab_switch' | 'window_blur') => {
-      if (awayStartedMsRef.current !== null) {
+      } else if (awayStartedMsRef.current !== null) {
         const awaySec = (Date.now() - awayStartedMsRef.current) / 1000;
         awayStartedMsRef.current = null;
         isDistractedNowRef.current = false;
-        if (guardEnabled && mode === 'focus' && awaySec >= graceSec) {
-          recordDistraction(reason, awaySec);
+        if (awaySec >= 5) {
+          setDistractions((prev) => [
+            ...prev,
+            {
+              reason: 'tab_switch',
+              started_at: new Date(Date.now() - awaySec * 1000).toISOString(),
+              duration_seconds: Math.round(awaySec),
+            },
+          ]);
+          playAlertChime(true);
         }
       }
     };
-
-    const onVis = () => {
-      if (document.hidden) handleAwayStart();
-      else handleAwayEnd('tab_switch');
-    };
-    const onBlur = () => handleAwayStart();
-    const onFocus = () => handleAwayEnd('window_blur');
-
-    window.addEventListener('mousemove', markActivity, { passive: true });
-    window.addEventListener('keydown', markActivity, { passive: true });
-    window.addEventListener('scroll', markActivity, { passive: true });
     document.addEventListener('visibilitychange', onVis);
-    window.addEventListener('blur', onBlur);
-    window.addEventListener('focus', onFocus);
 
     const t = window.setInterval(() => {
       if (endTimeRef.current === null) return;
@@ -423,47 +438,35 @@ export function StudyFocusBar({
       setSecondsLeft(remaining);
       if (mode === 'focus') {
         setTotalElapsedSec((prev) => prev + 1);
-        const isAfk = guardEnabled && Date.now() - lastActivityMsRef.current > 180_000; // >3 min idle
-        if (!isDistractedNowRef.current && !isAfk) {
+        if (!isDistractedNowRef.current) {
           setEffectiveFocusSec((prev) => prev + 1);
-        } else if (isAfk && !isDistractedNowRef.current) {
-          isDistractedNowRef.current = true;
-          recordDistraction('afk', 180);
         }
       }
     }, 1000);
 
     return () => {
       window.clearInterval(t);
-      window.removeEventListener('mousemove', markActivity);
-      window.removeEventListener('keydown', markActivity);
-      window.removeEventListener('scroll', markActivity);
       document.removeEventListener('visibilitychange', onVis);
-      window.removeEventListener('blur', onBlur);
-      window.removeEventListener('focus', onFocus);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [running, mode, guardEnabled, graceSec, strictMode, maxDistractions]);
+  }, [running, mode, guardEnabled, secondsLeft, playAlertChime]);
 
-  // Complete cycle
   useEffect(() => {
     if (!running || secondsLeft > 0) return;
     playAlertChime(false);
     if (mode === 'focus') {
-      persistSession(true, brokenRef.current);
+      persistSession(true);
       setCycles((c) => c + 1);
       const nextSec = breakMinutes * 60;
       endTimeRef.current = Date.now() + nextSec * 1000;
       setMode('break');
       setSecondsLeft(nextSec);
-      toast.success('Hoàn thành 1 phiên tập trung! Nghỉ ngơi nhẹ nhàng nhé.');
+      toast.success('Hoàn thành phiên tập trung! Hãy nghỉ mắt vài phút nhé.');
     } else {
       const nextSec = focusMinutes * 60;
       endTimeRef.current = Date.now() + nextSec * 1000;
       setEffectiveFocusSec(0);
       setTotalElapsedSec(0);
       setDistractions([]);
-      setBrokenFocus(false);
       sessionStartIsoRef.current = new Date().toISOString();
       setMode('focus');
       setSecondsLeft(nextSec);
@@ -481,19 +484,14 @@ export function StudyFocusBar({
     setEffectiveFocusSec(0);
     setTotalElapsedSec(0);
     setDistractions([]);
-    setBrokenFocus(false);
   };
 
   const toggleRunning = () => {
     setRunning((prev) => {
       if (!prev) {
-        if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
-          Notification.requestPermission().catch(() => {});
-        }
         const base = secondsLeft > 0 ? secondsLeft : (mode === 'focus' ? focusMinutes : breakMinutes) * 60;
         if (secondsLeft <= 0) setSecondsLeft(base);
         if (totalElapsedSec === 0) sessionStartIsoRef.current = new Date().toISOString();
-        lastActivityMsRef.current = Date.now();
         endTimeRef.current = Date.now() + base * 1000;
         return true;
       }
@@ -504,56 +502,60 @@ export function StudyFocusBar({
 
   const resetTimer = () => {
     if (totalElapsedSec >= 60 && mode === 'focus') {
-      persistSession(false, brokenFocus);
+      persistSession(false);
     }
     endTimeRef.current = null;
     setRunning(false);
     setEffectiveFocusSec(0);
     setTotalElapsedSec(0);
     setDistractions([]);
-    setBrokenFocus(false);
     setSecondsLeft((mode === 'focus' ? focusMinutes : breakMinutes) * 60);
   };
 
   const popoverPanel = expanded && (
     <div
-      className={`w-80 space-y-3 rounded-2xl border border-zinc-200 bg-white p-4 text-xs shadow-2xl dark:border-zinc-800 dark:bg-zinc-900 ${
+      className={`card w-72 space-y-3 p-4 text-xs shadow-2xl ${
         variant === 'sidebar'
-          ? 'absolute bottom-0 left-full z-[90] ml-2'
-          : 'absolute bottom-full left-0 z-[90] mb-2'
+          ? 'absolute bottom-0 left-full z-[70] ml-2'
+          : 'absolute bottom-full left-0 z-[70] mb-2'
       }`}
     >
       <div className="flex items-center justify-between">
         <div>
-          <p className="font-semibold text-zinc-900 dark:text-zinc-100">Deep Focus Engine</p>
-          <p className="text-[11px] text-zinc-500">
-            Purity: <strong className={`font-mono ${purityPercent >= 85 ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600'}`}>{purityPercent}%</strong> • Phân tâm: <strong className="font-mono">{distractions.length}</strong>
+          <p className="font-semibold text-ink">Chế độ Học tập trung</p>
+          <p className="text-[11px] text-ink-muted">
+            Chu kỳ xong: <strong className="font-mono tabular-nums text-ink">{cycles}</strong>
           </p>
         </div>
-        <button type="button" onClick={resetTimer} className="rounded-lg p-1.5 text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800" title="Đặt lại & lưu phiên">
+        <button
+          type="button"
+          onClick={resetTimer}
+          className="rounded-lg p-1.5 text-ink-muted hover:bg-surface-muted hover:text-ink"
+          title="Đặt lại đồng hồ"
+          aria-label="Đặt lại đồng hồ"
+        >
           <RotateCcw className="h-3.5 w-3.5" />
         </button>
       </div>
 
-      {/* Goal Input */}
       <input
         className="input py-1.5 text-xs"
-        placeholder="Mục tiêu phiên học (vd: DP C++ Knapsack)"
+        placeholder="Mục tiêu phiên học (tùy chọn)..."
         value={goalTopic}
         onChange={(e) => setGoalTopic(e.target.value)}
       />
 
-      {/* Presets */}
-      <div className="grid grid-cols-4 gap-1">
+      {/* 4 Pomodoro presets */}
+      <div className="grid grid-cols-4 gap-1.5">
         {PRESETS.map((p) => (
           <button
             key={p.id}
             type="button"
             onClick={() => applyPreset(p)}
-            className={`rounded-lg border py-1 text-[10px] font-semibold transition-colors ${
+            className={`rounded-lg border py-1.5 font-mono text-[11px] font-semibold transition-colors ${
               presetId === p.id
-                ? 'border-accent-500 bg-accent-50 text-accent-700 dark:border-accent-600 dark:bg-accent-950/60 dark:text-accent-300'
-                : 'border-zinc-200 text-zinc-600 hover:bg-zinc-50 dark:border-zinc-700 dark:text-zinc-300'
+                ? 'border-accent-500 bg-accent-50 text-accent-700 dark:bg-accent-950/60 dark:text-accent-300'
+                : 'border-line text-ink-secondary hover:bg-surface-muted'
             }`}
           >
             {p.label}
@@ -561,78 +563,50 @@ export function StudyFocusBar({
         ))}
       </div>
 
-      {/* Focus / Break & Strict Guard */}
-      <div className="space-y-1.5 rounded-xl border border-zinc-200 bg-zinc-50/70 p-2.5 dark:border-zinc-800 dark:bg-zinc-950/60">
-        <label className="flex items-center justify-between text-[11px]">
-          <span>Chống rời tab / AFK (ân hạn {graceSec}s)</span>
-          <input type="checkbox" checked={guardEnabled} onChange={(e) => setGuardEnabled(e.target.checked)} className="rounded" />
-        </label>
-        <label className="flex items-center justify-between text-[11px]">
-          <span className="inline-flex items-center gap-1">
-            <ShieldAlert className="h-3 w-3 text-rose-500" /> Strict Mode (tối đa {maxDistractions} lần)
-          </span>
-          <input type="checkbox" checked={strictMode} onChange={(e) => setStrictMode(e.target.checked)} className="rounded" />
-        </label>
-        <div className="flex items-center justify-between gap-2 pt-1">
-          <span className="text-[10px] text-zinc-500">Ân hạn (giây)</span>
-          <div className="flex gap-1">
-            {[5, 10].map((g) => (
-              <button key={g} type="button" onClick={() => setGraceSec(g)} className={`rounded border px-2 py-0.5 text-[10px] ${graceSec === g ? 'border-accent-500 text-accent-600' : 'border-zinc-300 dark:border-zinc-700'}`}>{g}s</button>
-            ))}
-          </div>
-          <span className="text-[10px] text-zinc-500">Max K</span>
-          <input type="number" min={1} max={10} value={maxDistractions} onChange={(e) => setMaxDistractions(Math.max(1, Number(e.target.value) || 3))} className="w-10 rounded border border-zinc-300 bg-white px-1 py-0.5 text-center text-[10px] dark:border-zinc-700 dark:bg-zinc-900" />
-        </div>
-      </div>
+      <label className="flex cursor-pointer items-center justify-between rounded-lg border border-line bg-surface-muted/40 px-2.5 py-2 text-[11px] text-ink-secondary">
+        <span>Nhắc nhẹ khi rời tab học</span>
+        <input
+          type="checkbox"
+          checked={guardEnabled}
+          onChange={(e) => setGuardEnabled(e.target.checked)}
+          className="h-3.5 w-3.5 rounded accent-accent-600"
+        />
+      </label>
 
       {onToggleZen && (
         <button
           type="button"
-          onClick={() => {
-            onToggleZen();
-            if (!zenMode) document.documentElement.requestFullscreen?.().catch(() => {});
-            else if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-          }}
+          onClick={() => onToggleZen()}
           className={`flex w-full items-center justify-center gap-1.5 rounded-lg border py-1.5 text-[11px] font-semibold transition-colors ${
             zenMode
-              ? 'border-amber-400 bg-amber-50 text-amber-800 dark:border-amber-700 dark:bg-amber-950/60 dark:text-amber-300'
-              : 'border-zinc-200 text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800'
+              ? 'border-accent-500 bg-accent-50 text-accent-700 dark:bg-accent-950/60 dark:text-accent-300'
+              : 'border-line text-ink-secondary hover:bg-surface-muted'
           }`}
         >
           <Maximize2 className="h-3.5 w-3.5" />
-          {zenMode ? 'Thoát chế độ Zen Focus' : 'Bật chế độ Zen Lock (Ẩn sidebar)'}
+          {zenMode ? 'Hiện lại thanh điều hướng' : 'Chế độ Tập trung sâu'}
         </button>
       )}
 
-      {brokenFocus && (
-        <p className="rounded-lg bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-700 dark:bg-rose-950/50 dark:text-rose-300">
-          Phiên này đã bị đánh dấu <strong>Broken Focus</strong> do vượt quá {maxDistractions} lần rời tab.
-        </p>
-      )}
-
-      {lastSummary && (
-        <div className="rounded-lg bg-emerald-50/80 px-2.5 py-1.5 text-[11px] text-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-200">
-          Phiên gần nhất: Tập trung thực <strong>{formatDurationSeconds(lastSummary.effective)}</strong> • Purity <strong>{lastSummary.purity}%</strong> ({lastSummary.count} phân tâm)
-        </div>
-      )}
-
-      {/* Ambient Web Audio Synth */}
-      <div className="space-y-1.5 border-t border-zinc-200 pt-2.5 dark:border-zinc-800">
+      {/* Opt-in Ambient Sound (OFF by default) */}
+      <div className="space-y-2 border-t border-line pt-2.5">
         <div className="flex items-center justify-between">
-          <span className="font-semibold text-zinc-800 dark:text-zinc-200">Âm thanh nền (Web Audio)</span>
-          {track !== 'off' && (
-            <button type="button" onClick={() => selectTrack('off')} className="inline-flex items-center gap-1 text-[10px] text-rose-600 hover:underline">
-              <VolumeX className="h-3 w-3" /> Tắt
+          <span className="font-semibold text-ink">Âm thanh nền</span>
+          {track !== 'off' ? (
+            <button
+              type="button"
+              onClick={() => selectTrack('off')}
+              className="inline-flex items-center gap-1 rounded-md bg-status-danger/10 px-2 py-0.5 text-[11px] font-semibold text-status-danger hover:opacity-85"
+            >
+              <VolumeX className="h-3 w-3" />
+              Tắt âm
             </button>
+          ) : (
+            <span className="text-[11px] text-ink-muted">Đang tắt</span>
           )}
         </div>
-        <div className="grid grid-cols-4 gap-1">
-          {[
-            { id: 'brown' as AudioTrack, label: 'Mưa', icon: CloudRain },
-            { id: 'pink' as AudioTrack, label: 'Pink', icon: Waves },
-            { id: 'white' as AudioTrack, label: 'White', icon: Wind },
-            { id: 'lofi' as AudioTrack, label: 'Lo-fi', icon: Music2 },
-          ].map((opt) => {
+        <div className="grid grid-cols-3 gap-1.5">
+          {AMBIENT_TRACKS.map((opt) => {
             const Icon = opt.icon;
             const active = track === opt.id;
             return (
@@ -640,64 +614,71 @@ export function StudyFocusBar({
                 key={opt.id}
                 type="button"
                 onClick={() => selectTrack(active ? 'off' : opt.id)}
-                className={`flex flex-col items-center gap-0.5 rounded-lg border py-1.5 text-[10px] font-medium ${
+                className={`flex flex-col items-center gap-1 rounded-lg border px-1.5 py-2 text-center text-[10px] font-medium transition-colors ${
                   active
-                    ? 'border-emerald-400 bg-emerald-50 text-emerald-800 dark:border-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
-                    : 'border-zinc-200 text-zinc-600 hover:bg-zinc-50 dark:border-zinc-700 dark:text-zinc-300'
+                    ? 'border-status-success bg-status-success/10 text-status-success'
+                    : 'border-line text-ink-secondary hover:bg-surface-muted'
                 }`}
               >
                 <Icon className="h-3.5 w-3.5" />
-                {opt.label}
+                <span className="leading-tight">{opt.label}</span>
               </button>
             );
           })}
         </div>
         {track !== 'off' && (
-          <div className="flex items-center gap-2">
-            <Volume2 className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
-            <input type="range" min={0.05} max={1} step={0.05} value={volume} onChange={(e) => setVolume(Number(e.target.value))} className="w-full accent-emerald-600" />
+          <div className="flex items-center gap-2 pt-0.5">
+            <Volume2 className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
+            <input
+              type="range"
+              min={0.05}
+              max={1}
+              step={0.05}
+              value={volume}
+              onChange={(e) => setVolume(Number(e.target.value))}
+              className="w-full accent-accent-600"
+              aria-label="Âm lượng âm thanh nền"
+            />
+            <span className="w-8 text-right font-mono text-[10px] tabular-nums text-ink-muted">
+              {Math.round(volume * 100)}%
+            </span>
           </div>
         )}
       </div>
-
-      <p className="flex items-center justify-between text-[10px] text-zinc-400">
-        <span>Chu kỳ hoàn thành: <strong className="font-mono text-zinc-700 dark:text-zinc-200">{cycles}</strong></span>
-        <span className="inline-flex items-center gap-1"><Sparkles className="h-3 w-3" /> Zero-network audio</span>
-      </p>
     </div>
   );
 
   if (variant === 'sidebar') {
     return (
-      <div ref={containerRef} className="relative mb-2.5">
-        <div className={`flex items-center justify-between gap-2 rounded-xl border px-2.5 py-2 ${brokenFocus ? 'border-rose-300 bg-rose-50/70 dark:border-rose-900 dark:bg-rose-950/30' : 'border-zinc-200 bg-zinc-50/80 dark:border-zinc-800 dark:bg-zinc-900/90'}`}>
+      <div ref={containerRef} className="relative mb-2">
+        <div className="flex items-center justify-between gap-2 rounded-xl border border-line bg-surface-muted/60 px-2.5 py-1.5">
           <button
             type="button"
             onClick={toggleRunning}
             className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-accent-600 text-white hover:bg-accent-700"
-            title={running ? 'Tạm dừng Deep Focus' : 'Bắt đầu Deep Focus'}
+            title={running ? 'Tạm dừng Pomodoro' : 'Bắt đầu Pomodoro'}
+            aria-label={running ? 'Tạm dừng Pomodoro' : 'Bắt đầu Pomodoro'}
           >
             {running ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
           </button>
           <button
             type="button"
             onClick={() => setExpanded((e) => !e)}
-            className="flex min-w-0 flex-1 items-center justify-between gap-1 text-xs font-medium text-zinc-800 dark:text-zinc-100"
+            className="flex min-w-0 flex-1 items-center justify-between gap-1 text-xs font-medium text-ink"
             aria-expanded={expanded}
           >
             <span className="flex items-center gap-1.5">
-              <Timer className="h-3.5 w-3.5 text-accent-600 dark:text-accent-400" />
+              <Timer className="h-3.5 w-3.5 text-accent-600" />
               <span className="font-mono font-semibold tabular-nums">{formatDurationSeconds(secondsLeft)}</span>
-              <span className="text-[10px] text-zinc-500">{mode === 'focus' ? 'Học' : 'Nghỉ'}</span>
+              <span className="text-[10px] text-ink-muted">{mode === 'focus' ? 'Học' : 'Nghỉ'}</span>
             </span>
             <span className="flex items-center gap-1">
-              {totalElapsedSec > 0 && (
-                <span className="rounded bg-emerald-100 px-1 py-0.5 font-mono text-[9px] font-semibold text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
-                  {Math.round(purityPercent)}%
-                </span>
+              {track !== 'off' && <Volume2 className="h-3 w-3 text-status-success" />}
+              {expanded ? (
+                <ChevronDown className="h-3.5 w-3.5 text-ink-muted" />
+              ) : (
+                <ChevronUp className="h-3.5 w-3.5 text-ink-muted" />
               )}
-              {track !== 'off' && <Volume2 className="h-3 w-3 text-emerald-500" />}
-              {expanded ? <ChevronDown className="h-3.5 w-3.5 text-zinc-400" /> : <ChevronUp className="h-3.5 w-3.5 text-zinc-400" />}
             </span>
           </button>
         </div>
@@ -707,13 +688,17 @@ export function StudyFocusBar({
   }
 
   return (
-    <div ref={containerRef} className="no-print fixed bottom-4 left-4 z-50 w-fit max-w-[calc(100vw-2rem)]" data-no-print="true">
+    <div
+      ref={containerRef}
+      className="no-print fixed bottom-20 left-3 z-30 w-fit max-w-[calc(100vw-6rem)] lg:bottom-5 lg:left-5"
+      data-no-print="true"
+    >
       {popoverPanel}
-      <div className="flex items-center gap-2 rounded-2xl border border-zinc-200 bg-white/95 px-3 py-2 shadow-lg dark:border-zinc-800 dark:bg-zinc-900/95">
+      <div className="flex items-center gap-2 rounded-full border border-line bg-surface/95 px-2.5 py-1.5 shadow-md">
         <button
           type="button"
           onClick={toggleRunning}
-          className="flex h-7 w-7 items-center justify-center rounded-lg bg-accent-600 text-white hover:bg-accent-700"
+          className="flex h-7 w-7 items-center justify-center rounded-full bg-accent-600 text-white hover:bg-accent-700"
           aria-label={running ? 'Tạm dừng Pomodoro' : 'Bắt đầu Pomodoro'}
         >
           {running ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
@@ -721,12 +706,13 @@ export function StudyFocusBar({
         <button
           type="button"
           onClick={() => setExpanded((e) => !e)}
-          className="flex items-center gap-2 text-xs font-medium text-zinc-800 dark:text-zinc-100"
+          className="flex items-center gap-1.5 pr-1 text-xs font-medium text-ink"
+          aria-expanded={expanded}
         >
-          <Timer className="h-3.5 w-3.5 text-accent-600 dark:text-accent-400" />
+          <Timer className="h-3.5 w-3.5 text-accent-600" />
           <span className="font-mono font-semibold tabular-nums">{formatDurationSeconds(secondsLeft)}</span>
-          <span className="text-[11px] text-zinc-500">{mode === 'focus' ? 'Học' : 'Nghỉ'}</span>
-          {expanded ? <ChevronDown className="h-3.5 w-3.5 text-zinc-400" /> : <ChevronUp className="h-3.5 w-3.5 text-zinc-400" />}
+          {track !== 'off' && <Volume2 className="h-3 w-3 text-status-success" />}
+          {expanded ? <ChevronDown className="h-3.5 w-3.5 text-ink-muted" /> : <ChevronUp className="h-3.5 w-3.5 text-ink-muted" />}
         </button>
       </div>
     </div>

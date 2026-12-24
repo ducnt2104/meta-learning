@@ -1,28 +1,70 @@
 use crate::access::parse_public_register_role;
 use crate::auth::{
-    hash_password, normalize_email, normalize_username, sign_jwt, verify_password, AuthUser,
+    constant_time_eq, generate_otp_6, hash_otp, hash_password, is_valid_email, normalize_email,
+    normalize_username, sign_jwt, verify_password, AuthUser, ClientIp,
 };
+use crate::email::OtpPurpose;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    now_iso, AnswerEntry, LearningPath, QuestionTiming, Role, Submission, User, UserPublic,
+    now_iso, AnswerEntry, EmailOtpDoc, LearningPath, QuestionTiming, Submission, User, UserPublic,
 };
 use crate::state::AppState;
 use axum::extract::State;
 use axum::Json;
-use mongodb::bson::doc;
+use mongodb::bson::{doc, DateTime as BsonDateTime};
+use mongodb::Database;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+const OTP_TTL_SECONDS: i64 = 300; // 5 minutes
+const OTP_COOLDOWN_SECONDS: u64 = 60;
+const OTP_MAX_PER_HOUR: usize = 5;
+const OTP_MAX_ATTEMPTS: u32 = 5;
+
+const ALLOWED_EDUCATION_LEVELS: &[&str] = &["TIEU_HOC", "THCS", "THPT", "DAI_HOC", "TU_HOC"];
+
+#[derive(Deserialize)]
+pub struct RequestOtpRequest {
+    pub email: String,
+    pub purpose: String, // "register" | "reset_password"
+}
+
+#[derive(Serialize)]
+pub struct RequestOtpResponse {
+    pub sent: bool,
+    pub expires_in_seconds: i64,
+    pub cooldown_seconds: u64,
+}
 
 #[derive(Deserialize)]
 pub struct RegisterRequest {
     pub username: String,
-    #[serde(default)]
     pub email: String,
+    pub otp_code: String,
     pub password: String,
     pub full_name: String,
-    /// Allowed values: `STUDENT` (default) or `TEACHER`. `ADMIN` is strictly rejected with 403.
+    /// Allowed values: `STUDENT` or `TEACHER`. `ADMIN` is strictly rejected with 403.
     #[serde(default)]
     pub role: Option<String>,
+    pub education_level: String,
+    pub grade_level: String,
+    #[serde(default)]
+    pub school_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct ResetPasswordRequest {
+    pub email: String,
+    pub otp_code: String,
+    pub new_password: String,
+}
+
+#[derive(Deserialize)]
+pub struct UpdateProfileRequest {
+    pub full_name: Option<String>,
+    pub education_level: Option<String>,
+    pub grade_level: Option<String>,
+    pub school_name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -103,6 +145,246 @@ pub struct SyncGuestResponse {
     pub synced_submissions: usize,
 }
 
+fn normalize_education_level(raw: &str) -> AppResult<String> {
+    let norm = raw.trim().to_ascii_uppercase();
+    if ALLOWED_EDUCATION_LEVELS.contains(&norm.as_str()) {
+        Ok(norm)
+    } else {
+        Err(AppError::validation(
+            "INVALID_EDUCATION_LEVEL",
+            "Cấp học phải là một trong: TIEU_HOC, THCS, THPT, DAI_HOC hoặc TU_HOC.",
+        ))
+    }
+}
+
+fn validate_otp_format(raw: &str) -> AppResult<String> {
+    let code = raw.trim();
+    if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) {
+        return Err(AppError::validation(
+            "INVALID_OTP_FORMAT",
+            "Mã OTP phải gồm đúng 6 chữ số.",
+        ));
+    }
+    Ok(code.to_string())
+}
+
+/// Atomically verifies a 6-digit OTP against MongoDB `email_otps` with max-5-attempts locking.
+async fn verify_and_consume_otp(
+    db: &Database,
+    jwt_secret: &str,
+    email: &str,
+    purpose: OtpPurpose,
+    otp_code: &str,
+) -> AppResult<()> {
+    let col = db.collection::<EmailOtpDoc>("email_otps");
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    let Some(otp_doc) = col
+        .find_one(doc! {
+            "email": email,
+            "purpose": purpose.as_str(),
+            "consumed": false,
+        })
+        .sort(doc! { "created_at": -1 })
+        .await?
+    else {
+        return Err(AppError::validation(
+            "INVALID_OTP",
+            "Mã OTP không tồn tại hoặc đã hết hạn. Vui lòng yêu cầu gửi lại mã mới.",
+        ));
+    };
+
+    if otp_doc.expires_at.timestamp_millis() <= now_ms {
+        return Err(AppError::validation(
+            "OTP_EXPIRED",
+            "Mã OTP đã hết hạn (quá 5 phút). Vui lòng yêu cầu mã mới.",
+        ));
+    }
+
+    let max_att = otp_doc.max_attempts.max(1);
+    if otp_doc.attempts >= max_att {
+        return Err(AppError::rate_limited(
+            "Mã OTP đã bị khóa do nhập sai quá 5 lần. Vui lòng yêu cầu gửi mã OTP mới.",
+        ));
+    }
+
+    let expected_hash = hash_otp(email, purpose.as_str(), otp_code, jwt_secret);
+    if !constant_time_eq(&otp_doc.code_hash, &expected_hash) {
+        let _ = col
+            .update_one(
+                doc! { "id": &otp_doc.id },
+                doc! { "$inc": { "attempts": 1_i32 } },
+            )
+            .await;
+        let next_attempts = otp_doc.attempts + 1;
+        let remaining = max_att.saturating_sub(next_attempts);
+        if remaining == 0 {
+            return Err(AppError::rate_limited(
+                "Bạn đã nhập sai mã OTP 5 lần. Mã này đã bị khóa, vui lòng yêu cầu mã mới.",
+            ));
+        }
+        return Err(AppError::validation(
+            "INVALID_OTP",
+            format!("Mã OTP không chính xác. Bạn còn {remaining} lần thử."),
+        ));
+    }
+
+    // Atomic verify & consume guard against concurrent replay
+    let consume_res = col
+        .update_one(
+            doc! {
+                "id": &otp_doc.id,
+                "consumed": false,
+                "attempts": { "$lt": max_att as i64 },
+                "expires_at": { "$gt": BsonDateTime::now() }
+            },
+            doc! {
+                "$set": {
+                    "consumed": true,
+                    "consumed_at": now_iso(),
+                }
+            },
+        )
+        .await?;
+
+    if consume_res.modified_count == 0 {
+        return Err(AppError::validation(
+            "INVALID_OTP",
+            "Mã OTP đã được sử dụng hoặc hết hạn. Vui lòng yêu cầu mã mới.",
+        ));
+    }
+
+    Ok(())
+}
+
+/// `POST /api/auth/request-otp`
+pub async fn request_otp(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    Json(req): Json<RequestOtpRequest>,
+) -> AppResult<Json<RequestOtpResponse>> {
+    let email = normalize_email(&req.email);
+    if !is_valid_email(&email) {
+        return Err(AppError::validation(
+            "INVALID_EMAIL",
+            "Địa chỉ email không hợp lệ. Vui lòng kiểm tra lại.",
+        ));
+    }
+    let purpose = OtpPurpose::parse(&req.purpose).ok_or_else(|| {
+        AppError::validation(
+            "INVALID_PURPOSE",
+            "Mục đích OTP phải là 'register' hoặc 'reset_password'.",
+        )
+    })?;
+
+    // 1. Check in-memory sliding-window cooldown (60s) & hourly limit (5/h per email & per IP)
+    if let Err((_wait, msg)) = state.otp_limiter.check_allowed(
+        &email,
+        &ip,
+        OTP_COOLDOWN_SECONDS,
+        OTP_MAX_PER_HOUR,
+    ) {
+        return Err(AppError::rate_limited(msg));
+    }
+
+    let db = state.db.get().await?;
+    let users = db.collection::<User>("users");
+    let otps = db.collection::<EmailOtpDoc>("email_otps");
+
+    // 2. Also verify MongoDB-backed 60s cooldown so restarts cannot bypass cooldown
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    if let Some(latest) = otps
+        .find_one(doc! { "email": &email, "purpose": purpose.as_str() })
+        .sort(doc! { "created_at": -1 })
+        .await?
+    {
+        let elapsed_ms = now_ms - latest.created_at.timestamp_millis();
+        if elapsed_ms >= 0 && elapsed_ms < (OTP_COOLDOWN_SECONDS as i64 * 1000) {
+            let wait = ((OTP_COOLDOWN_SECONDS as i64 * 1000 - elapsed_ms) / 1000).max(1);
+            return Err(AppError::rate_limited(format!(
+                "Vui lòng chờ {wait} giây trước khi yêu cầu gửi lại mã OTP."
+            )));
+        }
+    }
+
+    // 3. Domain account checks
+    let recipient_name: Option<String> = match purpose {
+        OtpPurpose::Register => {
+            if users.find_one(doc! { "email": &email }).await?.is_some() {
+                return Err(AppError::conflict(
+                    "Email này đã được đăng ký tài khoản. Vui lòng đăng nhập hoặc dùng Quên mật khẩu.",
+                ));
+            }
+            None
+        }
+        OtpPurpose::ResetPassword => {
+            let user = users
+                .find_one(doc! { "email": &email })
+                .await?
+                .ok_or_else(|| {
+                    AppError::not_found(
+                        "Không tìm thấy tài khoản nào được đăng ký bằng địa chỉ email này.",
+                    )
+                })?;
+            if !user.is_active {
+                return Err(AppError::forbidden(
+                    "ACCOUNT_DISABLED",
+                    "Tài khoản của bạn đang bị khóa. Vui lòng liên hệ quản trị viên.",
+                ));
+            }
+            Some(user.full_name)
+        }
+    };
+
+    // 4. Generate CSPRNG 6-digit OTP and store SHA-256 hash with 5-minute TTL
+    let otp_code = generate_otp_6();
+    let code_hash = hash_otp(&email, purpose.as_str(), &otp_code, &state.config.jwt_secret);
+    let otp_id = Uuid::new_v4().to_string();
+
+    // Invalidate previous unconsumed OTPs for same email+purpose
+    let _ = otps
+        .update_many(
+            doc! { "email": &email, "purpose": purpose.as_str(), "consumed": false },
+            doc! { "$set": { "consumed": true, "consumed_at": now_iso() } },
+        )
+        .await;
+
+    let otp_doc = EmailOtpDoc {
+        id: otp_id.clone(),
+        email: email.clone(),
+        purpose: purpose.as_str().to_string(),
+        code_hash,
+        attempts: 0,
+        max_attempts: OTP_MAX_ATTEMPTS,
+        consumed: false,
+        consumed_at: None,
+        request_ip: ip.clone(),
+        created_at: BsonDateTime::from_millis(now_ms),
+        expires_at: BsonDateTime::from_millis(now_ms + OTP_TTL_SECONDS * 1000),
+    };
+    otps.insert_one(&otp_doc).await?;
+
+    // 5. Deliver real email via Resend HTTPS API / SMTP fallback
+    if let Err(err) = state
+        .email
+        .send_otp(&email, &otp_code, purpose, recipient_name.as_deref())
+        .await
+    {
+        // Roll back OTP document so user is not stuck in cooldown when mail provider errors
+        let _ = otps.delete_one(doc! { "id": &otp_id }).await;
+        return Err(err);
+    }
+
+    state.otp_limiter.record_sent(&email, &ip);
+
+    Ok(Json(RequestOtpResponse {
+        sent: true,
+        expires_in_seconds: OTP_TTL_SECONDS,
+        cooldown_seconds: OTP_COOLDOWN_SECONDS,
+    }))
+}
+
+/// `POST /api/auth/register` — Strictly requires verified Email OTP + education profile.
 pub async fn register(
     State(state): State<AppState>,
     Json(req): Json<RegisterRequest>,
@@ -130,30 +412,54 @@ pub async fn register(
         ));
     }
     let full_name = req.full_name.trim().to_string();
-    if full_name.is_empty() {
+    if full_name.is_empty() || full_name.chars().count() > 100 {
         return Err(AppError::validation(
             "INVALID_NAME",
-            "Vui lòng nhập họ và tên.",
+            "Vui lòng nhập họ và tên hợp lệ (tối đa 100 ký tự).",
         ));
     }
     let email = normalize_email(&req.email);
-    if !email.is_empty() && (!email.contains('@') || !email.contains('.')) {
+    if !is_valid_email(&email) {
         return Err(AppError::validation(
             "INVALID_EMAIL",
-            "Địa chỉ email không hợp lệ.",
+            "Vui lòng nhập địa chỉ email hợp lệ để xác thực OTP.",
         ));
     }
+    let otp_code = validate_otp_format(&req.otp_code)?;
     let role = parse_public_register_role(req.role.as_deref())?;
+    let education_level = normalize_education_level(&req.education_level)?;
+    let grade_level = req.grade_level.trim().to_string();
+    if grade_level.is_empty() || grade_level.chars().count() > 60 {
+        return Err(AppError::validation(
+            "INVALID_GRADE_LEVEL",
+            "Vui lòng chọn khối lớp hoặc bậc học của bạn.",
+        ));
+    }
+    let school_name = req
+        .school_name
+        .map(|s| s.trim().chars().take(120).collect::<String>())
+        .filter(|s| !s.is_empty());
 
     let db = state.db.get().await?;
     let users = db.collection::<User>("users");
 
+    // Pre-check duplicates BEFORE consuming OTP so a taken username doesn't waste a valid OTP
     if users.find_one(doc! { "username": &username }).await?.is_some() {
         return Err(AppError::conflict("Tên đăng nhập này đã được sử dụng."));
     }
-    if !email.is_empty() && users.find_one(doc! { "email": &email }).await?.is_some() {
+    if users.find_one(doc! { "email": &email }).await?.is_some() {
         return Err(AppError::conflict("Email này đã được đăng ký."));
     }
+
+    // Atomic OTP verification & consumption (NEVER creates unverified account!)
+    verify_and_consume_otp(
+        &db,
+        &state.config.jwt_secret,
+        &email,
+        OtpPurpose::Register,
+        &otp_code,
+    )
+    .await?;
 
     let now = now_iso();
     let user = User {
@@ -161,10 +467,14 @@ pub async fn register(
         username,
         email,
         full_name,
-        // Strictly STUDENT or TEACHER only (ADMIN rejected above with 403)
         role,
         password_hash: hash_password(&req.password)?,
         is_active: true,
+        email_verified: true,
+        education_level,
+        grade_level,
+        school_name,
+        token_version: 0,
         created_at: now.clone(),
         updated_at: now,
     };
@@ -175,6 +485,128 @@ pub async fn register(
         token,
         user: UserPublic::from(user),
     }))
+}
+
+/// `POST /api/auth/reset-password` — Real Email OTP password reset + JWT invalidation via `token_version`.
+pub async fn reset_password(
+    State(state): State<AppState>,
+    Json(req): Json<ResetPasswordRequest>,
+) -> AppResult<Json<serde_json::Value>> {
+    let email = normalize_email(&req.email);
+    if !is_valid_email(&email) {
+        return Err(AppError::validation(
+            "INVALID_EMAIL",
+            "Địa chỉ email không hợp lệ.",
+        ));
+    }
+    let otp_code = validate_otp_format(&req.otp_code)?;
+    if req.new_password.len() < 6 {
+        return Err(AppError::validation(
+            "WEAK_PASSWORD",
+            "Mật khẩu mới phải có ít nhất 6 ký tự.",
+        ));
+    }
+
+    let db = state.db.get().await?;
+    let users = db.collection::<User>("users");
+    let user = users
+        .find_one(doc! { "email": &email })
+        .await?
+        .ok_or_else(|| AppError::not_found("Không tìm thấy tài khoản gắn với email này."))?;
+
+    if !user.is_active {
+        return Err(AppError::forbidden(
+            "ACCOUNT_DISABLED",
+            "Tài khoản của bạn đang bị khóa. Vui lòng liên hệ quản trị viên.",
+        ));
+    }
+
+    verify_and_consume_otp(
+        &db,
+        &state.config.jwt_secret,
+        &email,
+        OtpPurpose::ResetPassword,
+        &otp_code,
+    )
+    .await?;
+
+    let new_hash = hash_password(&req.new_password)?;
+    users
+        .update_one(
+            doc! { "id": &user.id },
+            doc! {
+                "$set": {
+                    "password_hash": new_hash,
+                    "email_verified": true,
+                    "updated_at": now_iso(),
+                },
+                "$inc": { "token_version": 1_i32 }
+            },
+        )
+        .await?;
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "message": "Đặt lại mật khẩu thành công. Các phiên đăng nhập cũ đã được đăng xuất để bảo vệ tài khoản của bạn."
+    })))
+}
+
+/// `PATCH /api/auth/profile` — Update display name & education metadata.
+pub async fn update_profile(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(req): Json<UpdateProfileRequest>,
+) -> AppResult<Json<UserPublic>> {
+    let mut set_doc = doc! { "updated_at": now_iso() };
+
+    if let Some(full_name) = req.full_name {
+        let trimmed = full_name.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > 100 {
+            return Err(AppError::validation(
+                "INVALID_NAME",
+                "Họ và tên phải từ 1 đến 100 ký tự.",
+            ));
+        }
+        set_doc.insert("full_name", trimmed);
+    }
+
+    if let Some(edu) = req.education_level {
+        let normalized = normalize_education_level(&edu)?;
+        set_doc.insert("education_level", normalized);
+    }
+
+    if let Some(grade) = req.grade_level {
+        let trimmed = grade.trim();
+        if trimmed.chars().count() > 60 {
+            return Err(AppError::validation(
+                "INVALID_GRADE_LEVEL",
+                "Khối lớp tối đa 60 ký tự.",
+            ));
+        }
+        set_doc.insert("grade_level", trimmed);
+    }
+
+    if let Some(school) = req.school_name {
+        let trimmed: String = school.trim().chars().take(120).collect();
+        if trimmed.is_empty() {
+            set_doc.insert("school_name", mongodb::bson::Bson::Null);
+        } else {
+            set_doc.insert("school_name", trimmed);
+        }
+    }
+
+    let db = state.db.get().await?;
+    let users = db.collection::<User>("users");
+    users
+        .update_one(doc! { "id": &auth.user.id }, doc! { "$set": set_doc })
+        .await?;
+
+    let updated = users
+        .find_one(doc! { "id": &auth.user.id })
+        .await?
+        .ok_or_else(|| AppError::not_found("Không tìm thấy tài khoản."))?;
+
+    Ok(Json(UserPublic::from(updated)))
 }
 
 pub async fn login(
@@ -247,7 +679,9 @@ pub async fn change_password(
         )
         .await?;
 
-    Ok(Json(serde_json::json!({ "ok": true, "message": "Đổi mật khẩu thành công." })))
+    Ok(Json(
+        serde_json::json!({ "ok": true, "message": "Đổi mật khẩu thành công." }),
+    ))
 }
 
 pub async fn sync_guest(
@@ -265,7 +699,6 @@ pub async fn sync_guest(
     let subs_col = db.collection::<Submission>("submissions");
     let now = now_iso();
 
-    // 1. Attach any existing server-side guest learning paths matching guest_session_id
     let update_paths = paths_col
         .update_many(
             doc! { "guest_session_id": &guest_id, "user_id": null },
@@ -274,7 +707,6 @@ pub async fn sync_guest(
         .await?;
     let mut synced_paths = update_paths.modified_count as usize;
 
-    // Also attach existing guest submissions
     let update_subs = subs_col
         .update_many(
             doc! { "guest_session_id": &guest_id, "student_id": null },
@@ -283,7 +715,6 @@ pub async fn sync_guest(
         .await?;
     let mut synced_submissions = update_subs.modified_count as usize;
 
-    // 2. Import offline-created IndexedDB learning paths safely under auth user (idempotent, bounded)
     for mut p in req.learning_paths.into_iter().take(50) {
         let client_id = p.client_id.clone().unwrap_or_else(|| p.id.clone());
         if client_id.is_empty() {
@@ -313,7 +744,6 @@ pub async fn sync_guest(
         }
     }
 
-    // 3. Import offline-created local submissions safely (never overwrite server-graded ones)
     for raw in req.local_submissions.into_iter().take(100) {
         let client_id = raw.client_id.clone().unwrap_or_else(|| raw.id.clone());
         if client_id.is_empty() {
@@ -386,12 +816,6 @@ pub async fn sync_guest(
     }))
 }
 
-pub async fn demo_accounts(
-    State(state): State<AppState>,
-) -> Json<Vec<crate::seed::DemoAccountView>> {
-    Json(crate::seed::demo_accounts_list(&state.config))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -414,5 +838,16 @@ mod tests {
         assert_eq!(parsed.local_submissions[0].score, None);
         assert!(parsed.local_submissions[0].answers.is_empty());
         assert_eq!(parsed.local_submissions[0].correct_count, None);
+    }
+
+    #[test]
+    fn validates_education_level_and_otp_format() {
+        assert_eq!(normalize_education_level("thpt").unwrap(), "THPT");
+        assert_eq!(normalize_education_level("TIEU_HOC").unwrap(), "TIEU_HOC");
+        assert!(normalize_education_level("INVALID").is_err());
+
+        assert_eq!(validate_otp_format(" 012345 ").unwrap(), "012345");
+        assert!(validate_otp_format("12345").is_err());
+        assert!(validate_otp_format("12345a").is_err());
     }
 }

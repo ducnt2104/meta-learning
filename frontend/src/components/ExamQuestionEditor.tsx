@@ -1,7 +1,8 @@
-import { useState } from 'react';
-import { Trash2, Eye, EyeOff, Plus, CheckCircle2, Pin } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { AlertTriangle, CheckCircle2, Eye, EyeOff, Pin, Plus, Trash2 } from 'lucide-react';
 import { MathText } from './MathText';
 import { RichQuestionContent } from './RichQuestionContent';
+import { A50ShortAnswerInput, validateA50ShortAnswer } from './A50ShortAnswerInput';
 import { optionLetter } from '@/lib/format';
 import { createId } from '@/lib/id';
 import type { CognitiveLevel, Difficulty, ExamSection, Question, QuestionType } from '@/types';
@@ -14,17 +15,46 @@ interface ExamQuestionEditorProps {
   onDelete: () => void;
 }
 
+function defaultCentiFor(t: QuestionType): number {
+  if (t === 'TRUE_FALSE_GROUP') return 100;
+  if (t === 'SHORT_ANSWER') return 50;
+  if (t === 'ESSAY') return 200;
+  return 25;
+}
+
 export function ExamQuestionEditor({ question, index, onChange, onDelete }: ExamQuestionEditorProps) {
   const [preview, setPreview] = useState(false);
   const qt: QuestionType = question.question_type || 'MCQ_SINGLE';
-  const pointsFloat = ((question.points_centi ?? defaultCentiFor(qt)) / 100);
+  const pointsCenti =
+    question.points_centi !== undefined && question.points_centi !== null
+      ? question.points_centi
+      : defaultCentiFor(qt);
+  const pointsFloat = pointsCenti / 100;
 
-  function defaultCentiFor(t: QuestionType): number {
-    if (t === 'TRUE_FALSE_GROUP') return 100;
-    if (t === 'SHORT_ANSWER') return 50;
-    if (t === 'ESSAY') return 200;
-    return 25;
-  }
+  // Local text buffer for Part III accepted_answers so typing `;` and spaces never gets stripped
+  const joinedAccepted = (question.accepted_answers || []).join('; ');
+  const [shortAnswerRaw, setShortAnswerRaw] = useState(joinedAccepted);
+
+  useEffect(() => {
+    const parsedLocal = shortAnswerRaw
+      .split(';')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .join('; ');
+    if (parsedLocal !== joinedAccepted) {
+      setShortAnswerRaw(joinedAccepted);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [joinedAccepted]);
+
+  const handleShortAnswerRawChange = (raw: string) => {
+    setShortAnswerRaw(raw);
+    const parsed = raw
+      .split(';')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    onChange({ ...question, accepted_answers: parsed });
+  };
 
   const handleTypeChange = (nextType: QuestionType) => {
     const secMap: Record<QuestionType, ExamSection> = {
@@ -38,9 +68,15 @@ export function ExamQuestionEditor({ question, index, onChange, onDelete }: Exam
       question_type: nextType,
       section: secMap[nextType],
       points_centi: defaultCentiFor(nextType),
-      options: nextType === 'MCQ_SINGLE' ? (question.options?.length >= 2 ? question.options : ['', '', '', '']) : question.options,
+      options:
+        nextType === 'MCQ_SINGLE'
+          ? question.options?.length >= 2
+            ? question.options
+            : ['', '', '', '']
+          : question.options,
       true_false_items:
-        nextType === 'TRUE_FALSE_GROUP' && (!question.true_false_items || question.true_false_items.length === 0)
+        nextType === 'TRUE_FALSE_GROUP' &&
+        (!question.true_false_items || question.true_false_items.length === 0)
           ? [
               { id: 'a', content: '', is_true: true },
               { id: 'b', content: '', is_true: false },
@@ -48,9 +84,11 @@ export function ExamQuestionEditor({ question, index, onChange, onDelete }: Exam
               { id: 'd', content: '', is_true: false },
             ]
           : question.true_false_items,
-      accepted_answers: nextType === 'SHORT_ANSWER' ? question.accepted_answers || [] : question.accepted_answers,
+      accepted_answers:
+        nextType === 'SHORT_ANSWER' ? question.accepted_answers || [] : question.accepted_answers,
       rubric_criteria:
-        nextType === 'ESSAY' && (!question.rubric_criteria || question.rubric_criteria.length === 0)
+        nextType === 'ESSAY' &&
+        (!question.rubric_criteria || question.rubric_criteria.length === 0)
           ? [{ id: createId('rub'), description: 'Trình bày lập luận đúng', max_score_centi: 100 }]
           : question.rubric_criteria,
       allow_essay_images: nextType === 'ESSAY' ? true : question.allow_essay_images,
@@ -84,11 +122,18 @@ export function ExamQuestionEditor({ question, index, onChange, onDelete }: Exam
     onChange({ ...question, options: next, correct_index: nextCorrect });
   };
 
+  // Validate Part III answers against A50 4-char rule
+  const acceptedAnswers = question.accepted_answers || [];
+  const primaryShortAnswer = acceptedAnswers[0] || '';
+  const a50Issues = acceptedAnswers
+    .map((ans) => ({ ans, check: validateA50ShortAnswer(ans) }))
+    .filter((item) => !item.check.valid);
+
   return (
     <div className="card p-4 sm:p-5">
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
-          <span className="inline-flex h-7 items-center rounded-lg bg-zinc-900 px-2.5 font-mono text-xs font-semibold text-white dark:bg-zinc-100 dark:text-zinc-900">
+          <span className="inline-flex h-7 items-center rounded-lg bg-ink px-2.5 font-mono text-xs font-semibold text-ink-inverse">
             Câu {index + 1}
           </span>
           <select
@@ -98,17 +143,18 @@ export function ExamQuestionEditor({ question, index, onChange, onDelete }: Exam
           >
             <option value="MCQ_SINGLE">Phần I — Trắc nghiệm A/B/C/D</option>
             <option value="TRUE_FALSE_GROUP">Phần II — Đúng/Sai (a/b/c/d)</option>
-            <option value="SHORT_ANSWER">Phần III — Trả lời ngắn</option>
-            <option value="ESSAY">Phần IV — Tự luận (AI chấm)</option>
+            <option value="SHORT_ANSWER">Phần III — Trả lời ngắn A50</option>
+            <option value="ESSAY">Phần IV — Tự luận</option>
           </select>
           <select
             value={question.cognitive_level || 'UNDERSTAND'}
             onChange={(e) => {
               const cg = e.target.value as CognitiveLevel;
-              const diff: Difficulty = cg === 'REMEMBER' ? 'easy' : cg === 'UNDERSTAND' ? 'medium' : 'hard';
+              const diff: Difficulty =
+                cg === 'REMEMBER' ? 'easy' : cg === 'UNDERSTAND' ? 'medium' : 'hard';
               onChange({ ...question, cognitive_level: cg, difficulty: diff });
             }}
-            className="rounded-lg border border-zinc-200 bg-white px-2 py-1 text-xs font-medium text-zinc-700 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-300"
+            className="rounded-lg border border-line bg-surface px-2 py-1 text-xs font-medium text-ink-secondary"
           >
             {(Object.keys(COGNITIVE_LABELS) as CognitiveLevel[]).map((cg) => (
               <option key={cg} value={cg}>
@@ -116,31 +162,42 @@ export function ExamQuestionEditor({ question, index, onChange, onDelete }: Exam
               </option>
             ))}
           </select>
-          <label className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 px-2 py-1 text-xs dark:border-zinc-700">
-            <span className="text-zinc-500">Điểm:</span>
+          <label
+            className="inline-flex items-center gap-1 rounded-lg border border-line px-2 py-1 text-xs"
+            title="Nhập 0 để đặt câu khảo sát (không tính điểm)"
+          >
+            <span className="text-ink-muted">Điểm:</span>
             <input
               type="number"
               step="0.05"
-              min="0.05"
+              min="0"
               max="20"
-              className="w-14 bg-transparent font-mono text-xs font-semibold outline-none tabular-nums"
+              className="w-14 bg-transparent font-mono text-xs font-semibold text-ink outline-none tabular-nums"
               value={pointsFloat}
               onChange={(e) => {
-                const v = Math.max(0.05, Number(e.target.value) || 0.25);
-                onChange({ ...question, points_centi: Math.round(v * 100) });
+                const rawNum = Number(e.target.value);
+                const clamped = Number.isFinite(rawNum) ? Math.max(0, rawNum) : 0;
+                onChange({ ...question, points_centi: Math.round(clamped * 100) });
               }}
             />
           </label>
+          {pointsCenti === 0 && (
+            <span className="badge-neutral text-[10px]">Khảo sát (0đ)</span>
+          )}
           <input
             type="text"
             value={question.topic_tag || ''}
             onChange={(e) => onChange({ ...question, topic_tag: e.target.value })}
             placeholder="Chủ đề"
-            className="hidden w-32 rounded-lg border border-zinc-200 bg-white px-2 py-1 text-xs placeholder:text-zinc-400 sm:block dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-300"
+            className="hidden w-32 rounded-lg border border-line bg-surface px-2 py-1 text-xs text-ink placeholder:text-ink-muted sm:block"
           />
         </div>
         <div className="flex items-center gap-1">
-          <button type="button" onClick={() => setPreview((p) => !p)} className="btn-ghost px-2.5 py-1.5 text-xs">
+          <button
+            type="button"
+            onClick={() => setPreview((p) => !p)}
+            className="btn-ghost px-2.5 py-1.5 text-xs"
+          >
             {preview ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
             {preview ? 'Sửa' : 'Xem trước'}
           </button>
@@ -156,13 +213,13 @@ export function ExamQuestionEditor({ question, index, onChange, onDelete }: Exam
       </div>
 
       {preview ? (
-        <div className="space-y-3 rounded-xl border border-zinc-200 bg-zinc-50/70 p-4 dark:border-zinc-800 dark:bg-zinc-950/60">
+        <div className="space-y-3 rounded-xl border border-line bg-surface-muted/50 p-4">
           <RichQuestionContent
             content={question.content}
             imageUrl={question.image_url}
             mermaidDiagram={question.mermaid_diagram}
             interactiveGraph={question.interactive_graph}
-            className="text-sm font-medium text-zinc-900 dark:text-zinc-100"
+            className="exam-question-stem font-medium text-ink"
           />
           {qt === 'MCQ_SINGLE' && (
             <div className="grid gap-2 sm:grid-cols-2">
@@ -173,8 +230,8 @@ export function ExamQuestionEditor({ question, index, onChange, onDelete }: Exam
                     key={oi}
                     className={`flex items-start gap-2 rounded-lg border px-3 py-2 text-sm ${
                       isCorrect
-                        ? 'border-emerald-300 bg-emerald-50 text-emerald-900 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-200'
-                        : 'border-zinc-200 bg-white text-zinc-700 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300'
+                        ? 'border-emerald-400 bg-emerald-50 text-emerald-900 dark:border-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-200'
+                        : 'border-line bg-surface text-ink-secondary'
                     }`}
                   >
                     <span className="font-mono text-xs font-semibold">{optionLetter(oi)}.</span>
@@ -186,9 +243,12 @@ export function ExamQuestionEditor({ question, index, onChange, onDelete }: Exam
             </div>
           )}
           {qt === 'TRUE_FALSE_GROUP' && (
-            <div className="space-y-1.5 text-xs">
+            <div className="space-y-1.5 text-sm">
               {(question.true_false_items || []).map((it, si) => (
-                <div key={it.id} className="flex items-center justify-between gap-2 rounded-lg border border-zinc-200 bg-white px-3 py-2 dark:border-zinc-800 dark:bg-zinc-900">
+                <div
+                  key={it.id}
+                  className="flex items-center justify-between gap-2 rounded-lg border border-line bg-surface px-3 py-2"
+                >
                   <span>
                     <strong className="mr-1 font-mono">{String.fromCharCode(97 + si)})</strong>
                     <MathText text={it.content} />
@@ -201,16 +261,29 @@ export function ExamQuestionEditor({ question, index, onChange, onDelete }: Exam
             </div>
           )}
           {qt === 'SHORT_ANSWER' && (
-            <div className="text-xs">
-              Đáp án chấp nhận:{' '}
-              <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-400">
-                {(question.accepted_answers || []).join(' | ') || '(Chưa đặt)'}
-              </span>
+            <div className="space-y-2">
+              <A50ShortAnswerInput
+                label="Xem trước hiển thị 4 ô A50"
+                value={primaryShortAnswer}
+                unit={question.unit}
+                preview
+                showValidation={false}
+                status="correct"
+                size="sm"
+              />
+              {acceptedAnswers.length > 1 && (
+                <p className="text-xs text-ink-muted">
+                  Tất cả đáp án chấp nhận:{' '}
+                  <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-400">
+                    {acceptedAnswers.join(' | ')}
+                  </span>
+                </p>
+              )}
             </div>
           )}
           {question.explanation && (
-            <div className="rounded-lg border border-accent-200 bg-accent-50/60 p-3 text-xs text-zinc-700 dark:border-accent-900/50 dark:bg-accent-950/30 dark:text-zinc-300">
-              <strong className="mr-1 font-semibold">Giải thích:</strong>
+            <div className="rounded-lg border border-accent-200 bg-accent-50/60 p-3 text-xs text-ink-secondary dark:border-accent-900/50 dark:bg-accent-950/30">
+              <strong className="mr-1 font-semibold text-ink">Giải thích:</strong>
               <MathText text={question.explanation} />
             </div>
           )}
@@ -218,7 +291,7 @@ export function ExamQuestionEditor({ question, index, onChange, onDelete }: Exam
       ) : (
         <div className="space-y-3">
           <div>
-            <label className="label">Nội dung câu hỏi (Markdown + LaTeX `$...$`)</label>
+            <label className="label">Nội dung câu hỏi (hỗ trợ công thức toán `$...$`)</label>
             <textarea
               className="input min-h-[76px] resize-y"
               value={question.content}
@@ -230,9 +303,15 @@ export function ExamQuestionEditor({ question, index, onChange, onDelete }: Exam
           {qt === 'MCQ_SINGLE' && (
             <div className="space-y-2">
               <div className="flex items-center justify-between">
-                <label className="label mb-0">Các phương án (chọn chữ cái = đáp án đúng · ghim để cố định khi trộn)</label>
+                <label className="label mb-0">
+                  Các phương án (chọn chữ cái = đáp án đúng · ghim để cố định khi trộn)
+                </label>
                 {question.options.length < 6 && (
-                  <button type="button" onClick={addOption} className="inline-flex items-center gap-1 text-xs font-medium text-accent-600 hover:underline dark:text-accent-400">
+                  <button
+                    type="button"
+                    onClick={addOption}
+                    className="inline-flex items-center gap-1 text-xs font-medium text-accent-600 hover:underline dark:text-accent-400"
+                  >
                     <Plus className="h-3.5 w-3.5" /> Thêm phương án
                   </button>
                 )}
@@ -249,7 +328,7 @@ export function ExamQuestionEditor({ question, index, onChange, onDelete }: Exam
                         className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border font-mono text-xs font-semibold ${
                           isCorrect
                             ? 'border-emerald-500 bg-emerald-600 text-white'
-                            : 'border-zinc-200 bg-zinc-50 text-zinc-600 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300'
+                            : 'border-line bg-surface-muted text-ink-secondary'
                         }`}
                       >
                         {optionLetter(oi)}
@@ -264,12 +343,20 @@ export function ExamQuestionEditor({ question, index, onChange, onDelete }: Exam
                         type="button"
                         onClick={() => togglePin(oi)}
                         title={pinned ? 'Bỏ ghim vị trí' : 'Ghim cố định vị trí khi trộn đề'}
-                        className={`rounded p-1.5 ${pinned ? 'text-amber-600 bg-amber-50 dark:bg-amber-950/50' : 'text-zinc-400 hover:text-zinc-700'}`}
+                        className={`rounded p-1.5 ${
+                          pinned
+                            ? 'bg-amber-50 text-amber-600 dark:bg-amber-950/50'
+                            : 'text-ink-muted hover:text-ink'
+                        }`}
                       >
                         <Pin className="h-3.5 w-3.5" />
                       </button>
                       {question.options.length > 2 && (
-                        <button type="button" onClick={() => removeOption(oi)} className="rounded p-1.5 text-zinc-400 hover:text-rose-600">
+                        <button
+                          type="button"
+                          onClick={() => removeOption(oi)}
+                          className="rounded p-1.5 text-ink-muted hover:text-rose-600"
+                        >
                           <Trash2 className="h-3.5 w-3.5" />
                         </button>
                       )}
@@ -283,11 +370,13 @@ export function ExamQuestionEditor({ question, index, onChange, onDelete }: Exam
           {qt === 'TRUE_FALSE_GROUP' && (
             <div className="space-y-2">
               <p className="label mb-0">
-                4 mệnh đề Đúng/Sai (Thang Bộ GD&ĐT mặc định: 1/4 = 0.1đ · 2/4 = 0.25đ · 3/4 = 0.5đ · 4/4 = 1.0đ)
+                4 mệnh đề Đúng/Sai (Thang chuẩn Bộ GD&ĐT: 1/4 = 0.1đ · 2/4 = 0.25đ · 3/4 = 0.5đ · 4/4 = 1.0đ)
               </p>
               {(question.true_false_items || []).map((it, si) => (
                 <div key={it.id} className="flex items-center gap-2">
-                  <span className="w-5 font-mono text-xs font-bold">{String.fromCharCode(97 + si)})</span>
+                  <span className="w-5 font-mono text-xs font-bold text-ink">
+                    {String.fromCharCode(97 + si)})
+                  </span>
                   <input
                     className="input flex-1 py-1.5 text-xs"
                     value={it.content}
@@ -317,34 +406,69 @@ export function ExamQuestionEditor({ question, index, onChange, onDelete }: Exam
           )}
 
           {qt === 'SHORT_ANSWER' && (
-            <div className="grid gap-3 sm:grid-cols-3">
-              <div className="sm:col-span-2">
-                <label className="label">Đáp án chấp nhận (nhiều đáp án cách nhau bởi `;`, chấp nhận dấu `,` hoặc `.`)</label>
-                <input
-                  className="input font-mono text-xs"
-                  value={(question.accepted_answers || []).join('; ')}
-                  onChange={(e) =>
-                    onChange({
-                      ...question,
-                      accepted_answers: e.target.value
-                        .split(';')
-                        .map((s) => s.trim())
-                        .filter(Boolean),
-                    })
-                  }
-                  placeholder="Ví dụ: 12,5; 12.5"
-                />
+            <div className="space-y-3 rounded-xl border border-line bg-surface-muted/40 p-3.5">
+              <div className="grid gap-3 sm:grid-cols-3">
+                <div className="sm:col-span-2">
+                  <label className="label">
+                    Đáp án chấp nhận (tối đa 4 ký tự chuẩn A50; ngăn cách nhiều đáp án bằng `;`)
+                  </label>
+                  <input
+                    className="input font-mono text-xs"
+                    value={shortAnswerRaw}
+                    onChange={(e) => handleShortAnswerRawChange(e.target.value)}
+                    placeholder="Ví dụ: -2,5; -2.5"
+                  />
+                </div>
+                <div>
+                  <label className="label">Đơn vị / Sai số (ε)</label>
+                  <div className="flex gap-1.5">
+                    <input
+                      className="input w-1/2 text-xs"
+                      value={question.unit || ''}
+                      onChange={(e) => onChange({ ...question, unit: e.target.value || null })}
+                      placeholder="Đơn vị"
+                    />
+                    <input
+                      type="number"
+                      step="0.001"
+                      min="0"
+                      className="input w-1/2 font-mono text-xs"
+                      value={question.numeric_tolerance ?? 0}
+                      onChange={(e) =>
+                        onChange({
+                          ...question,
+                          numeric_tolerance: Math.max(0, Number(e.target.value) || 0),
+                        })
+                      }
+                      title="Sai số số học cho phép"
+                    />
+                  </div>
+                </div>
               </div>
-              <div>
-                <label className="label">Sai số số học (ε)</label>
-                <input
-                  type="number"
-                  step="0.001"
-                  min="0"
-                  className="input font-mono text-xs"
-                  value={question.numeric_tolerance ?? 0}
-                  onChange={(e) => onChange({ ...question, numeric_tolerance: Math.max(0, Number(e.target.value) || 0) })}
+
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <A50ShortAnswerInput
+                  label="Xem trước phiếu 4 ô A50 học sinh sẽ thấy"
+                  value={primaryShortAnswer}
+                  unit={question.unit}
+                  preview
+                  showValidation={false}
+                  size="sm"
+                  status={a50Issues.length > 0 ? 'wrong' : primaryShortAnswer ? 'correct' : 'default'}
                 />
+                {a50Issues.length > 0 && (
+                  <div className="flex items-start gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                    <div>
+                      <p className="font-semibold">Cảnh báo chuẩn phiếu A50:</p>
+                      {a50Issues.map((it, idx) => (
+                        <p key={idx}>
+                          <code className="font-mono font-bold">{it.ans}</code>: {it.check.error}
+                        </p>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -352,7 +476,7 @@ export function ExamQuestionEditor({ question, index, onChange, onDelete }: Exam
           {qt === 'ESSAY' && (
             <div className="space-y-3">
               <div>
-                <label className="label">Đáp án mẫu (dùng cho AI đối chiếu khi chấm)</label>
+                <label className="label">Đáp án mẫu (dùng đối chiếu khi chấm)</label>
                 <textarea
                   className="input min-h-[60px] text-xs"
                   value={question.sample_answer || ''}
@@ -362,7 +486,7 @@ export function ExamQuestionEditor({ question, index, onChange, onDelete }: Exam
               </div>
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
-                  <label className="label mb-0">Biểu điểm Rubric từng ý</label>
+                  <label className="label mb-0">Biểu điểm từng ý</label>
                   <button
                     type="button"
                     onClick={() =>
@@ -394,12 +518,16 @@ export function ExamQuestionEditor({ question, index, onChange, onDelete }: Exam
                     <input
                       type="number"
                       step="0.05"
-                      min="0.05"
+                      min="0"
                       className="input w-20 py-1 font-mono text-xs"
                       value={rc.max_score_centi / 100}
                       onChange={(e) => {
                         const next = [...(question.rubric_criteria || [])];
-                        next[ri] = { ...rc, max_score_centi: Math.max(5, Math.round((Number(e.target.value) || 0.25) * 100)) };
+                        const rawVal = Number(e.target.value);
+                        next[ri] = {
+                          ...rc,
+                          max_score_centi: Math.max(0, Math.round((Number.isFinite(rawVal) ? rawVal : 0) * 100)),
+                        };
                         onChange({ ...question, rubric_criteria: next });
                       }}
                     />
@@ -411,14 +539,14 @@ export function ExamQuestionEditor({ question, index, onChange, onDelete }: Exam
                           rubric_criteria: (question.rubric_criteria || []).filter((_, i) => i !== ri),
                         })
                       }
-                      className="rounded p-1 text-zinc-400 hover:text-rose-600"
+                      className="rounded p-1 text-ink-muted hover:text-rose-600"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
                   </div>
                 ))}
               </div>
-              <label className="inline-flex items-center gap-2 text-xs">
+              <label className="inline-flex items-center gap-2 text-xs text-ink-secondary">
                 <input
                   type="checkbox"
                   checked={question.allow_essay_images !== false}
@@ -470,22 +598,22 @@ export function ExamQuestionEditor({ question, index, onChange, onDelete }: Exam
             </div>
           </div>
 
-          <details className="rounded-lg border border-zinc-200 px-3 py-2 text-xs dark:border-zinc-800">
-            <summary className="cursor-pointer font-medium text-zinc-600 dark:text-zinc-400">
-              Nhúng sơ đồ Mermaid hoặc Đồ thị tương tác JSXGraph (tùy chọn)
+          <details className="rounded-lg border border-line px-3 py-2 text-xs">
+            <summary className="cursor-pointer font-medium text-ink-secondary">
+              Nhúng sơ đồ tư duy hoặc Đồ thị tương tác (tùy chọn)
             </summary>
             <div className="mt-3 grid gap-3 sm:grid-cols-2">
               <div>
-                <label className="label">Mã Mermaid</label>
+                <label className="label">Mô tả sơ đồ luồng</label>
                 <textarea
                   className="input min-h-[70px] font-mono text-[11px]"
                   value={question.mermaid_diagram || ''}
                   onChange={(e) => onChange({ ...question, mermaid_diagram: e.target.value || null })}
-                  placeholder={`flowchart LR\n  A[Giả thiết] --> B[Kết luận]`}
+                  placeholder={`Giả thiết -> Biến đổi -> Kết luận`}
                 />
               </div>
               <div>
-                <label className="label">Hàm số JSXGraph (vd: `a*x^2 + b*x + c`)</label>
+                <label className="label">Biểu thức hàm số tương tác (vd: `a*x^2 + b*x + c`)</label>
                 <input
                   className="input font-mono text-[11px]"
                   value={question.interactive_graph?.expression || ''}

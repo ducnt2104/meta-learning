@@ -6,9 +6,27 @@ export default {
     extend: {
       fontFamily: {
         sans: ['Inter', 'Be Vietnam Pro', 'system-ui', '-apple-system', 'Segoe UI', 'sans-serif'],
+        lexend: ['Lexend', 'Be Vietnam Pro', 'Inter', 'system-ui', 'sans-serif'],
+        serif: ['Merriweather', 'Noto Serif', 'Georgia', 'serif'],
         mono: ['JetBrains Mono', 'ui-monospace', 'SFMono-Regular', 'Menlo', 'monospace'],
       },
       colors: {
+        canvas: 'rgb(var(--color-canvas) / <alpha-value>)',
+        surface: {
+          DEFAULT: 'rgb(var(--color-surface) / <alpha-value>)',
+          muted: 'rgb(var(--color-surface-muted) / <alpha-value>)',
+          elevated: 'rgb(var(--color-surface-elevated) / <alpha-value>)',
+        },
+        line: {
+          DEFAULT: 'rgb(var(--color-border) / <alpha-value>)',
+          strong: 'rgb(var(--color-border-strong) / <alpha-value>)',
+        },
+        ink: {
+          DEFAULT: 'rgb(var(--color-text) / <alpha-value>)',
+          secondary: 'rgb(var(--color-text-secondary) / <alpha-value>)',
+          muted: 'rgb(var(--color-text-muted) / <alpha-value>)',
+          inverse: 'rgb(var(--color-text-inverse) / <alpha-value>)',
+        },
         accent: {
           50: 'rgb(var(--accent-50) / <alpha-value>)',
           100: 'rgb(var(--accent-100) / <alpha-value>)',
@@ -21,6 +39,16 @@ export default {
           800: 'rgb(var(--accent-800) / <alpha-value>)',
           900: 'rgb(var(--accent-900) / <alpha-value>)',
           950: 'rgb(var(--accent-950) / <alpha-value>)',
+        },
+        secondary: {
+          500: 'rgb(var(--secondary-500) / <alpha-value>)',
+          600: 'rgb(var(--secondary-600) / <alpha-value>)',
+        },
+        status: {
+          success: 'rgb(var(--status-success) / <alpha-value>)',
+          warning: 'rgb(var(--status-warning) / <alpha-value>)',
+          danger: 'rgb(var(--status-danger) / <alpha-value>)',
+          info: 'rgb(var(--status-info) / <alpha-value>)',
         },
       },
       keyframes: {

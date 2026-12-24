@@ -303,7 +303,7 @@ export default function AlgorithmStudioLab() {
           <button type="button" onClick={() => setStepIdx((s) => Math.min(maxStep, s + 1))} className="btn-secondary px-2.5 py-1.5 text-xs" title="Bước kế tiếp">
             <SkipForward className="h-3.5 w-3.5" />
           </button>
-          <button type="button" onClick={() => { setPlaying(false); setStepIdx(0); }} className="btn-secondary px-2.5 py-1.5 text-xs" title="Reset">
+          <button type="button" onClick={() => { setPlaying(false); setStepIdx(0); }} className="btn-secondary px-2.5 py-1.5 text-xs" title="Đặt lại từ đầu">
             <RotateCcw className="h-3.5 w-3.5" />
           </button>
           <select value={speedMs} onChange={(e) => setSpeedMs(Number(e.target.value))} className="rounded-lg border border-zinc-200 bg-white px-2 py-1.5 text-xs dark:border-zinc-700 dark:bg-zinc-900">

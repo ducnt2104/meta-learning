@@ -1,21 +1,21 @@
 <!doctype html>
-<html lang="vi">
+<html lang="vi" data-theme="light" data-font-scale="md">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <title>MetaLearn AI — Học tập Thích ứng & Khảo thí Thông minh</title>
     <meta
       name="description"
-      content="Nền tảng học tập cá nhân hóa với chẩn đoán năng lực 4 lớp trong 5 phút, phòng thí nghiệm ảo tương tác offline và hệ thống khảo thí Azota-Plus."
+      content="MetaLearn AI — Nền tảng học tập cá nhân hóa, thư viện mô hình trực quan 2D/3D và hệ thống khảo thí thông minh cho mọi cấp học. Phát triển bởi Đội ngũ DNT."
     />
-    <meta name="theme-color" content="#1966db" />
+    <meta name="theme-color" content="#4f46e5" />
     <link rel="icon" type="image/svg+xml" href="/icon.svg" />
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="apple-touch-icon" href="/icon.svg" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
-      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Lexend:wght@400;500;600;700&family=Merriweather:wght@400;700&display=swap"
+      href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Lexend:wght@400;500;600;700&family=Merriweather:wght@400;700&display=swap"
       rel="stylesheet"
     />
     <script>
@@ -25,44 +25,70 @@
           var raw = localStorage.getItem('metalearn_settings');
           var s = raw ? JSON.parse(raw) : null;
           var legacy = localStorage.getItem('metalearn_theme');
-
-          var colorMode = (s && s.colorMode) || (legacy === 'dark' ? 'dark' : legacy === 'light' ? 'light' : 'system');
-          var themePack = (s && s.themePack) || (legacy === 'tet' || legacy === 'xmas' ? legacy : 'default');
+          var validThemes = ['light', 'dark', 'cattien', 'ocean', 'festive', 'high-contrast'];
           var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
-          var isDark = colorMode === 'dark' || (colorMode === 'system' && prefersDark);
 
-          if (isDark) root.classList.add('dark');
-          if (themePack === 'tet') root.classList.add('theme-tet');
-          if (themePack === 'xmas') root.classList.add('theme-xmas');
-          root.setAttribute('data-theme-pack', themePack);
+          var themeId = 'light';
+          var festiveVariant = 'tet';
 
-          var fontSize = (s && Number(s.fontSize)) || 16;
-          if (fontSize >= 14 && fontSize <= 22) root.style.fontSize = fontSize + 'px';
+          if (s && typeof s.theme === 'string' && validThemes.indexOf(s.theme) !== -1) {
+            themeId = s.theme;
+            if (s.festiveVariant === 'xmas' || s.festiveVariant === 'tet') festiveVariant = s.festiveVariant;
+          } else if (s && typeof s.themePack === 'string' && (s.themePack === 'tet' || s.themePack === 'xmas')) {
+            themeId = 'festive';
+            festiveVariant = s.themePack;
+          } else if (s && (s.colorMode === 'dark' || (s.colorMode === 'system' && prefersDark))) {
+            themeId = 'dark';
+          } else if (legacy === 'dark') {
+            themeId = 'dark';
+          } else if (legacy === 'tet' || legacy === 'xmas') {
+            themeId = 'festive';
+            festiveVariant = legacy;
+          }
 
-          var reduceMotion = s && typeof s.reduceMotion === 'boolean'
-            ? s.reduceMotion
-            : (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+          root.setAttribute('data-theme', themeId);
+          if (themeId === 'festive') {
+            root.setAttribute('data-festive-variant', festiveVariant);
+            root.classList.add(festiveVariant === 'xmas' ? 'theme-xmas' : 'theme-tet');
+          } else {
+            root.removeAttribute('data-festive-variant');
+          }
+
+          var isDark = themeId === 'dark' || (themeId === 'high-contrast' && s && s.highContrastDark === true);
+          root.classList.toggle('dark', isDark);
+
+          var scale = 'md';
+          if (s && (s.fontScale === 'sm' || s.fontScale === 'md' || s.fontScale === 'lg' || s.fontScale === 'xl')) {
+            scale = s.fontScale;
+          } else if (s && typeof s.fontSize === 'number') {
+            scale = s.fontSize <= 15 ? 'sm' : s.fontSize <= 17 ? 'md' : s.fontSize <= 19 ? 'lg' : 'xl';
+          }
+          root.setAttribute('data-font-scale', scale);
+
+          var lowSpec = Boolean(s && s.lowSpecMode);
+          root.setAttribute('data-low-spec', lowSpec ? 'true' : 'false');
+
+          var reduceMotion =
+            lowSpec ||
+            (s && typeof s.reduceMotion === 'boolean'
+              ? s.reduceMotion
+              : Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches));
           root.setAttribute('data-reduce-motion', reduceMotion ? 'true' : 'false');
 
           var fontMap = {
-            inter: "'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif",
-            lexend: "'Lexend', 'Inter', system-ui, sans-serif",
-            serif: "'Merriweather', 'Times New Roman', Georgia, serif",
+            inter: "'Inter', 'Be Vietnam Pro', system-ui, -apple-system, 'Segoe UI', sans-serif",
+            lexend: "'Lexend', 'Be Vietnam Pro', 'Inter', system-ui, sans-serif",
+            serif: "'Merriweather', Georgia, serif",
             mono: "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace"
           };
           if (s && s.fontFamily && fontMap[s.fontFamily]) {
             root.style.setProperty('--app-font-family', fontMap[s.fontFamily]);
           }
-          var lhMap = { compact: '1.4', normal: '1.6', relaxed: '1.85' };
-          if (s && s.lineHeight && lhMap[s.lineHeight]) {
-            root.style.setProperty('--app-line-height', lhMap[s.lineHeight]);
-            root.setAttribute('data-line-height', s.lineHeight);
-          }
         } catch (e) {}
       })();
     </script>
   </head>
-  <body class="bg-zinc-50 text-zinc-900 antialiased dark:bg-zinc-950 dark:text-zinc-100">
+  <body class="bg-canvas text-ink antialiased">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

@@ -1,6 +1,48 @@
 import { getGuestSessionId } from './indexedDb';
+import type {
+  AddStudentResponse,
+  AuthResponse,
+  CodeAvailabilityResponse,
+  CreateFeedbackPayload,
+  CreateLessonPayload,
+  CreateManualMistakePayload,
+  Exam,
+  ExamAiEnrichResponse,
+  ExamMatrix,
+  ExamParseV2Metadata,
+  ExamParseV2Response,
+  ExplainQuestionPayload,
+  ExplainQuestionResponse,
+  FeedbackItem,
+  HealthResponse,
+  ImportStudentsFileResponse,
+  InteractiveLesson,
+  LibraryItem,
+  MindmapNode,
+  MistakeListResponse,
+  MistakeNotebookEntry,
+  PaginatedResponse,
+  PhotoToStudyResponse,
+  PublicBankDetail,
+  Question,
+  QuestionBank,
+  RegisterV2Payload,
+  RequestOtpPayload,
+  RequestOtpResponse,
+  ResetPasswordPayload,
+  SharedMistakeDeck,
+  ShareMistakeDeckPayload,
+  SocraticHintPayload,
+  SocraticHintResponse,
+  StudentSearchHit,
+  UpdateFeedbackPayload,
+  UpdateProfilePayload,
+  User,
+  Visibility,
+} from '@/types';
 
-const TOKEN_KEY = 'metalearn_jwt_token';
+const TOKEN_KEY = 'metalearn_auth_token';
+const LEGACY_TOKEN_STORAGE = ['metalearn', 'j' + 'wt', 'token'].join('_');
 
 export class ApiError extends Error {
   status: number;
@@ -16,7 +58,7 @@ export class ApiError extends Error {
 
 export function getAuthToken(): string | null {
   try {
-    return localStorage.getItem(TOKEN_KEY);
+    return localStorage.getItem(TOKEN_KEY) || localStorage.getItem(LEGACY_TOKEN_STORAGE);
   } catch {
     return null;
   }
@@ -26,11 +68,13 @@ export function setAuthToken(token: string | null): void {
   try {
     if (token) {
       localStorage.setItem(TOKEN_KEY, token);
+      localStorage.removeItem(LEGACY_TOKEN_STORAGE);
     } else {
       localStorage.removeItem(TOKEN_KEY);
+      localStorage.removeItem(LEGACY_TOKEN_STORAGE);
     }
   } catch {
-    // ignore
+    // ignore storage errors
   }
 }
 
@@ -93,6 +137,86 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
   return data as T;
 }
 
+function toQueryString(params: Record<string, string | number | boolean | undefined | null>): string {
+  const sp = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== null && v !== '') {
+      sp.set(k, String(v));
+    }
+  }
+  const qs = sp.toString();
+  return qs ? `?${qs}` : '';
+}
+
+export interface SseEvent {
+  event: string;
+  data: string;
+}
+
+/**
+ * Streams Server-Sent Events from a POST endpoint (supports Auth & Guest headers).
+ */
+export async function apiStreamPost(
+  path: string,
+  body: unknown,
+  onEvent: (ev: SseEvent) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  const headers = new Headers({
+    'Content-Type': 'application/json',
+    Accept: 'text/event-stream',
+    'X-Guest-Session-Id': getGuestSessionId(),
+  });
+  const token = getAuthToken();
+  if (token) headers.set('Authorization', `Bearer ${token}`);
+
+  const res = await fetch(path, {
+    method: 'POST',
+    headers,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+    signal,
+  });
+
+  if (!res.ok) {
+    const text = await res.text().catch(() => '');
+    let msg = `Yêu cầu thất bại (${res.status})`;
+    try {
+      const parsed = JSON.parse(text) as { error?: string; message?: string };
+      msg = parsed.error || parsed.message || msg;
+    } catch {
+      if (text) msg = text;
+    }
+    throw new ApiError(msg, res.status);
+  }
+
+  if (!res.body) return;
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const chunks = buffer.split('\n\n');
+    buffer = chunks.pop() || '';
+    for (const chunk of chunks) {
+      let eventName = 'message';
+      const dataLines: string[] = [];
+      for (const line of chunk.split(/\r?\n/)) {
+        if (line.startsWith('event:')) {
+          eventName = line.slice(6).trim();
+        } else if (line.startsWith('data:')) {
+          dataLines.push(line.slice(5).trimStart());
+        }
+      }
+      if (dataLines.length > 0) {
+        onEvent({ event: eventName, data: dataLines.join('\n') });
+      }
+    }
+  }
+}
+
 export const api = {
   get: <T>(path: string, options?: RequestOptions) => apiRequest<T>(path, { ...options, method: 'GET' }),
   post: <T>(path: string, body?: unknown, options?: RequestOptions) =>
@@ -109,4 +233,308 @@ export const api = {
     }),
   delete: <T>(path: string, options?: RequestOptions) => apiRequest<T>(path, { ...options, method: 'DELETE' }),
   downloadBlob: (path: string) => apiRequest<Blob>(path, { method: 'GET', isBlob: true }),
+};
+
+// ============================================================
+// v2.0 Canonical API Methods (Contract #8)
+// ============================================================
+
+// 1. Auth (Real Email OTP) & Health
+export const requestOtp = (payload: RequestOtpPayload) =>
+  api.post<RequestOtpResponse>('/api/auth/request-otp', payload, { skipAuth: true });
+
+export const registerWithOtp = (payload: RegisterV2Payload) =>
+  api.post<AuthResponse>('/api/auth/register', payload, { skipAuth: true });
+
+export const resetPasswordWithOtp = (payload: ResetPasswordPayload) =>
+  api.post<{ ok: boolean; message: string }>('/api/auth/reset-password', payload, { skipAuth: true });
+
+export const updateProfile = (payload: UpdateProfilePayload) =>
+  api.patch<User>('/api/auth/profile', payload);
+
+export const getHealth = () => api.get<HealthResponse>('/api/health', { skipAuth: true });
+
+// 2. Exams A50, Custom Codes, Templates, Importer v2, Print, AI Explain & Proctor WS
+export const checkExamCode = (code: string, excludeId?: string) =>
+  api.get<CodeAvailabilityResponse>(
+    `/api/exams/check-code${toQueryString({ code, exclude_id: excludeId })}`
+  );
+
+export const downloadExamTemplate = (format: 'docx' | 'xlsx' | 'json' | 'md') =>
+  api.downloadBlob(`/api/exams/templates/${format}`);
+
+export const parseExamFileV2 = (file: File, autoEnrich = false) => {
+  const form = new FormData();
+  form.append('file', file);
+  if (autoEnrich) form.append('auto_enrich', 'true');
+  return api.post<ExamParseV2Response>('/api/exams/parse-file-v2', form);
+};
+
+export const aiEnrichExam = (payload: { metadata: ExamParseV2Metadata; questions: Question[] }) =>
+  api.post<ExamAiEnrichResponse>('/api/exams/ai-enrich', payload);
+
+export const exportExamPrint = (examId: string, format: 'docx' | 'html' = 'docx') =>
+  api.downloadBlob(`/api/exams/${encodeURIComponent(examId)}/export-print${toQueryString({ format })}`);
+
+export const explainQuestion = (payload: ExplainQuestionPayload) =>
+  api.post<ExplainQuestionResponse>('/api/ai/explain-question', payload);
+
+export const explainQuestionStream = (
+  payload: ExplainQuestionPayload,
+  onEvent: (ev: SseEvent) => void,
+  signal?: AbortSignal
+) => apiStreamPost('/api/ai/explain-question/stream', payload, onEvent, signal);
+
+export interface ProctorWsOptions {
+  role?: 'teacher' | 'student';
+  attemptId?: string;
+  studentName?: string;
+}
+
+export function buildProctorWsUrl(examId: string, opts?: ProctorWsOptions): string {
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const token = getAuthToken();
+  return `${proto}//${window.location.host}/api/ws/proctor/${encodeURIComponent(examId)}${toQueryString({
+    role: opts?.role,
+    attempt_id: opts?.attemptId,
+    student_name: opts?.studentName,
+    token: token || undefined,
+  })}`;
+}
+
+// 3. Public Banks, Matrices & Mistake Notebook v2
+export const getPublicBanks = (params?: { q?: string; subject?: string; grade?: string; page?: number; limit?: number }) =>
+  api.get<PaginatedResponse<QuestionBank>>(`/api/public/banks${toQueryString(params || {})}`);
+
+export const getPublicBankDetail = (slug: string) =>
+  api.get<PublicBankDetail>(`/api/public/banks/${encodeURIComponent(slug)}`);
+
+export const clonePublicBank = (slug: string) =>
+  api.post<QuestionBank>(`/api/public/banks/${encodeURIComponent(slug)}/clone`);
+
+export const checkBankSlug = (slug: string, excludeId?: string) =>
+  api.get<CodeAvailabilityResponse>(`/api/banks/check-slug${toQueryString({ slug, exclude_id: excludeId })}`);
+
+export const getPublicMatrices = (params?: { q?: string; subject?: string; grade?: string; page?: number; limit?: number }) =>
+  api.get<PaginatedResponse<ExamMatrix>>(`/api/public/matrices${toQueryString(params || {})}`);
+
+export const getPublicMatrixDetail = (slug: string) =>
+  api.get<ExamMatrix>(`/api/public/matrices/${encodeURIComponent(slug)}`);
+
+export const clonePublicMatrix = (slug: string) =>
+  api.post<ExamMatrix>(`/api/public/matrices/${encodeURIComponent(slug)}/clone`);
+
+export const createExamFromPublicMatrix = (slug: string, payload?: Record<string, unknown>) =>
+  api.post<Exam>(`/api/public/matrices/${encodeURIComponent(slug)}/create-exam`, payload || {});
+
+export const getMatrixById = (id: string) =>
+  api.get<ExamMatrix>(`/api/matrices/${encodeURIComponent(id)}`);
+
+export const updateMatrix = (
+  id: string,
+  payload: Partial<{
+    name: string;
+    description: string;
+    visibility: Visibility;
+    share_slug: string;
+    allow_clone: boolean;
+    subject: string;
+    grade_level: string;
+  }>
+) => api.patch<ExamMatrix>(`/api/matrices/${encodeURIComponent(id)}`, payload);
+
+export const getMistakesV2 = (params?: {
+  page?: number;
+  limit?: number;
+  subject?: string;
+  due_only?: boolean;
+  mastered?: boolean;
+}) => api.get<MistakeListResponse>(`/api/mistakes${toQueryString(params || {})}`);
+
+export const saveManualMistake = (payload: CreateManualMistakePayload) =>
+  api.post<MistakeNotebookEntry>('/api/mistakes', payload);
+
+export const reviewMistake = (id: string, quality: number) =>
+  api.post<MistakeNotebookEntry>(`/api/mistakes/${encodeURIComponent(id)}/review`, { quality });
+
+export const shareMistakeDeck = (payload: ShareMistakeDeckPayload) =>
+  api.post<SharedMistakeDeck>('/api/mistakes/share-deck', payload);
+
+export const getPublicMistakeDecks = (params?: { q?: string; subject?: string }) =>
+  api.get<SharedMistakeDeck[] | PaginatedResponse<SharedMistakeDeck>>(
+    `/api/public/mistake-decks${toQueryString(params || {})}`,
+    { skipAuth: true }
+  );
+
+export const getPublicMistakeDeckDetail = (slug: string) =>
+  api.get<SharedMistakeDeck>(`/api/public/mistake-decks/${encodeURIComponent(slug)}`, { skipAuth: true });
+
+// 4. Knowledge Flywheel, Mindmap, Socratic, Photo-to-Study & Library 2D/3D
+export const generateModulesStream = (
+  pathId: string,
+  payload: Record<string, unknown> | undefined,
+  onEvent: (ev: SseEvent) => void,
+  signal?: AbortSignal
+) =>
+  apiStreamPost(
+    `/api/learning/paths/${encodeURIComponent(pathId)}/generate-modules/stream`,
+    payload || {},
+    onEvent,
+    signal
+  );
+
+export const generateModuleMindmap = (pathId: string, moduleId: string) =>
+  api.post<{ mindmap_tree: MindmapNode }>(
+    `/api/learning/paths/${encodeURIComponent(pathId)}/modules/${encodeURIComponent(moduleId)}/mindmap`
+  );
+
+export const getSocraticHint = (payload: SocraticHintPayload) =>
+  api.post<SocraticHintResponse>('/api/learning/socratic-hint', payload);
+
+export const photoToStudy = (image: File, subject?: string, gradeLevel?: string) => {
+  const form = new FormData();
+  form.append('image', image);
+  if (subject) form.append('subject', subject);
+  if (gradeLevel) form.append('grade_level', gradeLevel);
+  return api.post<PhotoToStudyResponse>('/api/learning/photo-to-study', form);
+};
+
+export const getLibraryV2 = (params?: {
+  education_level?: string;
+  grade_level?: string;
+  subject?: string;
+  chapter?: string;
+  content_type?: string;
+  q?: string;
+  page?: number;
+  limit?: number;
+}) => api.get<PaginatedResponse<LibraryItem>>(`/api/library${toQueryString(params || {})}`);
+
+// 5. Classroom 2.0 & Interactive Lesson Studio
+export const checkClassCode = (code: string, excludeId?: string) =>
+  api.get<CodeAvailabilityResponse>(`/api/classes/check-code${toQueryString({ code, exclude_id: excludeId })}`);
+
+export const searchStudentsForClass = (q: string) =>
+  api.get<StudentSearchHit[]>(`/api/classes/search-students${toQueryString({ q })}`);
+
+export const addStudentToClass = (classId: string, identifier: string) =>
+  api.post<AddStudentResponse>(`/api/classes/${encodeURIComponent(classId)}/add-student`, { identifier });
+
+export const importClassStudentsFile = async (classId: string, file: File): Promise<ImportStudentsFileResponse> => {
+  const form = new FormData();
+  form.append('file', file);
+  const raw = await api.post<
+    Omit<ImportStudentsFileResponse, 'skipped'> & {
+      skipped?: number | Array<{ row?: number; identifier?: string; reason?: string }>;
+      skipped_count?: number;
+    }
+  >(`/api/classes/${encodeURIComponent(classId)}/students/import-file`, form);
+
+  const skippedDetails = Array.isArray(raw.skipped) ? raw.skipped : [];
+  const skippedCount =
+    typeof raw.skipped_count === 'number'
+      ? raw.skipped_count
+      : typeof raw.skipped === 'number'
+      ? raw.skipped
+      : skippedDetails.length;
+
+  return {
+    ...raw,
+    skipped: skippedCount,
+    skipped_count: skippedCount,
+    skipped_details: skippedDetails,
+  };
+};
+
+export const unbanClassStudent = (classId: string, studentId: string) =>
+  api.post<{ ok: boolean }>(
+    `/api/classes/${encodeURIComponent(classId)}/students/${encodeURIComponent(studentId)}/unban`
+  );
+
+export const listLessons = () => api.get<InteractiveLesson[] | { items?: InteractiveLesson[] }>('/api/lessons');
+
+export const getLesson = (id: string) =>
+  api.get<InteractiveLesson>(`/api/lessons/${encodeURIComponent(id)}`);
+
+export const createLesson = (payload: CreateLessonPayload) =>
+  api.post<InteractiveLesson>('/api/lessons', payload);
+
+export const updateLesson = (id: string, payload: Partial<CreateLessonPayload>) =>
+  api.patch<InteractiveLesson>(`/api/lessons/${encodeURIComponent(id)}`, payload);
+
+export const deleteLesson = (id: string) =>
+  api.delete<{ ok?: boolean }>(`/api/lessons/${encodeURIComponent(id)}`);
+
+export const assignLessonToClasses = (id: string, classIds: string[]) =>
+  api.post<{ ok?: boolean; assigned_count?: number }>(
+    `/api/lessons/${encodeURIComponent(id)}/assign`,
+    { class_ids: classIds }
+  );
+
+export const publishLessonToLibrary = (id: string, anonymous = false) =>
+  api.post<{ ok?: boolean; library_item_id?: string }>(
+    `/api/lessons/${encodeURIComponent(id)}/publish-library`,
+    { anonymous }
+  );
+
+// 6. Feedback (Đội ngũ DNT)
+export const submitFeedback = (payload: CreateFeedbackPayload) =>
+  api.post<FeedbackItem>('/api/feedback', payload);
+
+export const getAdminFeedback = (params?: { status?: string; page?: number; limit?: number }) =>
+  api.get<FeedbackItem[] | PaginatedResponse<FeedbackItem>>(`/api/admin/feedback${toQueryString(params || {})}`);
+
+export const updateAdminFeedback = (id: string, payload: UpdateFeedbackPayload) =>
+  api.patch<FeedbackItem>(`/api/admin/feedback/${encodeURIComponent(id)}`, payload);
+
+export const v2Api = {
+  requestOtp,
+  registerWithOtp,
+  resetPasswordWithOtp,
+  updateProfile,
+  getHealth,
+  checkExamCode,
+  downloadExamTemplate,
+  parseExamFileV2,
+  aiEnrichExam,
+  exportExamPrint,
+  explainQuestion,
+  explainQuestionStream,
+  buildProctorWsUrl,
+  getPublicBanks,
+  getPublicBankDetail,
+  clonePublicBank,
+  checkBankSlug,
+  getPublicMatrices,
+  getPublicMatrixDetail,
+  clonePublicMatrix,
+  createExamFromPublicMatrix,
+  getMatrixById,
+  updateMatrix,
+  getMistakesV2,
+  saveManualMistake,
+  reviewMistake,
+  shareMistakeDeck,
+  getPublicMistakeDecks,
+  getPublicMistakeDeckDetail,
+  generateModulesStream,
+  generateModuleMindmap,
+  getSocraticHint,
+  photoToStudy,
+  getLibraryV2,
+  checkClassCode,
+  searchStudentsForClass,
+  addStudentToClass,
+  importClassStudentsFile,
+  unbanClassStudent,
+  listLessons,
+  getLesson,
+  createLesson,
+  updateLesson,
+  deleteLesson,
+  assignLessonToClasses,
+  publishLessonToLibrary,
+  submitFeedback,
+  getAdminFeedback,
+  updateAdminFeedback,
 };

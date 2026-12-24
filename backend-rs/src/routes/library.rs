@@ -18,13 +18,18 @@ use uuid::Uuid;
 #[derive(Deserialize)]
 pub struct LibraryQuery {
     pub asset_type: Option<String>,
+    pub education_level: Option<String>,
     pub subject: Option<String>,
     pub grade: Option<String>,
     pub grade_level: Option<String>,
+    pub chapter: Option<String>,
+    pub content_type: Option<String>,
     pub q: Option<String>,
     pub verified: Option<bool>,
     pub sort: Option<String>,
     pub include_hidden: Option<bool>,
+    pub page: Option<usize>,
+    pub limit: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -59,6 +64,18 @@ pub struct CreateLabRequest {
     #[serde(default)]
     pub grade_level: String,
     #[serde(default)]
+    pub education_level: String,
+    #[serde(default)]
+    pub chapter: String,
+    #[serde(default)]
+    pub content_type: String,
+    #[serde(default)]
+    pub model_3d_config: Option<serde_json::Value>,
+    #[serde(default)]
+    pub mindmap_tree: Option<crate::models::MindmapNode>,
+    #[serde(default)]
+    pub anonymous_author: bool,
+    #[serde(default)]
     pub description: String,
     #[serde(default)]
     pub keywords: Vec<String>,
@@ -77,6 +94,12 @@ pub struct UpdateLibraryItemRequest {
     pub subject: Option<String>,
     pub grade: Option<String>,
     pub grade_level: Option<String>,
+    pub education_level: Option<String>,
+    pub chapter: Option<String>,
+    pub content_type: Option<String>,
+    pub model_3d_config: Option<serde_json::Value>,
+    pub mindmap_tree: Option<crate::models::MindmapNode>,
+    pub anonymous_author: Option<bool>,
     pub description: Option<String>,
     pub keywords: Option<Vec<String>>,
     pub content_markdown: Option<String>,
@@ -212,6 +235,10 @@ fn attach_user_meta(
 
 fn sanitize_item_for_response(mut item: SharedLabItem, include_flags: bool) -> SharedLabItem {
     item = normalize_item_mirrors(item);
+    if item.anonymous_author {
+        item.creator_name = "Đóng góp ẩn danh".to_string();
+        item.creator_id = None;
+    }
     // Never expose user IDs or raw guest session bearer IDs in API responses
     item.upvoted_by.clear();
     if !include_flags {
@@ -365,34 +392,120 @@ fn token_word_boundary_regex(token: &str) -> String {
 
 fn build_library_list_filter(
     asset_type: &str,
+    education_level: &str,
     subject: &str,
     grade: &str,
+    chapter: &str,
+    content_type: &str,
     query: &str,
     verified: Option<bool>,
     show_hidden: bool,
 ) -> mongodb::bson::Document {
-    let mut filter = doc! {};
+    let mut and_clauses: Vec<mongodb::bson::Document> = Vec::new();
     if !show_hidden {
-        filter.insert("is_hidden", doc! { "$ne": true });
+        and_clauses.push(doc! { "is_hidden": { "$ne": true } });
     }
     if !asset_type.is_empty() && asset_type != "ALL" {
-        filter.insert("asset_type", asset_type);
+        and_clauses.push(doc! { "asset_type": asset_type });
+    }
+    if !education_level.is_empty() && !education_level.eq_ignore_ascii_case("all") {
+        and_clauses.push(doc! {
+            "education_level": { "$regex": format!("^{}$", regex::escape(education_level)), "$options": "i" }
+        });
     }
     if !subject.is_empty() && !subject.eq_ignore_ascii_case("all") {
         let pattern = subject_filter_regex(subject);
-        filter.insert("subject", doc! { "$regex": pattern, "$options": "i" });
+        and_clauses.push(doc! { "subject": { "$regex": pattern, "$options": "i" } });
     }
     if !grade.is_empty() && !grade.eq_ignore_ascii_case("all") {
-        filter.insert(
-            "$or",
-            vec![
-                doc! { "grade_level": grade },
-                doc! { "grade": grade },
-            ],
-        );
+        and_clauses.push(doc! {
+            "$or": [
+                { "grade_level": grade },
+                { "grade": grade },
+            ]
+        });
+    }
+    if !chapter.is_empty() && !chapter.eq_ignore_ascii_case("all") {
+        let esc_ch = regex::escape(chapter);
+        let norm_ch = normalize_vn(chapter);
+        and_clauses.push(doc! {
+            "$or": [
+                { "chapter": { "$regex": &esc_ch, "$options": "i" } },
+                { "title": { "$regex": &esc_ch, "$options": "i" } },
+                { "normalized_keywords": { "$regex": regex::escape(&norm_ch), "$options": "i" } },
+            ]
+        });
+    }
+    if !content_type.is_empty() && !content_type.eq_ignore_ascii_case("all") {
+        let ct = content_type.to_ascii_lowercase();
+        match ct.as_str() {
+            "learning_path" => {
+                and_clauses.push(doc! {
+                    "$or": [
+                        { "content_type": { "$in": ["learning_path", "lesson"] } },
+                        { "asset_type": "LESSON" },
+                    ]
+                });
+            }
+            "summary_doc" => {
+                and_clauses.push(doc! {
+                    "$or": [
+                        { "content_type": { "$in": ["summary_doc", "lesson"] } },
+                        { "asset_type": "LESSON" },
+                    ]
+                });
+            }
+            "interactive_lesson" => {
+                and_clauses.push(doc! {
+                    "$or": [
+                        { "content_type": { "$in": ["interactive_lesson", "lesson"] } },
+                        { "asset_type": "LESSON" },
+                    ]
+                });
+            }
+            "model_2d_3d" => {
+                and_clauses.push(doc! {
+                    "$or": [
+                        { "content_type": { "$in": ["model_2d_3d", "2d_sim", "3d_model", "interactive_lab"] } },
+                        { "asset_type": "INTERACTIVE_LAB" },
+                    ]
+                });
+            }
+            "public_exam_bank" => {
+                and_clauses.push(doc! {
+                    "content_type": { "$in": ["public_exam_bank", "exam", "bank"] }
+                });
+            }
+            "lesson" => {
+                and_clauses.push(doc! {
+                    "$or": [
+                        { "content_type": { "$in": ["lesson", "learning_path", "interactive_lesson", "summary_doc"] } },
+                        { "asset_type": "LESSON" },
+                    ]
+                });
+            }
+            "2d_sim" | "interactive_lab" => {
+                and_clauses.push(doc! {
+                    "$or": [
+                        { "content_type": { "$in": ["2d_sim", "interactive_lab", "model_2d_3d"] } },
+                        { "asset_type": "INTERACTIVE_LAB", "content_type": { "$in": ["", mongodb::bson::Bson::Null] } },
+                    ]
+                });
+            }
+            "3d_model" => {
+                and_clauses.push(doc! {
+                    "content_type": { "$in": ["3d_model", "model_2d_3d"] }
+                });
+            }
+            other => {
+                and_clauses.push(doc! {
+                    "content_type": { "$regex": format!("^{}$", regex::escape(other)), "$options": "i" }
+                });
+            }
+        }
     }
     if let Some(v) = verified {
-        filter.insert("is_verified", v);
+        and_clauses.push(doc! { "is_verified": v });
     }
     if !query.is_empty() {
         let norm_subject_q = normalize_subject_vn(query);
@@ -411,19 +524,23 @@ fn build_library_list_filter(
                 .collect();
             doc! { "$and": token_conds }
         };
-        let q_or_branches = vec![
-            norm_kw_clause,
-            doc! { "title": { "$regex": &raw_q, "$options": "i" } },
-            doc! { "description": { "$regex": &raw_q, "$options": "i" } },
-        ];
-        if filter.contains_key("$or") {
-            let existing = filter.remove("$or").unwrap_or(mongodb::bson::Bson::Array(vec![]));
-            filter.insert("$and", vec![doc! { "$or": existing }, doc! { "$or": q_or_branches }]);
-        } else {
-            filter.insert("$or", q_or_branches);
-        }
+        and_clauses.push(doc! {
+            "$or": [
+                norm_kw_clause,
+                { "title": { "$regex": &raw_q, "$options": "i" } },
+                { "chapter": { "$regex": &raw_q, "$options": "i" } },
+                { "description": { "$regex": &raw_q, "$options": "i" } },
+            ]
+        });
     }
-    filter
+
+    if and_clauses.is_empty() {
+        doc! {}
+    } else if and_clauses.len() == 1 {
+        and_clauses.into_iter().next().unwrap_or_default()
+    } else {
+        doc! { "$and": and_clauses }
+    }
 }
 
 pub async fn list_library(
@@ -438,6 +555,12 @@ pub async fn list_library(
         .unwrap_or("")
         .trim()
         .to_ascii_uppercase();
+    let education_level = q
+        .education_level
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase();
     let subject = q.subject.as_deref().unwrap_or("").trim().to_string();
     let grade = q
         .grade_level
@@ -446,6 +569,13 @@ pub async fn list_library(
         .unwrap_or("")
         .trim()
         .to_string();
+    let chapter = q.chapter.as_deref().unwrap_or("").trim().to_string();
+    let content_type = q
+        .content_type
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
     let query = q.q.as_deref().unwrap_or("").trim().to_string();
     let verified = q.verified;
     let sort_mode = q
@@ -455,27 +585,62 @@ pub async fn list_library(
         .trim()
         .to_ascii_lowercase();
     let show_hidden = can_view_hidden(&opt_auth, q.include_hidden);
+    let page = q.page.unwrap_or(1).max(1);
+    let limit = q.limit.unwrap_or(24).clamp(1, 100);
     let actor = actor_key_opt(&opt_auth, &headers);
 
     let cache_key = format!(
-        "t={asset_type}|s={}|g={}|q={}|v={:?}|sort={sort_mode}|h={show_hidden}",
+        "t={asset_type}|el={education_level}|s={}|g={}|ch={}|ct={content_type}|q={}|v={:?}|sort={sort_mode}|h={show_hidden}",
         normalize_subject_vn(&subject),
         grade.to_ascii_lowercase(),
+        normalize_vn(&chapter),
         normalize_subject_vn(&query),
         verified
     );
     if let Some(cached) = state.cache.shared_library_list.get(&cache_key).await {
         state.cache.record_hit();
-        let all_items = load_all_library_items(&state).await.ok().map(|(v, _)| v).unwrap_or_default();
+        let total = cached.len();
+        let start = (page - 1).saturating_mul(limit);
+        let page_slice = if start < total {
+            cached[start..(start + limit).min(total)].to_vec()
+        } else {
+            Vec::new()
+        };
+        let all_items = load_all_library_items(&state)
+            .await
+            .ok()
+            .map(|(v, _)| v)
+            .unwrap_or_default();
+        let enriched = attach_user_meta(
+            page_slice,
+            actor.as_deref(),
+            opt_auth.0.as_ref(),
+            &all_items,
+        );
         return Ok(json_with_cache(
-            attach_user_meta(cached, actor.as_deref(), opt_auth.0.as_ref(), &all_items),
+            json!({
+                "items": enriched,
+                "total": total,
+                "page": page,
+                "limit": limit,
+            }),
             "HIT",
         ));
     }
     state.cache.record_miss();
 
     let db = state.db.get().await?;
-    let filter = build_library_list_filter(&asset_type, &subject, &grade, &query, verified, show_hidden);
+    let filter = build_library_list_filter(
+        &asset_type,
+        &education_level,
+        &subject,
+        &grade,
+        &chapter,
+        &content_type,
+        &query,
+        verified,
+        show_hidden,
+    );
 
     let sort_doc = match sort_mode.as_str() {
         "popular" => doc! { "usage_count": -1, "upvotes": -1, "is_verified": -1 },
@@ -494,13 +659,28 @@ pub async fn list_library(
 
     let list: Vec<SharedLabManifestItem> =
         items.iter().map(SharedLabManifestItem::from).collect();
+    let total = list.len();
     state
         .cache
         .shared_library_list
         .insert(cache_key, list.clone())
         .await;
+
+    let start = (page - 1).saturating_mul(limit);
+    let page_slice = if start < total {
+        list[start..(start + limit).min(total)].to_vec()
+    } else {
+        Vec::new()
+    };
+    let enriched = attach_user_meta(page_slice, actor.as_deref(), opt_auth.0.as_ref(), &items);
+
     Ok(json_with_cache(
-        attach_user_meta(list, actor.as_deref(), opt_auth.0.as_ref(), &items),
+        json!({
+            "items": enriched,
+            "total": total,
+            "page": page,
+            "limit": limit,
+        }),
         "MISS",
     ))
 }
@@ -772,9 +952,21 @@ pub async fn create_library_item(
         req.grade.trim().to_string()
     };
 
+    let education_level = crate::worker::infer_education_level(&grade_level, &req.education_level);
+    let chapter = req.chapter.trim().to_string();
+    let content_type = if !req.content_type.trim().is_empty() {
+        req.content_type.trim().to_ascii_lowercase()
+    } else if req.model_3d_config.is_some() {
+        "3d_model".to_string()
+    } else if is_lesson {
+        "lesson".to_string()
+    } else {
+        "2d_sim".to_string()
+    };
+
     let mut keywords = req.keywords;
     if keywords.is_empty() {
-        keywords = extract_keywords(&format!("{title} {subject} {}", req.description));
+        keywords = extract_keywords(&format!("{title} {subject} {chapter} {}", req.description));
     }
     let slug_base = normalize_vn(&title).replace(' ', "-");
     let slug_core = slug_base.trim_matches('-');
@@ -782,7 +974,7 @@ pub async fn create_library_item(
     let suffix = &Uuid::new_v4().to_string()[..6];
     let slug = format!("{slug_core}-{suffix}");
     let normalized_keywords = extract_keywords(&format!(
-        "{title} {subject} {grade_level} {} {}",
+        "{title} {subject} {grade_level} {education_level} {chapter} {} {}",
         req.description,
         keywords.join(" ")
     ));
@@ -802,6 +994,13 @@ pub async fn create_library_item(
         subject,
         grade: grade_level.clone(),
         grade_level,
+        education_level,
+        chapter,
+        content_type,
+        model_3d_config: req.model_3d_config,
+        mindmap_tree: req.mindmap_tree,
+        anonymous_author: req.anonymous_author,
+        source_hash: None,
         description: req.description.trim().to_string(),
         keywords,
         normalized_keywords,
@@ -809,7 +1008,11 @@ pub async fn create_library_item(
         html_content: safe_html,
         lab_html_code,
         creator_id: Some(auth.user.id.clone()),
-        creator_name: auth.user.full_name.clone(),
+        creator_name: if req.anonymous_author {
+            "Đóng góp ẩn danh".to_string()
+        } else {
+            auth.user.full_name.clone()
+        },
         is_verified,
         verified_by,
         is_hidden: false,
@@ -881,9 +1084,29 @@ pub async fn update_library_item(
         .as_deref()
         .map(|t| normalize_asset_type(Some(t)))
         .unwrap_or_else(|| existing.asset_type.clone());
+    let education_level = req
+        .education_level
+        .as_deref()
+        .map(|s| crate::worker::infer_education_level(&grade_level, s))
+        .unwrap_or_else(|| {
+            if existing.education_level.trim().is_empty() {
+                crate::worker::infer_education_level(&grade_level, "")
+            } else {
+                existing.education_level.clone()
+            }
+        });
+    let chapter = req
+        .chapter
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| existing.chapter.clone());
+    let content_type = req
+        .content_type
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| existing.content_type.clone());
     let keywords = req.keywords.unwrap_or_else(|| existing.keywords.clone());
     let normalized_keywords = extract_keywords(&format!(
-        "{title} {subject} {grade_level} {description} {}",
+        "{title} {subject} {grade_level} {education_level} {chapter} {description} {}",
         keywords.join(" ")
     ));
 
@@ -892,12 +1115,28 @@ pub async fn update_library_item(
         "subject": &subject,
         "grade": &grade_level,
         "grade_level": &grade_level,
+        "education_level": &education_level,
+        "chapter": &chapter,
+        "content_type": &content_type,
         "description": &description,
         "asset_type": &asset_type,
         "keywords": &keywords,
         "normalized_keywords": &normalized_keywords,
         "updated_at": now_iso(),
     };
+    if let Some(m3d) = req.model_3d_config {
+        if let Ok(b) = mongodb::bson::to_bson(&m3d) {
+            set_doc.insert("model_3d_config", b);
+        }
+    }
+    if let Some(mt) = req.mindmap_tree {
+        if let Ok(b) = mongodb::bson::to_bson(&mt) {
+            set_doc.insert("mindmap_tree", b);
+        }
+    }
+    if let Some(anon) = req.anonymous_author {
+        set_doc.insert("anonymous_author", anon);
+    }
 
     if let Some(md) = req.content_markdown {
         if asset_type == "LESSON" && md.trim().is_empty() {
@@ -1118,6 +1357,11 @@ mod tests {
             role: Role::Teacher,
             password_hash: "x".to_string(),
             is_active: true,
+            email_verified: false,
+            education_level: String::new(),
+            grade_level: String::new(),
+            school_name: None,
+            token_version: 0,
             created_at: now_iso(),
             updated_at: now_iso(),
         };
@@ -1151,11 +1395,31 @@ mod tests {
         assert!(!om_re.is_match("nhom"));
         assert!(!om_re.is_match("gom"));
 
-        let f = build_library_list_filter("INTERACTIVE_LAB", "Vật lý", "11", "định luật ôm", Some(true), false);
-        assert_eq!(f.get_document("is_hidden").unwrap().get_bool("$ne").unwrap(), true);
-        assert_eq!(f.get_str("asset_type").unwrap(), "INTERACTIVE_LAB");
-        assert_eq!(f.get_bool("is_verified").unwrap(), true);
-        assert!(f.get_array("$and").is_ok(), "grade + query $or must compose under $and");
+        let f = build_library_list_filter(
+            "INTERACTIVE_LAB",
+            "THPT",
+            "Vật lý",
+            "11",
+            "Điện học",
+            "model_2d_3d",
+            "định luật ôm",
+            Some(true),
+            false,
+        );
+        let clauses = f.get_array("$and").expect("combined clauses under $and");
+        assert!(clauses.len() >= 7);
         assert!(f.get("$or").is_none());
+
+        // Verify all 5 frontend taxonomy content_type filter keys build valid filters
+        for ct in [
+            "learning_path",
+            "summary_doc",
+            "model_2d_3d",
+            "interactive_lesson",
+            "public_exam_bank",
+        ] {
+            let ct_filter = build_library_list_filter("", "", "", "", "", ct, "", None, true);
+            assert!(!ct_filter.is_empty(), "content_type '{ct}' filter must not be empty");
+        }
     }
 }
