@@ -1,16 +1,23 @@
 import type {
+  AiLocalCacheEntry,
+  CoinLedgerEntry,
   ExamDraft,
+  HandbookProgressRecord,
   LearningPath,
   LibraryItem,
   LibraryManifestItem,
+  LocalOutboxRecord,
   LocalSubmissionRecord,
   QuestionFlag,
   QueuedSubmission,
+  UserWallet,
+  WalletStateRecord,
 } from '@/types';
 import { createId } from './id';
 
 const DB_NAME = 'metalearn_ai_local';
-const DB_VERSION = 2;
+export const DB_VERSION = 3;
+
 const STORE_META = 'meta';
 const STORE_PATHS = 'learning_paths';
 const STORE_SUBMISSIONS = 'local_submissions';
@@ -19,7 +26,24 @@ const STORE_LIBRARY_MANIFEST = 'library_manifest';
 const STORE_LIBRARY_ITEMS = 'library_items';
 const STORE_SUBMISSION_QUEUE = 'submission_queue';
 const STORE_QUESTION_FLAGS = 'question_flags';
+
+// v3.0 Ultra Stores
+const STORE_WALLET_STATE = 'wallet_state';
+const STORE_COIN_LEDGER = 'coin_ledger';
+const STORE_SYNC_OUTBOX = 'sync_outbox';
+const STORE_AI_LOCAL_CACHE = 'ai_local_cache';
+const STORE_HANDBOOK_PROGRESS = 'handbook_progress';
+
 const GUEST_ID_KEY = 'metalearn_guest_session_id';
+
+const LS_WALLET_STATE_PREFIX = 'ml_v3_wallet_state_';
+const LS_COIN_LEDGER_KEY = 'ml_v3_coin_ledger';
+const LS_SYNC_OUTBOX_KEY = 'ml_v3_sync_outbox';
+const LS_AI_LOCAL_CACHE_KEY = 'ml_v3_ai_local_cache';
+const LS_HANDBOOK_PROGRESS_KEY = 'ml_v3_handbook_progress';
+
+// Lightweight in-memory fallback when both IndexedDB and localStorage are unavailable (e.g. SSR/Node tests)
+const memoryFallbackStore = new Map<string, string>();
 
 let dbPromise: Promise<IDBDatabase | null> | null = null;
 
@@ -56,6 +80,24 @@ function openDb(): Promise<IDBDatabase | null> {
         if (!db.objectStoreNames.contains(STORE_QUESTION_FLAGS)) {
           db.createObjectStore(STORE_QUESTION_FLAGS, { keyPath: 'key' });
         }
+        if (!db.objectStoreNames.contains(STORE_WALLET_STATE)) {
+          db.createObjectStore(STORE_WALLET_STATE, { keyPath: 'key' });
+        }
+        if (!db.objectStoreNames.contains(STORE_COIN_LEDGER)) {
+          const ledgerStore = db.createObjectStore(STORE_COIN_LEDGER, { keyPath: 'id' });
+          ledgerStore.createIndex('by_created_at_ms', 'created_at_ms', { unique: false });
+        }
+        if (!db.objectStoreNames.contains(STORE_SYNC_OUTBOX)) {
+          const outboxStore = db.createObjectStore(STORE_SYNC_OUTBOX, { keyPath: 'id' });
+          outboxStore.createIndex('by_created_at_ms', 'created_at_ms', { unique: false });
+        }
+        if (!db.objectStoreNames.contains(STORE_AI_LOCAL_CACHE)) {
+          const aiCacheStore = db.createObjectStore(STORE_AI_LOCAL_CACHE, { keyPath: 'key' });
+          aiCacheStore.createIndex('by_expires_at_ms', 'expires_at_ms', { unique: false });
+        }
+        if (!db.objectStoreNames.contains(STORE_HANDBOOK_PROGRESS)) {
+          db.createObjectStore(STORE_HANDBOOK_PROGRESS, { keyPath: 'chapter_id' });
+        }
       };
       request.onsuccess = () => resolve(request.result);
       request.onerror = () => resolve(null);
@@ -68,8 +110,12 @@ function openDb(): Promise<IDBDatabase | null> {
 
 function lsGet<T>(key: string, fallback: T): T {
   try {
-    const raw = localStorage.getItem(key);
-    return raw ? (JSON.parse(raw) as T) : fallback;
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem(key);
+      return raw ? (JSON.parse(raw) as T) : fallback;
+    }
+    const mem = memoryFallbackStore.get(key);
+    return mem ? (JSON.parse(mem) as T) : fallback;
   } catch {
     return fallback;
   }
@@ -77,7 +123,12 @@ function lsGet<T>(key: string, fallback: T): T {
 
 function lsSet(key: string, value: unknown): void {
   try {
-    localStorage.setItem(key, JSON.stringify(value));
+    const serialized = JSON.stringify(value);
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(key, serialized);
+    } else {
+      memoryFallbackStore.set(key, serialized);
+    }
   } catch {
     // storage quota ignored
   }
@@ -85,7 +136,11 @@ function lsSet(key: string, value: unknown): void {
 
 function lsRemove(key: string): void {
   try {
-    localStorage.removeItem(key);
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(key);
+    } else {
+      memoryFallbackStore.delete(key);
+    }
   } catch {
     // ignore
   }
@@ -93,15 +148,38 @@ function lsRemove(key: string): void {
 
 export function getGuestSessionId(): string {
   try {
-    let existing = localStorage.getItem(GUEST_ID_KEY);
-    if (!existing) {
-      existing = createId('guest');
-      localStorage.setItem(GUEST_ID_KEY, existing);
+    if (typeof localStorage !== 'undefined') {
+      let existing = localStorage.getItem(GUEST_ID_KEY);
+      if (!existing) {
+        existing = createId('guest');
+        localStorage.setItem(GUEST_ID_KEY, existing);
+      }
+      return existing;
     }
-    return existing;
+    let mem = memoryFallbackStore.get(GUEST_ID_KEY);
+    if (!mem) {
+      mem = createId('guest');
+      memoryFallbackStore.set(GUEST_ID_KEY, mem);
+    }
+    return mem;
   } catch {
     return createId('guest');
   }
+}
+
+async function idbGet<T>(storeName: string, key: string): Promise<T | null> {
+  const db = await openDb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(storeName, 'readonly');
+      const req = tx.objectStore(storeName).get(key);
+      req.onsuccess = () => resolve((req.result as T) || null);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
 }
 
 async function idbGetAll<T>(storeName: string, lsFallbackKey: string): Promise<T[]> {
@@ -135,6 +213,25 @@ async function idbPut<T>(storeName: string, item: T): Promise<void> {
   });
 }
 
+async function idbPutMany<T>(storeName: string, items: T[]): Promise<void> {
+  if (items.length === 0) return;
+  const db = await openDb();
+  if (!db) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(storeName, 'readwrite');
+      const store = tx.objectStore(storeName);
+      for (const item of items) {
+        store.put(item);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
 async function idbDelete(storeName: string, key: string): Promise<void> {
   const db = await openDb();
   if (!db) return;
@@ -142,6 +239,25 @@ async function idbDelete(storeName: string, key: string): Promise<void> {
     try {
       const tx = db.transaction(storeName, 'readwrite');
       tx.objectStore(storeName).delete(key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+async function idbDeleteMany(storeName: string, keys: string[]): Promise<void> {
+  if (keys.length === 0) return;
+  const db = await openDb();
+  if (!db) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(storeName, 'readwrite');
+      const store = tx.objectStore(storeName);
+      for (const key of keys) {
+        store.delete(key);
+      }
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
     } catch {
@@ -221,23 +337,10 @@ export async function saveExamDraft(draft: ExamDraft): Promise<void> {
 
 export async function loadExamDraft(shareCode: string): Promise<ExamDraft | null> {
   const lsDraft = lsGet<ExamDraft | null>(`exam_draft_${shareCode}`, null);
-  const db = await openDb();
-  if (!db) return lsDraft;
-  return new Promise((resolve) => {
-    try {
-      const tx = db.transaction(STORE_DRAFTS, 'readonly');
-      const req = tx.objectStore(STORE_DRAFTS).get(shareCode);
-      req.onsuccess = () => {
-        const idbDraft = (req.result as ExamDraft) || null;
-        if (!idbDraft) return resolve(lsDraft);
-        if (!lsDraft) return resolve(idbDraft);
-        resolve(idbDraft.updated_at >= lsDraft.updated_at ? idbDraft : lsDraft);
-      };
-      req.onerror = () => resolve(lsDraft);
-    } catch {
-      resolve(lsDraft);
-    }
-  });
+  const idbDraft = await idbGet<ExamDraft>(STORE_DRAFTS, shareCode);
+  if (!idbDraft) return lsDraft;
+  if (!lsDraft) return idbDraft;
+  return idbDraft.updated_at >= lsDraft.updated_at ? idbDraft : lsDraft;
 }
 
 export async function deleteExamDraft(shareCode: string): Promise<void> {
@@ -350,4 +453,186 @@ export async function setQuestionFlag(shareCode: string, questionId: string, fla
   await idbPut(STORE_QUESTION_FLAGS, rec);
   const list = lsGet<QuestionFlag[]>('ml_question_flags', []).filter((x) => x.key !== rec.key);
   lsSet('ml_question_flags', [...list, rec]);
+}
+
+// ============================================================
+// v3.0 Ultra — Wallet State (Local-First Snapshot)
+// ============================================================
+
+export async function getLocalWalletState(scopeKey = 'current'): Promise<UserWallet | null> {
+  const lsRec = lsGet<WalletStateRecord | null>(`${LS_WALLET_STATE_PREFIX}${scopeKey}`, null);
+  const idbRec = await idbGet<WalletStateRecord>(STORE_WALLET_STATE, scopeKey);
+  if (!idbRec) return lsRec ? lsRec.wallet : null;
+  if (!lsRec) return idbRec.wallet;
+  return idbRec.updated_at_ms >= lsRec.updated_at_ms ? idbRec.wallet : lsRec.wallet;
+}
+
+export async function saveLocalWalletState(wallet: UserWallet, scopeKey = 'current'): Promise<void> {
+  const record: WalletStateRecord = {
+    key: scopeKey,
+    wallet,
+    updated_at_ms: Math.max(wallet.updated_at_ms || 0, Date.now()),
+  };
+  lsSet(`${LS_WALLET_STATE_PREFIX}${scopeKey}`, record);
+  await idbPut(STORE_WALLET_STATE, record);
+}
+
+export async function clearLocalWalletState(scopeKey = 'current'): Promise<void> {
+  lsRemove(`${LS_WALLET_STATE_PREFIX}${scopeKey}`);
+  await idbDelete(STORE_WALLET_STATE, scopeKey);
+}
+
+// ============================================================
+// v3.0 Ultra — Coin Ledger Cache
+// ============================================================
+
+export async function getLocalCoinLedger(limit = 100): Promise<CoinLedgerEntry[]> {
+  const list = await idbGetAll<CoinLedgerEntry>(STORE_COIN_LEDGER, LS_COIN_LEDGER_KEY);
+  return list
+    .sort((a, b) => (b.created_at_ms || 0) - (a.created_at_ms || 0))
+    .slice(0, Math.max(1, limit));
+}
+
+export async function putLocalCoinLedgerEntry(entry: CoinLedgerEntry): Promise<void> {
+  await idbPut(STORE_COIN_LEDGER, entry);
+  const existing = lsGet<CoinLedgerEntry[]>(LS_COIN_LEDGER_KEY, []).filter((e) => e.id !== entry.id);
+  const merged = [entry, ...existing]
+    .sort((a, b) => (b.created_at_ms || 0) - (a.created_at_ms || 0))
+    .slice(0, 120);
+  lsSet(LS_COIN_LEDGER_KEY, merged);
+}
+
+export async function putLocalCoinLedgerBatch(entries: CoinLedgerEntry[]): Promise<void> {
+  if (entries.length === 0) return;
+  await idbPutMany(STORE_COIN_LEDGER, entries);
+  const byId = new Map<string, CoinLedgerEntry>();
+  for (const prev of lsGet<CoinLedgerEntry[]>(LS_COIN_LEDGER_KEY, [])) {
+    byId.set(prev.id, prev);
+  }
+  for (const item of entries) {
+    byId.set(item.id, item);
+  }
+  const merged = Array.from(byId.values())
+    .sort((a, b) => (b.created_at_ms || 0) - (a.created_at_ms || 0))
+    .slice(0, 120);
+  lsSet(LS_COIN_LEDGER_KEY, merged);
+}
+
+export async function clearLocalCoinLedger(): Promise<void> {
+  await idbClear(STORE_COIN_LEDGER);
+  lsRemove(LS_COIN_LEDGER_KEY);
+}
+
+// ============================================================
+// v3.0 Ultra — Sync Outbox Queue (UUIDv7 ordered)
+// ============================================================
+
+export async function getSyncOutboxMutations(): Promise<LocalOutboxRecord[]> {
+  const list = await idbGetAll<LocalOutboxRecord>(STORE_SYNC_OUTBOX, LS_SYNC_OUTBOX_KEY);
+  return list.sort((a, b) => {
+    if (a.created_at_ms !== b.created_at_ms) return a.created_at_ms - b.created_at_ms;
+    return a.id.localeCompare(b.id);
+  });
+}
+
+export async function putSyncOutboxMutation(record: LocalOutboxRecord): Promise<void> {
+  await idbPut(STORE_SYNC_OUTBOX, record);
+  const list = lsGet<LocalOutboxRecord[]>(LS_SYNC_OUTBOX_KEY, []).filter((x) => x.id !== record.id);
+  list.push(record);
+  list.sort((a, b) => (a.created_at_ms !== b.created_at_ms ? a.created_at_ms - b.created_at_ms : a.id.localeCompare(b.id)));
+  lsSet(LS_SYNC_OUTBOX_KEY, list);
+}
+
+export async function removeSyncOutboxMutation(id: string): Promise<void> {
+  await idbDelete(STORE_SYNC_OUTBOX, id);
+  const list = lsGet<LocalOutboxRecord[]>(LS_SYNC_OUTBOX_KEY, []).filter((x) => x.id !== id);
+  lsSet(LS_SYNC_OUTBOX_KEY, list);
+}
+
+export async function removeSyncOutboxMutations(ids: string[]): Promise<void> {
+  if (ids.length === 0) return;
+  const removeSet = new Set(ids);
+  await idbDeleteMany(STORE_SYNC_OUTBOX, ids);
+  const list = lsGet<LocalOutboxRecord[]>(LS_SYNC_OUTBOX_KEY, []).filter((x) => !removeSet.has(x.id));
+  lsSet(LS_SYNC_OUTBOX_KEY, list);
+}
+
+export async function clearSyncOutbox(): Promise<void> {
+  await idbClear(STORE_SYNC_OUTBOX);
+  lsRemove(LS_SYNC_OUTBOX_KEY);
+}
+
+// ============================================================
+// v3.0 Ultra — AI Local Semantic/Hash Cache (Tier-0)
+// ============================================================
+
+export async function getAiLocalCacheEntry<T = unknown>(key: string): Promise<AiLocalCacheEntry<T> | null> {
+  const idbHit = await idbGet<AiLocalCacheEntry<T>>(STORE_AI_LOCAL_CACHE, key);
+  if (idbHit) return idbHit;
+  const lsList = lsGet<AiLocalCacheEntry<T>[]>(LS_AI_LOCAL_CACHE_KEY, []);
+  return lsList.find((x) => x.key === key) || null;
+}
+
+export async function putAiLocalCacheEntry<T = unknown>(entry: AiLocalCacheEntry<T>): Promise<void> {
+  await idbPut(STORE_AI_LOCAL_CACHE, entry);
+  const existing = lsGet<AiLocalCacheEntry[]>(LS_AI_LOCAL_CACHE_KEY, []).filter((x) => x.key !== entry.key);
+  const next = [entry as AiLocalCacheEntry, ...existing]
+    .sort((a, b) => (b.last_accessed_ms || 0) - (a.last_accessed_ms || 0))
+    .slice(0, 60);
+  lsSet(LS_AI_LOCAL_CACHE_KEY, next);
+}
+
+export async function deleteAiLocalCacheEntry(key: string): Promise<void> {
+  await idbDelete(STORE_AI_LOCAL_CACHE, key);
+  const existing = lsGet<AiLocalCacheEntry[]>(LS_AI_LOCAL_CACHE_KEY, []).filter((x) => x.key !== key);
+  lsSet(LS_AI_LOCAL_CACHE_KEY, existing);
+}
+
+export async function getAllAiLocalCacheEntries(): Promise<AiLocalCacheEntry[]> {
+  return idbGetAll<AiLocalCacheEntry>(STORE_AI_LOCAL_CACHE, LS_AI_LOCAL_CACHE_KEY);
+}
+
+export async function pruneExpiredAiLocalCache(nowMs = Date.now()): Promise<number> {
+  const all = await getAllAiLocalCacheEntries();
+  const expiredKeys = all.filter((e) => e.expires_at_ms <= nowMs).map((e) => e.key);
+  if (expiredKeys.length > 0) {
+    await idbDeleteMany(STORE_AI_LOCAL_CACHE, expiredKeys);
+    const expiredSet = new Set(expiredKeys);
+    const remaining = lsGet<AiLocalCacheEntry[]>(LS_AI_LOCAL_CACHE_KEY, []).filter((e) => !expiredSet.has(e.key));
+    lsSet(LS_AI_LOCAL_CACHE_KEY, remaining);
+  }
+  return expiredKeys.length;
+}
+
+export async function clearAiLocalCacheStore(): Promise<void> {
+  await idbClear(STORE_AI_LOCAL_CACHE);
+  lsRemove(LS_AI_LOCAL_CACHE_KEY);
+}
+
+// ============================================================
+// v3.0 Ultra — Interactive Handbook Chapter Progress
+// ============================================================
+
+export async function getAllHandbookProgress(): Promise<HandbookProgressRecord[]> {
+  return idbGetAll<HandbookProgressRecord>(STORE_HANDBOOK_PROGRESS, LS_HANDBOOK_PROGRESS_KEY);
+}
+
+export async function getHandbookChapterProgress(chapterId: string): Promise<HandbookProgressRecord | null> {
+  const idbHit = await idbGet<HandbookProgressRecord>(STORE_HANDBOOK_PROGRESS, chapterId);
+  if (idbHit) return idbHit;
+  const list = lsGet<HandbookProgressRecord[]>(LS_HANDBOOK_PROGRESS_KEY, []);
+  return list.find((r) => r.chapter_id === chapterId) || null;
+}
+
+export async function saveHandbookChapterProgress(record: HandbookProgressRecord): Promise<void> {
+  const normalized: HandbookProgressRecord = {
+    ...record,
+    scroll_percent: Math.max(0, Math.min(100, Math.round(record.scroll_percent))),
+    updated_at_ms: record.updated_at_ms || Date.now(),
+  };
+  await idbPut(STORE_HANDBOOK_PROGRESS, normalized);
+  const existing = lsGet<HandbookProgressRecord[]>(LS_HANDBOOK_PROGRESS_KEY, []).filter(
+    (r) => r.chapter_id !== normalized.chapter_id
+  );
+  lsSet(LS_HANDBOOK_PROGRESS_KEY, [...existing, normalized]);
 }

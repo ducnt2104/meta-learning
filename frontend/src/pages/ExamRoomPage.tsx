@@ -35,6 +35,7 @@ import { LeaderboardPanel } from '@/components/LeaderboardPanel';
 import { EmptyState, LoadingSpinner } from '@/components/EmptyState';
 import { ConfirmModal } from '@/components/ConfirmModal';
 import { useAuth } from '@/contexts/AuthContext';
+import { awardMetaLearnCoin } from '@/contexts/EconomyContext';
 import { useTheme } from '@/contexts/ThemeContext';
 import { useToast } from '@/contexts/ToastContext';
 import {
@@ -240,6 +241,8 @@ export function ExamRoomPage() {
   const proctorWsRef = useRef<WebSocket | null>(null);
   const latestAnsweredRef = useRef(0);
   const latestViolationsRef = useRef(0);
+  const practiceStreakRef = useRef(0);
+  const practiceCorrectIdsRef = useRef<Set<string>>(new Set());
 
   // Result state
   const [result, setResult] = useState<SubmissionResult | null>(null);
@@ -613,6 +616,26 @@ export function ExamRoomPage() {
         setReviewFilter('all');
         setQueuedOfflineMeta(null);
         setPhase('submitted');
+        const submitAwardId = res.submission_id || res.id || exam?.id || examCode;
+        awardMetaLearnCoin({
+          reason: 'exam_submit',
+          idempotencyKey: `exam_submit_${submitAwardId}_${Date.now()}`,
+          label: 'Hoàn thành bài thi (+30 MLC)',
+        });
+        const maxScoreVal = (res.max_score_centi ?? totalScoreCenti ?? 1000) / 100;
+        const pct =
+          typeof res.score === 'number' && maxScoreVal > 0
+            ? (res.score / maxScoreVal) * 100
+            : res.total_questions > 0 && typeof res.correct_count === 'number'
+            ? (res.correct_count / res.total_questions) * 100
+            : 0;
+        if (pct >= 80) {
+          awardMetaLearnCoin({
+            reason: 'exam_high_score',
+            idempotencyKey: `exam_high_score_${submitAwardId}_${Date.now()}`,
+            label: 'Đạt điểm cao >= 80% (+40 MLC)',
+          });
+        }
         sessionStorage.removeItem(`ml_active_attempt_${examCode}`);
         await deleteExamDraft(draftKey);
         await saveLocalSubmission({
@@ -859,6 +882,8 @@ export function ExamRoomPage() {
       setTabSwitches(0);
       setSocraticHints({});
       setPracticeFeedback({});
+      practiceStreakRef.current = 0;
+      practiceCorrectIdsRef.current.clear();
 
       const localDraft = await loadExamDraft(`${examCode}:${res.attempt_id}`);
       if (localDraft) {
@@ -923,6 +948,21 @@ export function ExamRoomPage() {
         short_answer: answerState.short[q.id] || '',
       });
       setPracticeFeedback((prev) => ({ ...prev, [q.id]: res }));
+      if (res.is_correct) {
+        if (!practiceCorrectIdsRef.current.has(q.id)) {
+          practiceCorrectIdsRef.current.add(q.id);
+          practiceStreakRef.current += 1;
+          if (practiceStreakRef.current % 3 === 0) {
+            awardMetaLearnCoin({
+              reason: 'practice_combo',
+              idempotencyKey: `practice_combo_${attemptId}_${practiceStreakRef.current}`,
+              label: `Chuỗi ${practiceStreakRef.current} câu đúng liên tiếp (+15 MLC)`,
+            });
+          }
+        }
+      } else {
+        practiceStreakRef.current = 0;
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Không kiểm tra được câu hỏi.');
     }

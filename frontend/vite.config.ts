@@ -51,6 +51,8 @@ export default defineConfig({
           if (id.includes('node_modules/recharts/') || id.includes('node_modules/d3-')) return 'charts';
           if (id.includes('node_modules/katex/')) return 'math';
           if (id.includes('node_modules/xlsx/')) return 'xlsx';
+          if (/[/\\]src[/\\]catalog[/\\]/.test(id)) return 'shop-catalog';
+          if (/[/\\]src[/\\]effects[/\\]/.test(id)) return 'effects-engine';
           if (id.includes('vite/preload-helper')) return 'vendor';
         },
       },

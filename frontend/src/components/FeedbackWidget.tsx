@@ -51,7 +51,7 @@ export function FeedbackWidget() {
 
   return (
     <div
-      className="no-print fixed bottom-20 right-4 z-30 lg:bottom-5 lg:right-5"
+      className="no-print fixed bottom-36 right-4 z-30 sm:right-6 lg:bottom-20"
       data-no-print="true"
     >
       {open && (

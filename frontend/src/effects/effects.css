@@ -1,0 +1,508 @@
+/* =====================================================================
+   MetaLearn AI v3.0 — GPU-Composited Effects Stylesheet
+   Only uses GPU-friendly properties: transform, opacity, background-position,
+   box-shadow / filter. Automatically honors reduce-motion & low-spec mode.
+   ===================================================================== */
+
+/* =====================================================================
+   1. KEYFRAMES
+   ===================================================================== */
+@keyframes ml-gradient-flow {
+  0% {
+    background-position: 0% 50%;
+  }
+  50% {
+    background-position: 100% 50%;
+  }
+  100% {
+    background-position: 0% 50%;
+  }
+}
+
+@keyframes ml-shimmer-sweep {
+  0% {
+    transform: translateX(-140%) skewX(-20deg);
+  }
+  100% {
+    transform: translateX(240%) skewX(-20deg);
+  }
+}
+
+@keyframes ml-neon-breathe {
+  0%,
+  100% {
+    opacity: 0.9;
+    filter: drop-shadow(0 0 4px var(--ml-title-glow, rgba(56, 189, 248, 0.55)));
+  }
+  50% {
+    opacity: 1;
+    filter: drop-shadow(0 0 10px var(--ml-title-glow, rgba(56, 189, 248, 0.85)));
+  }
+}
+
+@keyframes ml-glitch-jitter {
+  0%,
+  88%,
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+  90% {
+    transform: translate3d(-1.5px, 0.5px, 0);
+  }
+  93% {
+    transform: translate3d(1.5px, -0.5px, 0);
+  }
+  96% {
+    transform: translate3d(-1px, 0, 0);
+  }
+}
+
+@keyframes ml-fire-flicker {
+  0%,
+  100% {
+    background-position: 0% 50%;
+    filter: drop-shadow(0 0 4px var(--ml-title-glow, rgba(249, 115, 22, 0.55)));
+  }
+  50% {
+    background-position: 100% 50%;
+    filter: drop-shadow(0 0 9px var(--ml-title-glow, rgba(250, 204, 21, 0.8)));
+  }
+}
+
+@keyframes ml-cursor-blink {
+  0%,
+  49% {
+    opacity: 1;
+  }
+  50%,
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes ml-frame-rotate {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes ml-frame-pulse {
+  0%,
+  100% {
+    opacity: 0.84;
+    transform: scale(0.985);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.02);
+  }
+}
+
+@keyframes ml-ui-scan {
+  0% {
+    transform: translateY(-100%);
+    opacity: 0;
+  }
+  30% {
+    opacity: 0.35;
+  }
+  70% {
+    opacity: 0.35;
+  }
+  100% {
+    transform: translateY(320%);
+    opacity: 0;
+  }
+}
+
+@keyframes ml-ui-pulse-ring {
+  0%,
+  100% {
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--ml-ui-primary, #4f46e5) 35%, transparent),
+      0 4px 16px -6px color-mix(in srgb, var(--ml-ui-primary, #4f46e5) 30%, transparent);
+  }
+  50% {
+    box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--ml-ui-secondary, #0ea5e9) 55%, transparent),
+      0 8px 24px -6px color-mix(in srgb, var(--ml-ui-primary, #4f46e5) 45%, transparent);
+  }
+}
+
+@keyframes ml-shake {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+  20% {
+    transform: translate3d(-2.5px, 1.5px, 0);
+  }
+  40% {
+    transform: translate3d(2.5px, -1.5px, 0);
+  }
+  60% {
+    transform: translate3d(-1.5px, -1px, 0);
+  }
+  80% {
+    transform: translate3d(1.5px, 1px, 0);
+  }
+}
+
+/* =====================================================================
+   2. SUBTLE SCREEN SHAKE ON EPIC / LEGENDARY CELEBRATIONS
+   ===================================================================== */
+html.ml-screen-shake body {
+  animation: ml-shake 280ms cubic-bezier(0.36, 0.07, 0.19, 0.97) both;
+}
+
+/* =====================================================================
+   3. ANIMATED TITLES (All 10 Title Styles)
+   ===================================================================== */
+.ml-title-pill {
+  position: relative;
+  border: 1px solid color-mix(in srgb, var(--ml-title-c0, #4f46e5) 32%, transparent);
+  background: color-mix(in srgb, var(--ml-title-c0, #4f46e5) 10%, transparent);
+  transition: transform 180ms ease;
+}
+
+.ml-title-text {
+  background-image: linear-gradient(
+    90deg,
+    var(--ml-title-c0, #2563eb),
+    var(--ml-title-c1, #0ea5e9),
+    var(--ml-title-c2, #2563eb)
+  );
+  background-size: 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: ml-gradient-flow var(--ml-title-speed, 4s) ease infinite;
+}
+
+.ml-title-neon {
+  border-color: color-mix(in srgb, var(--ml-title-c0, #06b6d4) 60%, transparent);
+  box-shadow: 0 0 12px -2px var(--ml-title-glow, rgba(6, 182, 212, 0.45));
+}
+.ml-title-neon .ml-title-text {
+  animation: ml-gradient-flow var(--ml-title-speed, 3.6s) linear infinite,
+    ml-neon-breathe 2.6s ease-in-out infinite;
+}
+
+.ml-title-metallic .ml-title-text {
+  background-image: linear-gradient(
+    110deg,
+    var(--ml-title-c0, #94a3b8) 15%,
+    var(--ml-title-c1, #ffffff) 48%,
+    var(--ml-title-c2, #475569) 82%
+  );
+  background-size: 240% 100%;
+}
+
+.ml-title-glitch {
+  border-color: color-mix(in srgb, var(--ml-title-c1, #f72585) 55%, transparent);
+}
+.ml-title-glitch .ml-title-text {
+  animation: ml-gradient-flow 2.8s linear infinite, ml-glitch-jitter 3.2s steps(2, end) infinite;
+  text-shadow: -0.75px 0 var(--ml-title-c0, #00f5d4), 0.75px 0 var(--ml-title-c1, #f72585);
+}
+
+.ml-title-fire .ml-title-text {
+  animation: ml-fire-flicker var(--ml-title-speed, 3s) ease-in-out infinite;
+}
+
+.ml-title-ice {
+  border-color: color-mix(in srgb, var(--ml-title-c1, #bae6fd) 55%, transparent);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.45), 0 0 10px -3px var(--ml-title-glow);
+}
+
+.ml-title-holographic {
+  background: linear-gradient(
+    120deg,
+    color-mix(in srgb, var(--ml-title-c0) 14%, transparent),
+    color-mix(in srgb, var(--ml-title-c1) 14%, transparent),
+    color-mix(in srgb, var(--ml-title-c2) 14%, transparent)
+  );
+  background-size: 240% 100%;
+  animation: ml-gradient-flow var(--ml-title-speed, 3.4s) ease infinite;
+}
+
+.ml-title-typewriter .ml-title-text::after {
+  content: '▍';
+  display: inline-block;
+  margin-left: 2px;
+  color: var(--ml-title-c0, #4f46e5);
+  font-weight: 400;
+  animation: ml-cursor-blink 1.05s steps(1, end) infinite;
+}
+
+.ml-title-aurora {
+  box-shadow: 0 0 14px -4px var(--ml-title-glow, rgba(16, 185, 129, 0.45));
+}
+
+.ml-title-royal {
+  border-color: color-mix(in srgb, var(--ml-title-c0, #f59e0b) 65%, transparent);
+  box-shadow: 0 0 14px -3px var(--ml-title-glow, rgba(250, 204, 21, 0.55));
+}
+
+/* =====================================================================
+   4. BADGE SHIMMER & AVATAR FRAMES
+   ===================================================================== */
+.ml-badge-shimmer::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    105deg,
+    transparent 35%,
+    rgba(255, 255, 255, 0.6) 50%,
+    transparent 65%
+  );
+  transform: translateX(-140%) skewX(-20deg);
+  animation: ml-shimmer-sweep 3.2s ease-in-out infinite;
+  pointer-events: none;
+}
+
+.ml-avatar-frame-svg {
+  filter: drop-shadow(0 0 5px color-mix(in srgb, var(--ml-frame-c0, #38bdf8) 55%, transparent));
+}
+
+.ml-frame-spin {
+  animation: ml-frame-rotate var(--ml-frame-speed, 6s) linear infinite;
+}
+
+.ml-frame-spin-slow {
+  animation: ml-frame-rotate calc(var(--ml-frame-speed, 6s) * 1.8) linear infinite;
+}
+
+.ml-frame-pulse {
+  transform-origin: 60px 60px;
+  animation: ml-frame-pulse 2.6s ease-in-out infinite;
+}
+
+/* =====================================================================
+   5. GLOBAL UI EFFECTS (13 Distinct GPU-Composited Effect Types)
+   Scoped cleanly on html[data-ui-effect="..."] enhancing .card, .btn-primary, .btn-accent
+   ===================================================================== */
+html[data-ui-effect] .card,
+html[data-ui-effect] .btn-primary,
+html[data-ui-effect] .btn-accent {
+  position: relative;
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 220ms ease,
+    border-color 220ms ease;
+}
+
+/* 1. conic-border */
+html[data-ui-effect='conic-border'] .card {
+  border-color: color-mix(in srgb, var(--ml-ui-primary, #00f5d4) 52%, rgb(var(--color-border)));
+  box-shadow: 0 0 0 var(--ml-ui-border-width, 1.5px)
+      color-mix(in srgb, var(--ml-ui-primary, #00f5d4) 30%, transparent),
+    0 10px 26px -12px color-mix(in srgb, var(--ml-ui-secondary, #ff2e93) 50%, transparent);
+}
+html[data-ui-effect='conic-border'] .card:hover,
+html[data-ui-effect='conic-border'] .btn-primary:hover,
+html[data-ui-effect='conic-border'] .btn-accent:hover {
+  border-color: var(--ml-ui-primary, #00f5d4);
+  box-shadow: 0 0 18px -4px var(--ml-ui-primary, #00f5d4),
+    0 0 12px -4px var(--ml-ui-secondary, #ff2e93);
+}
+
+/* 2. glass-refract */
+html[data-ui-effect='glass-refract'] .card {
+  background-color: color-mix(in srgb, rgb(var(--color-surface)) 86%, transparent);
+  backdrop-filter: blur(10px) saturate(1.15);
+  -webkit-backdrop-filter: blur(10px) saturate(1.15);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.4),
+    0 10px 24px -14px color-mix(in srgb, var(--ml-ui-primary, #38bdf8) 42%, transparent);
+}
+
+/* 3. rgb-shadow */
+html[data-ui-effect='rgb-shadow'] .card {
+  box-shadow: -4px 4px 18px -8px color-mix(in srgb, var(--ml-ui-primary, #6366f1) 55%, transparent),
+    4px -2px 18px -8px color-mix(in srgb, var(--ml-ui-secondary, #ec4899) 55%, transparent);
+}
+html[data-ui-effect='rgb-shadow'] .card:hover,
+html[data-ui-effect='rgb-shadow'] .btn-accent:hover {
+  box-shadow: -6px 6px 24px -6px color-mix(in srgb, var(--ml-ui-primary, #6366f1) 70%, transparent),
+    6px -4px 24px -6px color-mix(in srgb, var(--ml-ui-secondary, #ec4899) 70%, transparent);
+}
+
+/* 4. magnetic-wave */
+html[data-ui-effect='magnetic-wave'] .card:hover,
+html[data-ui-effect='magnetic-wave'] .btn-primary:hover,
+html[data-ui-effect='magnetic-wave'] .btn-accent:hover {
+  transform: translate3d(0, -2px, 0);
+  border-color: color-mix(in srgb, var(--ml-ui-primary, #6366f1) 55%, rgb(var(--color-border)));
+  box-shadow: 0 12px 24px -10px color-mix(in srgb, var(--ml-ui-primary, #6366f1) 45%, transparent);
+}
+
+/* 5. scifi-hud */
+html[data-ui-effect='scifi-hud'] .card {
+  border-color: color-mix(in srgb, var(--ml-ui-primary, #22d3ee) 55%, rgb(var(--color-border)));
+  background-image: linear-gradient(
+      90deg,
+      var(--ml-ui-primary, #22d3ee) 14px,
+      transparent 14px
+    ),
+    linear-gradient(180deg, var(--ml-ui-primary, #22d3ee) 14px, transparent 14px);
+  background-size: 100% 2px, 2px 100%;
+  background-repeat: no-repeat;
+  background-position: 0 0, 0 0;
+}
+
+/* 6. glitter-sheen */
+html[data-ui-effect='glitter-sheen'] .btn-primary,
+html[data-ui-effect='glitter-sheen'] .btn-accent {
+  overflow: hidden;
+}
+html[data-ui-effect='glitter-sheen'] .btn-primary::after,
+html[data-ui-effect='glitter-sheen'] .btn-accent::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    110deg,
+    transparent 30%,
+    color-mix(in srgb, var(--ml-ui-secondary, #fef08a) 55%, #ffffff) 50%,
+    transparent 70%
+  );
+  transform: translateX(-140%) skewX(-20deg);
+  animation: ml-shimmer-sweep var(--ml-ui-speed, 3.8s) ease-in-out infinite;
+  pointer-events: none;
+}
+html[data-ui-effect='glitter-sheen'] .card:hover {
+  border-color: color-mix(in srgb, var(--ml-ui-primary, #f59e0b) 55%, rgb(var(--color-border)));
+}
+
+/* 7. tilt-3d */
+html[data-ui-effect='tilt-3d'] .card {
+  will-change: transform;
+}
+html[data-ui-effect='tilt-3d'] .card:hover {
+  transform: perspective(900px) rotateX(1.6deg) rotateY(-1.4deg) translate3d(0, -2px, 0);
+  box-shadow: 0 14px 28px -12px color-mix(in srgb, var(--ml-ui-primary, #38bdf8) 42%, transparent);
+}
+
+/* 8. neon-edge */
+html[data-ui-effect='neon-edge'] .card {
+  border-color: color-mix(in srgb, var(--ml-ui-primary, #06b6d4) 65%, transparent);
+  box-shadow: 0 0 14px -4px color-mix(in srgb, var(--ml-ui-primary, #06b6d4) 55%, transparent),
+    inset 0 0 8px -5px color-mix(in srgb, var(--ml-ui-secondary, #3b82f6) 45%, transparent);
+}
+html[data-ui-effect='neon-edge'] .btn-accent,
+html[data-ui-effect='neon-edge'] .btn-primary {
+  box-shadow: 0 0 14px -3px color-mix(in srgb, var(--ml-ui-primary, #06b6d4) 65%, transparent);
+}
+
+/* 9. aurora-card */
+html[data-ui-effect='aurora-card'] .card {
+  background-image: linear-gradient(
+    130deg,
+    color-mix(in srgb, var(--ml-ui-primary, #10b981) 9%, transparent),
+    transparent 45%,
+    color-mix(in srgb, var(--ml-ui-secondary, #06b6d4) 10%, transparent)
+  );
+  background-size: 200% 200%;
+  animation: ml-gradient-flow var(--ml-ui-speed, 5s) ease infinite;
+}
+
+/* 10. ink-frame */
+html[data-ui-effect='ink-frame'] .card {
+  border-color: color-mix(in srgb, var(--ml-ui-primary, #334155) 60%, rgb(var(--color-border)));
+  box-shadow: 3px 3px 0 color-mix(in srgb, var(--ml-ui-secondary, #64748b) 25%, transparent);
+}
+html[data-ui-effect='ink-frame'] .card:hover {
+  transform: translate3d(-1px, -1px, 0);
+  box-shadow: 4px 4px 0 color-mix(in srgb, var(--ml-ui-primary, #334155) 35%, transparent);
+}
+
+/* 11. pulse-aura */
+html[data-ui-effect='pulse-aura'] .card {
+  animation: ml-ui-pulse-ring var(--ml-ui-speed, 4.4s) ease-in-out infinite;
+}
+
+/* 12. prism-foil */
+html[data-ui-effect='prism-foil'] .card {
+  background-image: linear-gradient(
+    125deg,
+    color-mix(in srgb, var(--ml-ui-primary, #06b6d4) 8%, transparent) 0%,
+    transparent 40%,
+    color-mix(in srgb, var(--ml-ui-secondary, #f472b6) 10%, transparent) 70%,
+    transparent 100%
+  );
+  background-size: 240% 240%;
+  border-color: color-mix(in srgb, var(--ml-ui-primary, #06b6d4) 45%, rgb(var(--color-border)));
+  animation: ml-gradient-flow var(--ml-ui-speed, 4.5s) ease infinite;
+}
+
+/* 13. cyber-scan */
+html[data-ui-effect='cyber-scan'] .card {
+  overflow: hidden;
+  border-color: color-mix(in srgb, var(--ml-ui-primary, #00f5d4) 50%, rgb(var(--color-border)));
+}
+html[data-ui-effect='cyber-scan'] .card::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  height: 36px;
+  background: linear-gradient(
+    180deg,
+    transparent,
+    color-mix(in srgb, var(--ml-ui-primary, #00f5d4) 16%, transparent),
+    transparent
+  );
+  animation: ml-ui-scan var(--ml-ui-speed, 4.2s) linear infinite;
+  pointer-events: none;
+}
+
+/* =====================================================================
+   6. REDUCE MOTION & LOW-SPEC SAFETY OVERRIDES
+   ===================================================================== */
+html[data-reduce-motion='true'] .ml-effects-canvas,
+html[data-low-spec='true'] .ml-effects-canvas {
+  display: none !important;
+}
+
+html[data-reduce-motion='true'] .ml-title-text,
+html[data-reduce-motion='true'] .ml-frame-spin,
+html[data-reduce-motion='true'] .ml-frame-spin-slow,
+html[data-reduce-motion='true'] .ml-frame-pulse,
+html[data-reduce-motion='true'] .ml-badge-shimmer::after,
+html[data-low-spec='true'] .ml-title-text,
+html[data-low-spec='true'] .ml-frame-spin,
+html[data-low-spec='true'] .ml-frame-spin-slow,
+html[data-low-spec='true'] .ml-frame-pulse,
+html[data-low-spec='true'] .ml-badge-shimmer::after {
+  animation: none !important;
+}
+
+html[data-low-spec='true'][data-ui-effect] .card,
+html[data-low-spec='true'][data-ui-effect] .card::before,
+html[data-low-spec='true'][data-ui-effect] .btn-primary::after,
+html[data-low-spec='true'][data-ui-effect] .btn-accent::after {
+  animation: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ml-effects-canvas {
+    display: none !important;
+  }
+  .ml-title-text,
+  .ml-frame-spin,
+  .ml-frame-spin-slow,
+  .ml-frame-pulse,
+  .ml-badge-shimmer::after {
+    animation: none !important;
+  }
+}
+
+@media print {
+  .ml-effects-canvas {
+    display: none !important;
+  }
+}

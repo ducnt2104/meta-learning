@@ -1,6 +1,31 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 
-export type ThemeId = 'light' | 'dark' | 'cattien' | 'ocean' | 'festive' | 'high-contrast';
+export type CanonicalThemeId =
+  | 'light'
+  | 'dark'
+  | 'paper'
+  | 'high-contrast'
+  | 'glass-ice'
+  | 'cyberpunk'
+  | 'synthwave'
+  | 'bento-pastel'
+  | 'nord'
+  | 'tokyo-night'
+  | 'dracula'
+  | 'catppuccin'
+  | 'cattien'
+  | 'ocean'
+  | 'nebula'
+  | 'eclipse'
+  | 'tet'
+  | 'xmas'
+  | 'mid-autumn'
+  | 'sakura';
+
+/** Preserves `'festive'` legacy alias transparently mapped to `'tet'` or `'xmas'`. */
+export type ThemeId = CanonicalThemeId | 'festive';
+export type ThemeCategory = 'basic' | 'modern' | 'nature' | 'seasonal';
+export type BorderRadiusMode = 'sharp' | 'rounded' | 'pill';
 export type FestiveVariant = 'tet' | 'xmas';
 export type FontScaleLevel = 'sm' | 'md' | 'lg' | 'xl';
 export type FontFamilyOption = 'inter' | 'lexend' | 'serif' | 'mono';
@@ -9,60 +34,305 @@ export type FontFamilyOption = 'inter' | 'lexend' | 'serif' | 'mono';
 export type ColorMode = 'light' | 'dark' | 'system';
 export type ThemePack = 'default' | 'xmas' | 'tet';
 export type LineHeightOption = 'compact' | 'normal' | 'relaxed';
-export type ThemeMode = ThemeId | 'tet' | 'xmas';
+export type ThemeMode = ThemeId;
 
 export interface ThemeMeta {
-  id: ThemeId;
+  id: CanonicalThemeId;
   label: string;
   shortLabel: string;
   description: string;
+  category: ThemeCategory;
+  free: boolean;
+  coinPrice: number;
+  isDark: boolean;
   swatches: [string, string, string];
 }
 
+export const THEME_CATEGORY_LABELS: Record<ThemeCategory, string> = {
+  basic: 'Cơ bản',
+  modern: 'Hiện đại',
+  nature: 'Thiên nhiên & Nghệ thuật',
+  seasonal: 'Theo Mùa & Lễ Hội',
+};
+
+export interface BorderRadiusMeta {
+  id: BorderRadiusMode;
+  label: string;
+  hint: string;
+}
+
+export const BORDER_RADIUS_OPTIONS: BorderRadiusMeta[] = [
+  { id: 'sharp', label: 'Sắc cạnh', hint: 'Góc vuông hiện đại (4px)' },
+  { id: 'rounded', label: 'Bo chuẩn', hint: 'Cân bằng, dễ nhìn (12px)' },
+  { id: 'pill', label: 'Bo mềm', hint: 'Mềm mại, thân thiện (24px)' },
+];
+
 export const THEME_CATALOG: ThemeMeta[] = [
+  // ── 1. Cơ bản (4 Free) ──────────────────────────────────────────────
   {
     id: 'light',
-    label: 'Sáng Tối giản',
+    label: 'Sáng Tinh Khiết',
     shortLabel: 'Sáng',
-    description: 'Nền sáng thoáng, rõ nét cho học ban ngày',
+    description: 'Nền sáng thoáng, sắc nét tối ưu cho học ban ngày',
+    category: 'basic',
+    free: true,
+    coinPrice: 0,
+    isDark: false,
     swatches: ['#F8FAFC', '#FFFFFF', '#4F46E5'],
   },
   {
     id: 'dark',
-    label: 'Tối Dịu mắt',
-    shortLabel: 'Tối',
-    description: 'Nền tối mềm, chống chói khi học đêm',
-    swatches: ['#0B0F19', '#121826', '#6366F1'],
+    label: 'Tối OLED',
+    shortLabel: 'Tối OLED',
+    description: 'Nền đen sâu dịu mắt, tiết kiệm pin khi học ban đêm',
+    category: 'basic',
+    free: true,
+    coinPrice: 0,
+    isDark: true,
+    swatches: ['#05070D', '#0E1320', '#6366F1'],
   },
   {
+    id: 'paper',
+    label: 'Giấy Đọc Sách',
+    shortLabel: 'Giấy sách',
+    description: 'Sắc giấy ngà ấm giảm ánh sáng xanh khi đọc tài liệu dài',
+    category: 'basic',
+    free: true,
+    coinPrice: 0,
+    isDark: false,
+    swatches: ['#F7F2E7', '#FFFDF8', '#9A3412'],
+  },
+  {
+    id: 'high-contrast',
+    label: 'Tương Phản Cao',
+    shortLabel: 'Tương phản',
+    description: 'Chuẩn dễ đọc tối đa với viền rõ và độ tương phản mạnh',
+    category: 'basic',
+    free: true,
+    coinPrice: 0,
+    isDark: false,
+    swatches: ['#FFFFFF', '#000000', '#002B99'],
+  },
+
+  // ── 2. Hiện đại (8 Unlockable) ──────────────────────────────────────
+  {
+    id: 'glass-ice',
+    label: 'Glassmorphism Băng Giá',
+    shortLabel: 'Băng Giá',
+    description: 'Kính mờ băng thanh khiết kết hợp xanh lam lạnh tươi mới',
+    category: 'modern',
+    free: false,
+    coinPrice: 250,
+    isDark: false,
+    swatches: ['#E8F3FC', '#F7FBFF', '#0284C7'],
+  },
+  {
+    id: 'cyberpunk',
+    label: 'Cyberpunk Neon',
+    shortLabel: 'Cyberpunk',
+    description: 'Tương lai rực rỡ với hồng neon và xanh điện quang sắc lẹm',
+    category: 'modern',
+    free: false,
+    coinPrice: 450,
+    isDark: true,
+    swatches: ['#090614', '#DB2777', '#06B6D4'],
+  },
+  {
+    id: 'synthwave',
+    label: 'Synthwave 80s',
+    shortLabel: 'Synthwave',
+    description: 'Hoài niệm thập niên 80 với tím hoàng hôn và cam rực lửa',
+    category: 'modern',
+    free: false,
+    coinPrice: 400,
+    isDark: true,
+    swatches: ['#140B29', '#C026D3', '#F97316'],
+  },
+  {
+    id: 'bento-pastel',
+    label: 'Bento Pastel',
+    shortLabel: 'Bento Pastel',
+    description: 'Sắc tím oải hương và bạc hà nhẹ nhàng đầy cảm hứng',
+    category: 'modern',
+    free: false,
+    coinPrice: 200,
+    isDark: false,
+    swatches: ['#FAF6FF', '#7C3AED', '#14B8A6'],
+  },
+  {
+    id: 'nord',
+    label: 'Nord Bắc Âu',
+    shortLabel: 'Nord',
+    description: 'Tông xám băng Bắc Âu tối giản, êm dịu cho lập trình & học tập',
+    category: 'modern',
+    free: false,
+    coinPrice: 300,
+    isDark: true,
+    swatches: ['#2E3440', '#3B4252', '#88C0D0'],
+  },
+  {
+    id: 'tokyo-night',
+    label: 'Tokyo Night',
+    shortLabel: 'Tokyo Night',
+    description: 'Sắc đêm Tokyo hiện đại với lam sáng và tím dịu mắt',
+    category: 'modern',
+    free: false,
+    coinPrice: 350,
+    isDark: true,
+    swatches: ['#1A1B26', '#24283B', '#7AA2F7'],
+  },
+  {
+    id: 'dracula',
+    label: 'Dracula',
+    shortLabel: 'Dracula',
+    description: 'Bảng màu tối huyền thoại với tím hoa cà và hồng sắc nét',
+    category: 'modern',
+    free: false,
+    coinPrice: 350,
+    isDark: true,
+    swatches: ['#282A36', '#BD93F9', '#FF79C6'],
+  },
+  {
+    id: 'catppuccin',
+    label: 'Catppuccin Mocha',
+    shortLabel: 'Catppuccin',
+    description: 'Tông tối pastel dịu ngọt, cân bằng hoàn hảo cho mắt',
+    category: 'modern',
+    free: false,
+    coinPrice: 350,
+    isDark: true,
+    swatches: ['#1E1E2E', '#CBA6F7', '#74C7EC'],
+  },
+
+  // ── 3. Thiên nhiên & Nghệ thuật (2 Free + 2 Unlockable) ─────────────
+  {
     id: 'cattien',
-    label: 'Đại ngàn Cát Tiên',
+    label: 'Rừng Nhiệt Đới — Đại ngàn Cát Tiên',
     shortLabel: 'Cát Tiên',
-    description: 'Xanh rừng ngọc & hổ phách dịu mắt',
+    description: 'Xanh rừng ngọc & hổ phách ấm áp lấy cảm hứng từ thiên nhiên',
+    category: 'nature',
+    free: true,
+    coinPrice: 0,
+    isDark: false,
     swatches: ['#F2F7F4', '#065F46', '#D97706'],
   },
   {
     id: 'ocean',
-    label: 'Học thuật Xanh',
-    shortLabel: 'Xanh biển',
-    description: 'Xanh lam học thuật tập trung cao độ',
+    label: 'Đại Dương Sâu',
+    shortLabel: 'Đại Dương',
+    description: 'Xanh lam học thuật mát mẻ giúp giữ tập trung cao độ',
+    category: 'nature',
+    free: true,
+    coinPrice: 0,
+    isDark: false,
     swatches: ['#F1F7FC', '#0369A1', '#0D9488'],
   },
   {
-    id: 'festive',
-    label: 'Lễ hội',
-    shortLabel: 'Lễ hội',
-    description: 'Tết Nguyên Đán & Giáng sinh ấm áp',
+    id: 'nebula',
+    label: 'Vũ Trụ Tinh Vân',
+    shortLabel: 'Tinh Vân',
+    description: 'Chiều sâu ngân hà cùng dải tinh vân tím và ánh lam cực quang',
+    category: 'nature',
+    free: false,
+    coinPrice: 500,
+    isDark: true,
+    swatches: ['#0A0618', '#7C3AED', '#22D3EE'],
+  },
+  {
+    id: 'eclipse',
+    label: 'Nhật Thực Vàng Đen',
+    shortLabel: 'Nhật Thực',
+    description: 'Đen huyền bí kết hợp hào quang vàng kim sang trọng',
+    category: 'nature',
+    free: false,
+    coinPrice: 600,
+    isDark: true,
+    swatches: ['#08080A', '#D97706', '#FBBF24'],
+  },
+
+  // ── 4. Theo Mùa & Lễ Hội (4 Unlockable) ─────────────────────────────
+  {
+    id: 'tet',
+    label: 'Tết Nguyên Đán',
+    shortLabel: 'Tết',
+    description: 'Đỏ son may mắn và vàng mai rực rỡ chào đón năm mới',
+    category: 'seasonal',
+    free: false,
+    coinPrice: 300,
+    isDark: false,
     swatches: ['#FFFAF3', '#B91C1C', '#F59E0B'],
   },
   {
-    id: 'high-contrast',
-    label: 'Tương phản cao',
-    shortLabel: 'Tương phản',
-    description: 'Chữ đen nền trắng sắc nét, viền đậm rõ',
-    swatches: ['#FFFFFF', '#000000', '#002B99'],
+    id: 'xmas',
+    label: 'Giáng Sinh Tuyết Rơi',
+    shortLabel: 'Giáng Sinh',
+    description: 'Xanh thông mùa đông ấm cúng điểm sắc đỏ lễ hội',
+    category: 'seasonal',
+    free: false,
+    coinPrice: 300,
+    isDark: false,
+    swatches: ['#F3FAF6', '#166534', '#B91C1C'],
+  },
+  {
+    id: 'mid-autumn',
+    label: 'Trung Thu Đêm Trăng',
+    shortLabel: 'Trung Thu',
+    description: 'Bầu trời thu thẫm sâu rực ánh trăng rằm và đèn lồng vàng',
+    category: 'seasonal',
+    free: false,
+    coinPrice: 350,
+    isDark: true,
+    swatches: ['#0D1326', '#D97706', '#EF4444'],
+  },
+  {
+    id: 'sakura',
+    label: 'Hoa Anh Đào Mùa Xuân',
+    shortLabel: 'Hoa Anh Đào',
+    description: 'Hồng phấn thanh tao của sắc hoa anh đào đầu xuân',
+    category: 'seasonal',
+    free: false,
+    coinPrice: 300,
+    isDark: false,
+    swatches: ['#FFF5F8', '#DB2777', '#F472B6'],
   },
 ];
+
+export const FREE_THEME_IDS: ReadonlySet<CanonicalThemeId> = new Set(
+  THEME_CATALOG.filter((t) => t.free).map((t) => t.id)
+);
+
+export const DARK_THEME_IDS: ReadonlySet<CanonicalThemeId> = new Set(
+  THEME_CATALOG.filter((t) => t.isDark).map((t) => t.id)
+);
+
+const CANONICAL_THEME_SET: ReadonlySet<string> = new Set(THEME_CATALOG.map((t) => t.id));
+const THEME_META_BY_ID: ReadonlyMap<CanonicalThemeId, ThemeMeta> = new Map(
+  THEME_CATALOG.map((t) => [t.id, t])
+);
+
+export function resolveCanonicalThemeId(
+  theme: ThemeId | string | undefined,
+  festiveVariant: FestiveVariant = 'tet'
+): CanonicalThemeId {
+  if (theme === 'festive') {
+    return festiveVariant === 'xmas' ? 'xmas' : 'tet';
+  }
+  if (typeof theme === 'string' && CANONICAL_THEME_SET.has(theme)) {
+    return theme as CanonicalThemeId;
+  }
+  return 'light';
+}
+
+export function isThemeDark(theme: ThemeId, highContrastDark = false, festiveVariant: FestiveVariant = 'tet'): boolean {
+  const canonical = resolveCanonicalThemeId(theme, festiveVariant);
+  if (canonical === 'high-contrast') return Boolean(highContrastDark);
+  return DARK_THEME_IDS.has(canonical);
+}
+
+export function getThemeMeta(theme: ThemeId, festiveVariant: FestiveVariant = 'tet'): ThemeMeta {
+  const canonical = resolveCanonicalThemeId(theme, festiveVariant);
+  return THEME_META_BY_ID.get(canonical) || THEME_CATALOG[0];
+}
 
 export interface FontScaleMeta {
   id: FontScaleLevel;
@@ -83,6 +353,7 @@ export interface AppearanceSettings {
   theme: ThemeId;
   festiveVariant: FestiveVariant;
   highContrastDark: boolean;
+  borderRadius: BorderRadiusMode;
   fontScale: FontScaleLevel;
   fontFamily: FontFamilyOption;
   reduceMotion: boolean;
@@ -99,8 +370,10 @@ interface ThemeContextValue {
   settings: AppearanceSettings;
   updateSettings: (partial: Partial<AppearanceSettings>) => void;
   resetSettings: () => void;
-  activeTheme: ThemeId;
+  activeTheme: CanonicalThemeId;
+  activeThemeMeta: ThemeMeta;
   setThemeId: (id: ThemeId) => void;
+  setBorderRadius: (radius: BorderRadiusMode) => void;
   /** Backwards-compatible helpers */
   theme: ThemeId;
   isDark: boolean;
@@ -110,8 +383,6 @@ interface ThemeContextValue {
 
 const SETTINGS_KEY = 'metalearn_settings';
 const LEGACY_THEME_KEY = 'metalearn_theme';
-
-const VALID_THEMES: ThemeId[] = ['light', 'dark', 'cattien', 'ocean', 'festive', 'high-contrast'];
 
 const FONT_MAP: Record<FontFamilyOption, string> = {
   inter: "'Inter', 'Be Vietnam Pro', system-ui, -apple-system, 'Segoe UI', sans-serif",
@@ -136,24 +407,36 @@ function pxToFontScale(px: number): FontScaleLevel {
 
 function getSystemReduceMotion(): boolean {
   try {
-    return Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    return Boolean(typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
   } catch {
     return false;
   }
 }
 
-function normalizeSettings(raw: Partial<AppearanceSettings>): AppearanceSettings {
-  const theme: ThemeId =
-    raw.theme && VALID_THEMES.includes(raw.theme)
-      ? raw.theme
-      : raw.themePack === 'tet' || raw.themePack === 'xmas'
-      ? 'festive'
-      : raw.colorMode === 'dark'
-      ? 'dark'
-      : 'light';
+export function normalizeSettings(raw: Partial<AppearanceSettings>): AppearanceSettings {
+  const inferredFestiveVariant: FestiveVariant =
+    raw.festiveVariant === 'xmas' || raw.themePack === 'xmas' || raw.theme === 'xmas' ? 'xmas' : 'tet';
+
+  let canonicalTheme: CanonicalThemeId;
+  if (raw.theme === 'festive') {
+    canonicalTheme = inferredFestiveVariant;
+  } else if (typeof raw.theme === 'string' && CANONICAL_THEME_SET.has(raw.theme)) {
+    canonicalTheme = raw.theme as CanonicalThemeId;
+  } else if (raw.themePack === 'tet' || raw.themePack === 'xmas') {
+    canonicalTheme = raw.themePack;
+  } else if (raw.colorMode === 'dark') {
+    canonicalTheme = 'dark';
+  } else {
+    canonicalTheme = 'light';
+  }
 
   const festiveVariant: FestiveVariant =
-    raw.festiveVariant === 'xmas' || raw.themePack === 'xmas' ? 'xmas' : 'tet';
+    canonicalTheme === 'xmas' ? 'xmas' : canonicalTheme === 'tet' ? 'tet' : inferredFestiveVariant;
+
+  const borderRadius: BorderRadiusMode =
+    raw.borderRadius === 'sharp' || raw.borderRadius === 'rounded' || raw.borderRadius === 'pill'
+      ? raw.borderRadius
+      : 'rounded';
 
   const fontScale: FontScaleLevel =
     raw.fontScale === 'sm' || raw.fontScale === 'md' || raw.fontScale === 'lg' || raw.fontScale === 'xl'
@@ -166,19 +449,23 @@ function normalizeSettings(raw: Partial<AppearanceSettings>): AppearanceSettings
     raw.fontFamily && raw.fontFamily in FONT_MAP ? raw.fontFamily : 'inter';
 
   const lowSpecMode = Boolean(raw.lowSpecMode);
-  const reduceMotion = lowSpecMode || (typeof raw.reduceMotion === 'boolean' ? raw.reduceMotion : getSystemReduceMotion());
+  const reduceMotion =
+    lowSpecMode || (typeof raw.reduceMotion === 'boolean' ? raw.reduceMotion : getSystemReduceMotion());
   const highContrastDark = Boolean(raw.highContrastDark);
   const showFocusBar = Boolean(raw.showFocusBar);
 
-  const themePack: ThemePack = theme === 'festive' ? festiveVariant : 'default';
-  const colorMode: ColorMode = theme === 'dark' ? 'dark' : 'light';
+  const themePack: ThemePack =
+    canonicalTheme === 'tet' ? 'tet' : canonicalTheme === 'xmas' ? 'xmas' : 'default';
+  const darkActive = isThemeDark(canonicalTheme, highContrastDark, festiveVariant);
+  const colorMode: ColorMode = darkActive ? 'dark' : 'light';
   const lineHeight: LineHeightOption =
     raw.lineHeight === 'compact' || raw.lineHeight === 'relaxed' ? raw.lineHeight : 'normal';
 
   return {
-    theme,
+    theme: canonicalTheme,
     festiveVariant,
     highContrastDark,
+    borderRadius,
     fontScale,
     fontFamily,
     reduceMotion,
@@ -196,6 +483,7 @@ function defaultSettings(): AppearanceSettings {
     theme: 'light',
     festiveVariant: 'tet',
     highContrastDark: false,
+    borderRadius: 'rounded',
     fontScale: 'md',
     fontFamily: 'inter',
     reduceMotion: getSystemReduceMotion(),
@@ -206,14 +494,15 @@ function defaultSettings(): AppearanceSettings {
 
 function loadInitialSettings(): AppearanceSettings {
   try {
+    if (typeof localStorage === 'undefined') return defaultSettings();
     const raw = localStorage.getItem(SETTINGS_KEY);
     if (raw) {
       return normalizeSettings(JSON.parse(raw) as Partial<AppearanceSettings>);
     }
     const legacy = localStorage.getItem(LEGACY_THEME_KEY);
-    if (legacy === 'dark') return normalizeSettings({ theme: 'dark' });
-    if (legacy === 'tet') return normalizeSettings({ theme: 'festive', festiveVariant: 'tet' });
-    if (legacy === 'xmas') return normalizeSettings({ theme: 'festive', festiveVariant: 'xmas' });
+    if (legacy && (CANONICAL_THEME_SET.has(legacy) || legacy === 'festive')) {
+      return normalizeSettings({ theme: legacy as ThemeId });
+    }
   } catch {
     // ignore storage errors
   }
@@ -225,17 +514,19 @@ const ThemeContext = createContext<ThemeContextValue | null>(null);
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
   const [settings, setSettings] = useState<AppearanceSettings>(loadInitialSettings);
 
-  const isDark =
-    settings.theme === 'dark' || (settings.theme === 'high-contrast' && settings.highContrastDark);
+  const activeTheme = resolveCanonicalThemeId(settings.theme, settings.festiveVariant);
+  const activeThemeMeta = getThemeMeta(activeTheme, settings.festiveVariant);
+  const isDark = isThemeDark(activeTheme, settings.highContrastDark, settings.festiveVariant);
 
   useEffect(() => {
     const root = document.documentElement;
-    root.setAttribute('data-theme', settings.theme);
+    root.setAttribute('data-theme', activeTheme);
+    root.setAttribute('data-radius', settings.borderRadius);
 
-    if (settings.theme === 'festive') {
-      root.setAttribute('data-festive-variant', settings.festiveVariant);
-      root.classList.toggle('theme-tet', settings.festiveVariant === 'tet');
-      root.classList.toggle('theme-xmas', settings.festiveVariant === 'xmas');
+    if (activeTheme === 'tet' || activeTheme === 'xmas') {
+      root.setAttribute('data-festive-variant', activeTheme);
+      root.classList.toggle('theme-tet', activeTheme === 'tet');
+      root.classList.toggle('theme-xmas', activeTheme === 'xmas');
     } else {
       root.removeAttribute('data-festive-variant');
       root.classList.remove('theme-tet', 'theme-xmas');
@@ -248,31 +539,43 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     root.style.removeProperty('font-size');
     root.style.setProperty('--app-font-family', FONT_MAP[settings.fontFamily]);
 
+    const metaThemeColor = document.querySelector('meta[name="theme-color"]');
+    if (metaThemeColor) {
+      metaThemeColor.setAttribute('content', activeThemeMeta.swatches[0]);
+    }
+
     try {
       localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
-      localStorage.setItem(
-        LEGACY_THEME_KEY,
-        settings.theme === 'festive' ? settings.festiveVariant : settings.theme
-      );
+      localStorage.setItem(LEGACY_THEME_KEY, activeTheme);
     } catch {
       // ignore quota errors
     }
-  }, [settings, isDark]);
+  }, [settings, activeTheme, activeThemeMeta, isDark]);
 
   const updateSettings = useCallback((partial: Partial<AppearanceSettings>) => {
     setSettings((prev) => {
       const next: Partial<AppearanceSettings> = { ...prev, ...partial };
-      if (partial.themePack === 'tet' || partial.themePack === 'xmas') {
-        next.theme = 'festive';
+      if (partial.theme === 'festive') {
+        const variant = partial.festiveVariant ?? prev.festiveVariant;
+        next.theme = variant === 'xmas' ? 'xmas' : 'tet';
+        next.festiveVariant = variant;
+      } else if (partial.themePack === 'tet' || partial.themePack === 'xmas') {
+        next.theme = partial.themePack;
         next.festiveVariant = partial.themePack;
-      } else if (partial.themePack === 'default' && prev.theme === 'festive' && !partial.theme) {
+      } else if (
+        partial.themePack === 'default' &&
+        (prev.theme === 'tet' || prev.theme === 'xmas' || prev.theme === 'festive') &&
+        !partial.theme
+      ) {
         next.theme = 'light';
       }
+
       if (partial.colorMode === 'dark' && !partial.theme) {
         next.theme = 'dark';
       } else if (partial.colorMode === 'light' && !partial.theme) {
         next.theme = 'light';
       }
+
       if (typeof partial.fontSize === 'number' && !partial.fontScale) {
         next.fontScale = pxToFontScale(partial.fontSize);
       }
@@ -288,23 +591,33 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const setThemeId = useCallback((id: ThemeId) => {
-    setSettings((prev) => normalizeSettings({ ...prev, theme: id }));
+    setSettings((prev) =>
+      normalizeSettings({
+        ...prev,
+        theme: id === 'festive' ? prev.festiveVariant : id,
+      })
+    );
+  }, []);
+
+  const setBorderRadius = useCallback((radius: BorderRadiusMode) => {
+    setSettings((prev) => normalizeSettings({ ...prev, borderRadius: radius }));
   }, []);
 
   const setTheme = useCallback((mode: ThemeMode) => {
-    if (mode === 'tet') {
-      setSettings((prev) => normalizeSettings({ ...prev, theme: 'festive', festiveVariant: 'tet' }));
-    } else if (mode === 'xmas') {
-      setSettings((prev) => normalizeSettings({ ...prev, theme: 'festive', festiveVariant: 'xmas' }));
-    } else {
-      setSettings((prev) => normalizeSettings({ ...prev, theme: mode }));
-    }
+    setSettings((prev) =>
+      normalizeSettings({
+        ...prev,
+        theme: mode === 'festive' ? prev.festiveVariant : mode,
+        festiveVariant: mode === 'tet' || mode === 'xmas' ? mode : prev.festiveVariant,
+      })
+    );
   }, []);
 
   const toggleTheme = useCallback(() => {
-    setSettings((prev) =>
-      normalizeSettings({ ...prev, theme: prev.theme === 'dark' ? 'light' : 'dark' })
-    );
+    setSettings((prev) => {
+      const currentlyDark = isThemeDark(prev.theme, prev.highContrastDark, prev.festiveVariant);
+      return normalizeSettings({ ...prev, theme: currentlyDark ? 'light' : 'dark' });
+    });
   }, []);
 
   const value = useMemo<ThemeContextValue>(
@@ -312,14 +625,16 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
       settings,
       updateSettings,
       resetSettings,
-      activeTheme: settings.theme,
+      activeTheme,
+      activeThemeMeta,
       setThemeId,
-      theme: settings.theme,
+      setBorderRadius,
+      theme: activeTheme,
       isDark,
       toggleTheme,
       setTheme,
     }),
-    [settings, updateSettings, resetSettings, setThemeId, isDark, toggleTheme, setTheme]
+    [settings, updateSettings, resetSettings, activeTheme, activeThemeMeta, setThemeId, setBorderRadius, isDark, toggleTheme, setTheme]
   );
 
   return <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>;

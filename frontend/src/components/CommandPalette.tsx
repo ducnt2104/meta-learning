@@ -14,10 +14,12 @@ import {
   HelpCircle,
   KeyRound,
   LayoutDashboard,
+  Lock,
   Maximize2,
   Search,
   Settings,
   ShieldCheck,
+  ShoppingBag,
   SlidersHorizontal,
   Sparkles,
   Timer,
@@ -25,10 +27,12 @@ import {
   X,
 } from 'lucide-react';
 import { useAuth } from '@/contexts/AuthContext';
+import { useEconomy } from '@/contexts/EconomyContext';
 import { FONT_SCALE_OPTIONS, THEME_CATALOG, useTheme } from '@/contexts/ThemeContext';
 import { getCachedLibraryManifest, saveLibraryManifest } from '@/lib/indexedDb';
 import { api } from '@/lib/api';
 import { launchOnboardingTour } from './OnboardingTour';
+import { openHandbook } from './HandbookCornerWidget';
 import type { ClassItem, Exam, LibraryManifestItem } from '@/types';
 
 interface CommandPaletteProps {
@@ -49,7 +53,8 @@ interface PaletteResult {
 export function CommandPalette({ open, onClose, onOpenSettings }: CommandPaletteProps) {
   const navigate = useNavigate();
   const { user, isAuthenticated } = useAuth();
-  const { settings, updateSettings } = useTheme();
+  const { settings, activeTheme, updateSettings } = useTheme();
+  const { isThemeOwned } = useEconomy();
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   const [query, setQuery] = useState('');
@@ -185,6 +190,7 @@ export function CommandPalette({ open, onClose, onOpenSettings }: CommandPalette
 
     // Navigation items
     const navItems: Array<{ label: string; to: string; icon: React.ComponentType<{ className?: string }> }> = [
+      { label: 'Cửa hàng MetaLearn Coin & 520+ Hiệu ứng', to: '/shop', icon: ShoppingBag },
       { label: 'Thư viện Học liệu & Mô hình 2D/3D', to: '/library', icon: BookOpen },
       { label: 'Học thích ứng AI', to: '/learn', icon: Sparkles },
       { label: 'Vào phòng thi bằng mã', to: '/join', icon: KeyRound },
@@ -245,8 +251,17 @@ export function CommandPalette({ open, onClose, onOpenSettings }: CommandPalette
         },
       },
       {
+        id: 'cmd-handbook',
+        label: 'Mở Cuốn Sổ Hướng Dẫn',
+        icon: BookMarked,
+        action: () => {
+          onClose();
+          openHandbook();
+        },
+      },
+      {
         id: 'cmd-tour',
-        label: 'Mở hướng dẫn tương tác từng bước',
+        label: 'Chạy lại Hướng dẫn Spotlight',
         icon: HelpCircle,
         action: () => {
           onClose();
@@ -381,11 +396,11 @@ export function CommandPalette({ open, onClose, onOpenSettings }: CommandPalette
             ))
           )}
 
-          {/* Quick 6 Themes + 4 Font Scales + Low-Spec */}
+          {/* Quick 20 Themes + 4 Font Scales + Low-Spec */}
           <div className="space-y-2.5 border-t border-line px-2 pt-3">
             <div className="flex items-center justify-between px-1">
               <p className="text-[11px] font-semibold uppercase tracking-wide text-ink-muted">
-                Chủ đề & Cỡ chữ nhanh
+                20 Chủ đề Giao diện & Cỡ chữ nhanh
               </p>
               {onOpenSettings && (
                 <button
@@ -401,25 +416,47 @@ export function CommandPalette({ open, onClose, onOpenSettings }: CommandPalette
               )}
             </div>
 
-            <div className="grid grid-cols-3 gap-1.5 sm:grid-cols-6">
+            <div className="grid max-h-40 grid-cols-2 gap-1.5 overflow-y-auto pr-0.5 sm:grid-cols-4">
               {THEME_CATALOG.map((t) => {
-                const active = settings.theme === t.id;
+                const owned = t.free || isThemeOwned(t.id);
+                const active = activeTheme === t.id;
                 return (
                   <button
                     key={t.id}
                     type="button"
-                    onClick={() => updateSettings({ theme: t.id })}
-                    className={`flex items-center justify-center gap-1.5 rounded-lg border px-2 py-1.5 text-[11px] font-medium ${
+                    onClick={() => {
+                      if (owned) {
+                        updateSettings({ theme: t.id });
+                      } else {
+                        go('/shop?tab=themes');
+                      }
+                    }}
+                    title={
+                      owned
+                        ? `${t.label} — Áp dụng ngay`
+                        : `${t.label} (${t.coinPrice} MLC) — Mở Cửa hàng để sở hữu`
+                    }
+                    className={`flex items-center justify-between gap-1.5 rounded-lg border px-2 py-1.5 text-[11px] font-medium transition-colors ${
                       active
                         ? 'border-accent-600 bg-accent-50 text-accent-700 dark:bg-accent-950/50 dark:text-accent-300'
-                        : 'border-line text-ink-secondary hover:bg-surface-muted'
+                        : owned
+                        ? 'border-line text-ink-secondary hover:bg-surface-muted'
+                        : 'border-dashed border-line text-ink-muted hover:border-amber-400/70 hover:text-ink'
                     }`}
                   >
-                    <span
-                      className="h-2.5 w-2.5 shrink-0 rounded-full border border-black/15"
-                      style={{ backgroundColor: t.swatches[2] }}
-                    />
-                    <span className="truncate">{t.shortLabel}</span>
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <span
+                        className="h-2.5 w-2.5 shrink-0 rounded-full border border-black/15"
+                        style={{ backgroundColor: t.swatches[2] }}
+                      />
+                      <span className="truncate">{t.shortLabel}</span>
+                    </span>
+                    {!owned && (
+                      <span className="inline-flex shrink-0 items-center gap-0.5 font-mono text-[9px] text-amber-600 dark:text-amber-400">
+                        <Lock className="h-2.5 w-2.5" />
+                        {t.coinPrice}
+                      </span>
+                    )}
                   </button>
                 );
               })}

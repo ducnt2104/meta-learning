@@ -177,6 +177,7 @@ export function JoinExamPage() {
                 </label>
                 <input
                   id="share-code-input"
+                  data-tour-id="exam-code-input"
                   className="input py-3 text-center font-mono text-lg font-semibold tracking-wide"
                   placeholder="Ví dụ: K7M9P2X4Q8 hoặc de-thi-thu-toan-12-2026"
                   value={code}

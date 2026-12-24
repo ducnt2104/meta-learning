@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="vi" data-theme="light" data-font-scale="md">
+<html lang="vi" data-theme="light" data-radius="rounded" data-font-scale="md">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
@@ -8,7 +8,7 @@
       name="description"
       content="MetaLearn AI — Nền tảng học tập cá nhân hóa, thư viện mô hình trực quan 2D/3D và hệ thống khảo thí thông minh cho mọi cấp học. Phát triển bởi Đội ngũ DNT."
     />
-    <meta name="theme-color" content="#4f46e5" />
+    <meta name="theme-color" content="#F8FAFC" />
     <link rel="icon" type="image/svg+xml" href="/icon.svg" />
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="apple-touch-icon" href="/icon.svg" />
@@ -25,37 +25,79 @@
           var raw = localStorage.getItem('metalearn_settings');
           var s = raw ? JSON.parse(raw) : null;
           var legacy = localStorage.getItem('metalearn_theme');
-          var validThemes = ['light', 'dark', 'cattien', 'ocean', 'festive', 'high-contrast'];
+
+          var validThemes = [
+            'light', 'dark', 'paper', 'high-contrast',
+            'glass-ice', 'cyberpunk', 'synthwave', 'bento-pastel',
+            'nord', 'tokyo-night', 'dracula', 'catppuccin',
+            'cattien', 'ocean', 'nebula', 'eclipse',
+            'tet', 'xmas', 'mid-autumn', 'sakura'
+          ];
+          var darkThemes = [
+            'dark', 'cyberpunk', 'synthwave', 'nord', 'tokyo-night',
+            'dracula', 'catppuccin', 'nebula', 'eclipse', 'mid-autumn'
+          ];
+          var themeColorMap = {
+            light: '#F8FAFC',
+            dark: '#05070D',
+            paper: '#F7F2E7',
+            'high-contrast': '#FFFFFF',
+            'glass-ice': '#E8F3FC',
+            cyberpunk: '#090614',
+            synthwave: '#140B29',
+            'bento-pastel': '#FAF6FF',
+            nord: '#2E3440',
+            'tokyo-night': '#1A1B26',
+            dracula: '#282A36',
+            catppuccin: '#1E1E2E',
+            cattien: '#F2F7F4',
+            ocean: '#F1F7FC',
+            nebula: '#0A0618',
+            eclipse: '#08080A',
+            tet: '#FFFAF3',
+            xmas: '#F3FAF6',
+            'mid-autumn': '#0D1326',
+            sakura: '#FFF5F8'
+          };
+
           var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
-
           var themeId = 'light';
-          var festiveVariant = 'tet';
+          var festiveVariant = (s && (s.festiveVariant === 'xmas' || s.themePack === 'xmas')) ? 'xmas' : 'tet';
 
-          if (s && typeof s.theme === 'string' && validThemes.indexOf(s.theme) !== -1) {
+          if (s && s.theme === 'festive') {
+            themeId = festiveVariant;
+          } else if (s && typeof s.theme === 'string' && validThemes.indexOf(s.theme) !== -1) {
             themeId = s.theme;
-            if (s.festiveVariant === 'xmas' || s.festiveVariant === 'tet') festiveVariant = s.festiveVariant;
-          } else if (s && typeof s.themePack === 'string' && (s.themePack === 'tet' || s.themePack === 'xmas')) {
-            themeId = 'festive';
-            festiveVariant = s.themePack;
+          } else if (s && (s.themePack === 'tet' || s.themePack === 'xmas')) {
+            themeId = s.themePack;
           } else if (s && (s.colorMode === 'dark' || (s.colorMode === 'system' && prefersDark))) {
             themeId = 'dark';
-          } else if (legacy === 'dark') {
-            themeId = 'dark';
-          } else if (legacy === 'tet' || legacy === 'xmas') {
-            themeId = 'festive';
-            festiveVariant = legacy;
+          } else if (legacy === 'festive') {
+            themeId = festiveVariant;
+          } else if (legacy && validThemes.indexOf(legacy) !== -1) {
+            themeId = legacy;
           }
 
           root.setAttribute('data-theme', themeId);
-          if (themeId === 'festive') {
-            root.setAttribute('data-festive-variant', festiveVariant);
-            root.classList.add(festiveVariant === 'xmas' ? 'theme-xmas' : 'theme-tet');
+          if (themeId === 'tet' || themeId === 'xmas') {
+            root.setAttribute('data-festive-variant', themeId);
+            root.classList.toggle('theme-tet', themeId === 'tet');
+            root.classList.toggle('theme-xmas', themeId === 'xmas');
           } else {
             root.removeAttribute('data-festive-variant');
+            root.classList.remove('theme-tet', 'theme-xmas');
           }
 
-          var isDark = themeId === 'dark' || (themeId === 'high-contrast' && s && s.highContrastDark === true);
+          var isDark =
+            darkThemes.indexOf(themeId) !== -1 ||
+            (themeId === 'high-contrast' && s && s.highContrastDark === true);
           root.classList.toggle('dark', isDark);
+
+          var radius = 'rounded';
+          if (s && (s.borderRadius === 'sharp' || s.borderRadius === 'rounded' || s.borderRadius === 'pill')) {
+            radius = s.borderRadius;
+          }
+          root.setAttribute('data-radius', radius);
 
           var scale = 'md';
           if (s && (s.fontScale === 'sm' || s.fontScale === 'md' || s.fontScale === 'lg' || s.fontScale === 'xl')) {
@@ -83,6 +125,12 @@
           };
           if (s && s.fontFamily && fontMap[s.fontFamily]) {
             root.style.setProperty('--app-font-family', fontMap[s.fontFamily]);
+          }
+
+          var metaColor = document.querySelector('meta[name="theme-color"]');
+          if (metaColor) {
+            var bgHex = themeId === 'high-contrast' && isDark ? '#000000' : (themeColorMap[themeId] || '#F8FAFC');
+            metaColor.setAttribute('content', bgHex);
           }
         } catch (e) {}
       })();

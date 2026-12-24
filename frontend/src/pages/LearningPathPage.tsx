@@ -24,6 +24,7 @@ import { VirtualLabSandbox } from '@/components/VirtualLabSandbox';
 import { EmptyState, LoadingSpinner } from '@/components/EmptyState';
 import { useAuth } from '@/contexts/AuthContext';
 import { useToast } from '@/contexts/ToastContext';
+import { awardMetaLearnCoin } from '@/contexts/EconomyContext';
 import {
   api,
   generateModuleMindmap,
@@ -558,6 +559,11 @@ export function LearningPathPage() {
       }
       setPath(updatedPath);
       await saveLocalLearningPath(updatedPath);
+      awardMetaLearnCoin({
+        reason: 'complete_module',
+        idempotencyKey: `mod_${path.id}_${mod.id}`,
+        label: 'Hoàn thành bài học (+50 MLC)',
+      });
       toast.success('Đã hoàn thành module! Module kế tiếp đã được mở khóa.');
       const nextMod = updatedPath.modules.find((_, i) => i > updatedPath.modules.findIndex((x) => x.id === mod.id));
       if (nextMod) setActiveModId(nextMod.id);

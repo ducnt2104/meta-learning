@@ -768,12 +768,21 @@ export function ClassroomPage() {
                 value={joinCode}
                 onChange={(e) => setJoinCode(e.target.value)}
               />
-              <button type="submit" className="btn-secondary text-xs">
+              <button
+                type="submit"
+                data-tour-id={isTeacherRole ? undefined : 'classroom-create-btn'}
+                className="btn-secondary text-xs"
+              >
                 <KeyRound className="h-3.5 w-3.5" /> Tham gia
               </button>
             </form>
             {isTeacherRole && (
-              <button type="button" onClick={() => setShowCreate((v) => !v)} className="btn-accent text-xs">
+              <button
+                type="button"
+                data-tour-id="classroom-create-btn"
+                onClick={() => setShowCreate((v) => !v)}
+                className="btn-accent text-xs"
+              >
                 <Plus className="h-3.5 w-3.5" /> Tạo lớp mới
               </button>
             )}

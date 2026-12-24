@@ -1,0 +1,458 @@
+import { SOUND_PACKS_CATALOG, getSoundPackById } from '../catalog';
+import type { SoundEventType, SoundPackConfig } from '../catalog/types';
+
+type WebkitWindow = Window &
+  typeof globalThis & {
+    AudioContext?: typeof AudioContext;
+    webkitAudioContext?: typeof AudioContext;
+  };
+
+let audioCtx: AudioContext | null = null;
+let noiseBuffer: AudioBuffer | null = null;
+let masterMuted = false;
+let masterVolume = 0.45;
+let activePackId: string = SOUND_PACKS_CATALOG[0]?.id ?? 'sound_phim_co_blue';
+let unlockBound = false;
+
+function getAudioContextClass(): typeof AudioContext | null {
+  if (typeof window === 'undefined') return null;
+  const w = window as WebkitWindow;
+  return w.AudioContext ?? w.webkitAudioContext ?? null;
+}
+
+function getOrCreateContext(): AudioContext | null {
+  const Ctor = getAudioContextClass();
+  if (!Ctor) return null;
+  try {
+    if (!audioCtx) {
+      audioCtx = new Ctor();
+    }
+    if (audioCtx.state === 'suspended') {
+      void audioCtx.resume().catch(() => {});
+    }
+    return audioCtx;
+  } catch {
+    return null;
+  }
+}
+
+function getNoiseBuffer(ctx: AudioContext): AudioBuffer | null {
+  if (noiseBuffer && noiseBuffer.sampleRate === ctx.sampleRate) {
+    return noiseBuffer;
+  }
+  try {
+    const length = Math.max(1, Math.floor(ctx.sampleRate * 0.25));
+    const buf = ctx.createBuffer(1, length, ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < length; i += 1) {
+      data[i] = Math.random() * 2 - 1;
+    }
+    noiseBuffer = buf;
+    return buf;
+  } catch {
+    return null;
+  }
+}
+
+export function ensureAudioUnlocked(): void {
+  if (typeof window === 'undefined' || unlockBound) return;
+  unlockBound = true;
+
+  const unlock = () => {
+    const ctx = getOrCreateContext();
+    if (ctx && ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {});
+    }
+    window.removeEventListener('pointerdown', unlock, true);
+    window.removeEventListener('keydown', unlock, true);
+    window.removeEventListener('touchstart', unlock, true);
+  };
+
+  window.addEventListener('pointerdown', unlock, { capture: true, passive: true });
+  window.addEventListener('keydown', unlock, { capture: true, passive: true });
+  window.addEventListener('touchstart', unlock, { capture: true, passive: true });
+}
+
+export function setSoundMuted(muted: boolean): void {
+  masterMuted = Boolean(muted);
+}
+
+export function isSoundMuted(): boolean {
+  return masterMuted;
+}
+
+export function setSoundMasterVolume(volume: number): void {
+  masterVolume = Math.max(0, Math.min(1, Number.isFinite(volume) ? volume : 0.45));
+}
+
+export function getSoundMasterVolume(): number {
+  return masterVolume;
+}
+
+export function setActiveSoundPack(packId?: string | null): void {
+  if (packId && getSoundPackById(packId)) {
+    activePackId = packId;
+  } else if (SOUND_PACKS_CATALOG[0]) {
+    activePackId = SOUND_PACKS_CATALOG[0].id;
+  }
+}
+
+export function getActiveSoundPack(): string {
+  return activePackId;
+}
+
+function resolveRecipe(packId?: string): SoundPackConfig {
+  const item = getSoundPackById(packId ?? activePackId) ?? SOUND_PACKS_CATALOG[0];
+  return item.config;
+}
+
+interface ToneOptions {
+  freq: number;
+  endFreq?: number;
+  wave: OscillatorType;
+  startTime: number;
+  attackSec: number;
+  decaySec: number;
+  gain: number;
+  filterFreq: number;
+  filterQ: number;
+  filterType?: BiquadFilterType;
+}
+
+function triggerTone(ctx: AudioContext, opts: ToneOptions): void {
+  const osc = ctx.createOscillator();
+  const filter = ctx.createBiquadFilter();
+  const amp = ctx.createGain();
+
+  osc.type = opts.wave;
+  osc.frequency.setValueAtTime(Math.max(40, opts.freq), opts.startTime);
+  if (opts.endFreq !== undefined && opts.endFreq !== opts.freq) {
+    osc.frequency.exponentialRampToValueAtTime(
+      Math.max(40, opts.endFreq),
+      opts.startTime + Math.max(0.015, opts.decaySec * 0.85),
+    );
+  }
+
+  filter.type = opts.filterType ?? 'lowpass';
+  filter.frequency.setValueAtTime(Math.min(18000, Math.max(120, opts.filterFreq)), opts.startTime);
+  filter.Q.setValueAtTime(Math.max(0.4, Math.min(12, opts.filterQ)), opts.startTime);
+
+  const safeGain = Math.max(0.0005, Math.min(0.6, opts.gain));
+  amp.gain.setValueAtTime(0.0001, opts.startTime);
+  amp.gain.linearRampToValueAtTime(safeGain, opts.startTime + Math.max(0.002, opts.attackSec));
+  amp.gain.exponentialRampToValueAtTime(
+    0.0001,
+    opts.startTime + Math.max(0.02, opts.attackSec + opts.decaySec),
+  );
+
+  osc.connect(filter);
+  filter.connect(amp);
+  amp.connect(ctx.destination);
+
+  osc.start(opts.startTime);
+  osc.stop(opts.startTime + opts.attackSec + opts.decaySec + 0.03);
+}
+
+function triggerNoiseBurst(
+  ctx: AudioContext,
+  startTime: number,
+  durationSec: number,
+  gain: number,
+  centerFreq: number,
+  q = 2.0,
+): void {
+  const buf = getNoiseBuffer(ctx);
+  if (!buf || gain <= 0.001) return;
+
+  const src = ctx.createBufferSource();
+  src.buffer = buf;
+
+  const filter = ctx.createBiquadFilter();
+  filter.type = 'bandpass';
+  filter.frequency.setValueAtTime(Math.min(14000, Math.max(200, centerFreq)), startTime);
+  filter.Q.setValueAtTime(q, startTime);
+
+  const amp = ctx.createGain();
+  amp.gain.setValueAtTime(0.0001, startTime);
+  amp.gain.linearRampToValueAtTime(Math.min(0.4, gain), startTime + 0.003);
+  amp.gain.exponentialRampToValueAtTime(0.0001, startTime + Math.max(0.015, durationSec));
+
+  src.connect(filter);
+  filter.connect(amp);
+  amp.connect(ctx.destination);
+
+  src.start(startTime);
+  src.stop(startTime + durationSec + 0.02);
+}
+
+function synthClick(ctx: AudioContext, cfg: SoundPackConfig, vol: number, now: number): void {
+  const atk = Math.max(0.001, cfg.attackMs / 1000);
+  const dec = Math.max(0.028, Math.min(0.18, cfg.decayMs / 1000));
+
+  let endFreq = cfg.clickFreq * 0.78;
+  if (cfg.style === 'water') {
+    endFreq = cfg.clickFreq * 1.55;
+  } else if (cfg.style === 'laser' || cfg.style === 'scifi') {
+    endFreq = cfg.clickFreq * 0.45;
+  } else if (cfg.style === 'crystal' || cfg.style === 'bell' || cfg.style === 'windchime') {
+    endFreq = cfg.clickFreq * 1.02;
+  } else if (cfg.style === 'percussion') {
+    endFreq = cfg.clickFreq * 0.42;
+  } else if (cfg.style === 'chiptune' || cfg.style === 'arcade') {
+    endFreq = cfg.clickFreq * 1.25;
+  }
+
+  triggerTone(ctx, {
+    freq: cfg.clickFreq,
+    endFreq,
+    wave: cfg.wave,
+    startTime: now,
+    attackSec: atk,
+    decaySec: dec,
+    gain: vol * 0.34,
+    filterFreq: cfg.filterFreq,
+    filterQ: cfg.filterQ,
+  });
+
+  // Secondary harmonic / sub-thock character
+  triggerTone(ctx, {
+    freq: cfg.style === 'mechanical' ? cfg.baseFreq * 0.55 : cfg.clickFreq * cfg.harmonicRatio,
+    endFreq: cfg.style === 'mechanical' ? cfg.baseFreq * 0.38 : cfg.clickFreq * cfg.harmonicRatio,
+    wave: cfg.subWave,
+    startTime: now + 0.004,
+    attackSec: atk,
+    decaySec: dec * 0.72,
+    gain: vol * 0.16,
+    filterFreq: cfg.filterFreq * 0.9,
+    filterQ: cfg.filterQ,
+  });
+
+  if (cfg.noiseMix > 0.04) {
+    triggerNoiseBurst(
+      ctx,
+      now,
+      cfg.style === 'mechanical' ? 0.028 : 0.045,
+      vol * cfg.noiseMix * 0.55,
+      cfg.style === 'percussion' ? 680 : cfg.filterFreq * 0.85,
+      cfg.style === 'mechanical' ? 3.0 : 1.6,
+    );
+  }
+}
+
+function synthSuccess(ctx: AudioContext, cfg: SoundPackConfig, vol: number, now: number): void {
+  const atk = Math.max(0.003, cfg.attackMs / 1000);
+  const dec = Math.max(0.11, Math.min(0.38, cfg.decayMs / 1000));
+  const intervals = cfg.chordIntervals.length >= 2 ? cfg.chordIntervals.slice(0, 3) : [1, 1.25, 1.5];
+
+  intervals.forEach((ratio, idx) => {
+    const t = now + idx * 0.062;
+    const freq = cfg.baseFreq * ratio;
+    triggerTone(ctx, {
+      freq,
+      wave: cfg.wave,
+      startTime: t,
+      attackSec: atk,
+      decaySec: dec,
+      gain: vol * 0.28,
+      filterFreq: cfg.filterFreq * 1.15,
+      filterQ: cfg.filterQ,
+    });
+    triggerTone(ctx, {
+      freq: freq * cfg.harmonicRatio,
+      wave: cfg.subWave,
+      startTime: t + 0.008,
+      attackSec: atk,
+      decaySec: dec * 0.8,
+      gain: vol * 0.11,
+      filterFreq: cfg.filterFreq * 1.25,
+      filterQ: Math.max(1, cfg.filterQ * 0.8),
+    });
+  });
+}
+
+function synthError(ctx: AudioContext, cfg: SoundPackConfig, vol: number, now: number): void {
+  const base = Math.max(140, Math.min(340, cfg.baseFreq * 0.52));
+  triggerTone(ctx, {
+    freq: base * 1.06,
+    endFreq: base * 0.84,
+    wave: cfg.wave === 'sine' ? 'triangle' : cfg.wave,
+    startTime: now,
+    attackSec: 0.005,
+    decaySec: 0.14,
+    gain: vol * 0.28,
+    filterFreq: Math.min(1400, cfg.filterFreq * 0.5),
+    filterQ: 1.5,
+  });
+  triggerTone(ctx, {
+    freq: base * 0.89,
+    endFreq: base * 0.72,
+    wave: cfg.subWave,
+    startTime: now + 0.09,
+    attackSec: 0.005,
+    decaySec: 0.18,
+    gain: vol * 0.24,
+    filterFreq: Math.min(1100, cfg.filterFreq * 0.4),
+    filterQ: 1.2,
+  });
+}
+
+function synthUnlock(ctx: AudioContext, cfg: SoundPackConfig, vol: number, now: number): void {
+  const atk = Math.max(0.003, cfg.attackMs / 1000);
+  const dec = Math.max(0.16, Math.min(0.48, (cfg.decayMs / 1000) * 1.3));
+  const notes = [...cfg.chordIntervals, 2.0].slice(0, 4);
+
+  notes.forEach((ratio, idx) => {
+    const t = now + idx * 0.055;
+    const f = cfg.baseFreq * ratio;
+    triggerTone(ctx, {
+      freq: f,
+      wave: cfg.wave,
+      startTime: t,
+      attackSec: atk,
+      decaySec: dec,
+      gain: vol * 0.26,
+      filterFreq: cfg.filterFreq * 1.35,
+      filterQ: cfg.filterQ,
+    });
+    triggerTone(ctx, {
+      freq: f * 2,
+      wave: 'sine',
+      startTime: t + 0.012,
+      attackSec: 0.004,
+      decaySec: dec * 0.65,
+      gain: vol * 0.1,
+      filterFreq: 7200,
+      filterQ: 1.5,
+    });
+  });
+}
+
+function synthComplete(ctx: AudioContext, cfg: SoundPackConfig, vol: number, now: number): void {
+  const atk = Math.max(0.004, cfg.attackMs / 1000);
+  const dec = Math.max(0.22, Math.min(0.6, (cfg.decayMs / 1000) * 1.5));
+  const seq = cfg.chordIntervals.length >= 3 ? cfg.chordIntervals : [1, 1.25, 1.5, 2];
+
+  seq.forEach((ratio, idx) => {
+    const t = now + idx * 0.075;
+    const freq = cfg.baseFreq * ratio;
+    triggerTone(ctx, {
+      freq,
+      wave: cfg.wave,
+      startTime: t,
+      attackSec: atk,
+      decaySec: dec,
+      gain: vol * 0.25,
+      filterFreq: cfg.filterFreq * 1.4,
+      filterQ: cfg.filterQ,
+    });
+    triggerTone(ctx, {
+      freq: freq * cfg.harmonicRatio,
+      wave: cfg.subWave,
+      startTime: t + 0.01,
+      attackSec: atk,
+      decaySec: dec * 0.78,
+      gain: vol * 0.12,
+      filterFreq: cfg.filterFreq * 1.5,
+      filterQ: Math.max(1, cfg.filterQ * 0.85),
+    });
+  });
+
+  // Final sparkling octave crest
+  const crestTime = now + seq.length * 0.075 + 0.02;
+  triggerTone(ctx, {
+    freq: cfg.baseFreq * 2,
+    endFreq: cfg.baseFreq * 2.02,
+    wave: 'sine',
+    startTime: crestTime,
+    attackSec: 0.006,
+    decaySec: dec * 1.15,
+    gain: vol * 0.22,
+    filterFreq: 8000,
+    filterQ: 1.2,
+  });
+
+  if (cfg.style === 'firework' || cfg.style === 'percussion' || cfg.noiseMix >= 0.25) {
+    triggerNoiseBurst(ctx, now + 0.08, 0.14, vol * 0.22, cfg.filterFreq * 0.7, 1.4);
+    triggerNoiseBurst(ctx, crestTime, 0.16, vol * 0.18, cfg.filterFreq * 1.1, 2.0);
+  }
+}
+
+function synthCoin(ctx: AudioContext, cfg: SoundPackConfig, vol: number, now: number): void {
+  const [f1, f2, f3] = cfg.coinFreqs;
+  const freqs = [f1, f2, f3];
+  freqs.forEach((freq, i) => {
+    const t = now + i * 0.052;
+    triggerTone(ctx, {
+      freq,
+      endFreq: freq * 1.015,
+      wave: i === 2 ? 'sine' : cfg.wave,
+      startTime: t,
+      attackSec: 0.002,
+      decaySec: i === 2 ? 0.22 : 0.095,
+      gain: vol * (i === 2 ? 0.28 : 0.24),
+      filterFreq: Math.max(3200, cfg.filterFreq * 1.3),
+      filterQ: Math.max(1.5, cfg.filterQ),
+    });
+  });
+}
+
+export function playSound(
+  event: SoundEventType,
+  packId?: string,
+  volume?: number,
+): void {
+  if (masterMuted) return;
+  const effectiveVolume = Math.max(
+    0,
+    Math.min(1, (volume !== undefined ? volume : 1) * masterVolume),
+  );
+  if (effectiveVolume <= 0.002) return;
+
+  const ctx = getOrCreateContext();
+  if (!ctx) return;
+
+  try {
+    const cfg = resolveRecipe(packId);
+    const now = ctx.currentTime + 0.004;
+
+    switch (event) {
+      case 'click':
+        synthClick(ctx, cfg, effectiveVolume, now);
+        break;
+      case 'success':
+        synthSuccess(ctx, cfg, effectiveVolume, now);
+        break;
+      case 'error':
+        synthError(ctx, cfg, effectiveVolume, now);
+        break;
+      case 'unlock':
+        synthUnlock(ctx, cfg, effectiveVolume, now);
+        break;
+      case 'complete':
+        synthComplete(ctx, cfg, effectiveVolume, now);
+        break;
+      case 'coin':
+        synthCoin(ctx, cfg, effectiveVolume, now);
+        break;
+    }
+  } catch {
+    // Never throw in restricted audio / test environments
+  }
+}
+
+export function previewSoundPack(packId: string, volume = 0.9): void {
+  const prevMuted = masterMuted;
+  masterMuted = false;
+  try {
+    playSound('click', packId, volume);
+    if (typeof window !== 'undefined') {
+      window.setTimeout(() => {
+        if (!prevMuted) {
+          playSound('coin', packId, volume * 0.9);
+        }
+      }, 150);
+    }
+  } finally {
+    masterMuted = prevMuted;
+  }
+}

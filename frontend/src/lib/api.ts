@@ -1,11 +1,25 @@
+import {
+  buildAiCacheKey,
+  createAbortableAiRequest,
+  getAiCachedValue,
+  isAbortError,
+  setAiCachedValue,
+} from './aiLocalCache';
 import { getGuestSessionId } from './indexedDb';
 import type {
   AddStudentResponse,
   AuthResponse,
   CodeAvailabilityResponse,
+  CoinLedgerResponse,
   CreateFeedbackPayload,
   CreateLessonPayload,
   CreateManualMistakePayload,
+  DailyCheckinPayload,
+  DailyCheckinResponse,
+  EarnCoinsPayload,
+  EarnCoinsResponse,
+  EquipLoadoutPayload,
+  EquipLoadoutResponse,
   Exam,
   ExamAiEnrichResponse,
   ExamMatrix,
@@ -24,6 +38,8 @@ import type {
   PaginatedResponse,
   PhotoToStudyResponse,
   PublicBankDetail,
+  PurchaseItemPayload,
+  PurchaseItemResponse,
   Question,
   QuestionBank,
   RegisterV2Payload,
@@ -35,9 +51,12 @@ import type {
   SocraticHintPayload,
   SocraticHintResponse,
   StudentSearchHit,
+  SyncOutboxPayload,
+  SyncOutboxResponse,
   UpdateFeedbackPayload,
   UpdateProfilePayload,
   User,
+  UserWallet,
   Visibility,
 } from '@/types';
 
@@ -58,6 +77,7 @@ export class ApiError extends Error {
 
 export function getAuthToken(): string | null {
   try {
+    if (typeof localStorage === 'undefined') return null;
     return localStorage.getItem(TOKEN_KEY) || localStorage.getItem(LEGACY_TOKEN_STORAGE);
   } catch {
     return null;
@@ -66,6 +86,7 @@ export function getAuthToken(): string | null {
 
 export function setAuthToken(token: string | null): void {
   try {
+    if (typeof localStorage === 'undefined') return;
     if (token) {
       localStorage.setItem(TOKEN_KEY, token);
       localStorage.removeItem(LEGACY_TOKEN_STORAGE);
@@ -81,6 +102,13 @@ export function setAuthToken(token: string | null): void {
 interface RequestOptions extends RequestInit {
   skipAuth?: boolean;
   isBlob?: boolean;
+}
+
+export interface AiRequestOptions {
+  signal?: AbortSignal;
+  channelKey?: string;
+  bypassCache?: boolean;
+  ttlMs?: number;
 }
 
 export async function apiRequest<T>(path: string, options: RequestOptions = {}): Promise<T> {
@@ -103,7 +131,10 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
       ...options,
       headers,
     });
-  } catch {
+  } catch (err) {
+    if (isAbortError(err)) {
+      throw err;
+    }
     throw new ApiError('Không thể kết nối đến máy chủ. Vui lòng kiểm tra mạng hoặc thử lại sau.', 0, 'NETWORK_ERROR');
   }
 
@@ -225,6 +256,12 @@ export const api = {
       method: 'POST',
       body: body instanceof FormData ? body : body !== undefined ? JSON.stringify(body) : undefined,
     }),
+  put: <T>(path: string, body?: unknown, options?: RequestOptions) =>
+    apiRequest<T>(path, {
+      ...options,
+      method: 'PUT',
+      body: body instanceof FormData ? body : body !== undefined ? JSON.stringify(body) : undefined,
+    }),
   patch: <T>(path: string, body?: unknown, options?: RequestOptions) =>
     apiRequest<T>(path, {
       ...options,
@@ -276,14 +313,138 @@ export const aiEnrichExam = (payload: { metadata: ExamParseV2Metadata; questions
 export const exportExamPrint = (examId: string, format: 'docx' | 'html' = 'docx') =>
   api.downloadBlob(`/api/exams/${encodeURIComponent(examId)}/export-print${toQueryString({ format })}`);
 
-export const explainQuestion = (payload: ExplainQuestionPayload) =>
-  api.post<ExplainQuestionResponse>('/api/ai/explain-question', payload);
+function buildExplainCacheKey(payload: ExplainQuestionPayload): string {
+  return buildAiCacheKey('explain_question', {
+    question_content: payload.question_content,
+    question_type: payload.question_type || 'MCQ_SINGLE',
+    options: payload.options,
+    statements: payload.statements?.map((s) => ({ id: s.id, content: s.content, is_true: s.is_true })),
+    selected_index: payload.selected_index ?? null,
+    correct_index: payload.correct_index ?? null,
+    selected_statements: payload.selected_statements ?? payload.tf_answers ?? null,
+    user_short_answer: payload.user_short_answer ?? null,
+    accepted_answers: payload.accepted_answers,
+    essay_text: payload.essay_text ?? null,
+    user_answer: payload.user_answer ?? null,
+    correct_answer: payload.correct_answer ?? null,
+    subject: payload.subject || '',
+    grade_level: payload.grade_level || '',
+  });
+}
 
-export const explainQuestionStream = (
+function extractStreamTextFromSseData(raw: string): { chunk: string; full?: string } {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === '[DONE]') return { chunk: '' };
+  try {
+    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    if (typeof parsed.delta === 'string') return { chunk: parsed.delta };
+    if (typeof parsed.chunk === 'string') return { chunk: parsed.chunk };
+    if (typeof parsed.token === 'string') return { chunk: parsed.token };
+    if (typeof parsed.text === 'string') return { chunk: parsed.text };
+    if (typeof parsed.explanation_markdown === 'string') {
+      return { chunk: '', full: parsed.explanation_markdown };
+    }
+    if (typeof parsed.explanation === 'string') {
+      return { chunk: '', full: parsed.explanation };
+    }
+    return { chunk: '' };
+  } catch {
+    return { chunk: raw };
+  }
+}
+
+export async function explainQuestion(
+  payload: ExplainQuestionPayload,
+  options?: AiRequestOptions
+): Promise<ExplainQuestionResponse> {
+  const cacheKey = buildExplainCacheKey(payload);
+
+  if (!options?.bypassCache) {
+    const cached = await getAiCachedValue<ExplainQuestionResponse>(cacheKey);
+    if (cached && (cached.explanation || cached.explanation_markdown)) {
+      return { ...cached, cached: true };
+    }
+  }
+
+  const channelKey = options?.channelKey || `explain:${payload.question_id || cacheKey}`;
+  const { signal, cleanup } = createAbortableAiRequest(channelKey, options?.signal);
+
+  try {
+    const res = await api.post<ExplainQuestionResponse>('/api/ai/explain-question', payload, { signal });
+    const text = res.explanation || res.explanation_markdown || '';
+    if (text.trim()) {
+      void setAiCachedValue(cacheKey, 'explain_question', res, options?.ttlMs);
+    }
+    return res;
+  } finally {
+    cleanup();
+  }
+}
+
+export async function explainQuestionStream(
   payload: ExplainQuestionPayload,
   onEvent: (ev: SseEvent) => void,
-  signal?: AbortSignal
-) => apiStreamPost('/api/ai/explain-question/stream', payload, onEvent, signal);
+  signal?: AbortSignal,
+  options?: Omit<AiRequestOptions, 'signal'>
+): Promise<void> {
+  const cacheKey = buildExplainCacheKey(payload);
+
+  if (!options?.bypassCache && !signal?.aborted) {
+    const cached = await getAiCachedValue<ExplainQuestionResponse>(cacheKey);
+    const cachedText = cached?.explanation_markdown || cached?.explanation || '';
+    if (cachedText.trim()) {
+      onEvent({
+        event: 'message',
+        data: JSON.stringify({
+          explanation: cachedText,
+          explanation_markdown: cachedText,
+          cached: true,
+          source: 'local_cache',
+        }),
+      });
+      return;
+    }
+  }
+
+  const channelKey = options?.channelKey || `explain_stream:${payload.question_id || cacheKey}`;
+  const managed = createAbortableAiRequest(channelKey, signal);
+  let accumulated = '';
+  let fullOverride = '';
+
+  try {
+    await apiStreamPost(
+      '/api/ai/explain-question/stream',
+      payload,
+      (ev) => {
+        const extracted = extractStreamTextFromSseData(ev.data);
+        if (extracted.full) {
+          fullOverride = extracted.full;
+        } else if (extracted.chunk) {
+          accumulated += extracted.chunk;
+        }
+        onEvent(ev);
+      },
+      managed.signal
+    );
+
+    const finalText = (fullOverride || accumulated).trim();
+    if (finalText && !managed.signal.aborted) {
+      void setAiCachedValue<ExplainQuestionResponse>(
+        cacheKey,
+        'explain_question',
+        {
+          explanation: finalText,
+          explanation_markdown: finalText,
+          source: 'local_cache',
+          cached: true,
+        },
+        options?.ttlMs
+      );
+    }
+  } finally {
+    managed.cleanup();
+  }
+}
 
 export interface ProctorWsOptions {
   role?: 'teacher' | 'student';
@@ -388,8 +549,38 @@ export const generateModuleMindmap = (pathId: string, moduleId: string) =>
     `/api/learning/paths/${encodeURIComponent(pathId)}/modules/${encodeURIComponent(moduleId)}/mindmap`
   );
 
-export const getSocraticHint = (payload: SocraticHintPayload) =>
-  api.post<SocraticHintResponse>('/api/learning/socratic-hint', payload);
+export async function getSocraticHint(
+  payload: SocraticHintPayload,
+  options?: AiRequestOptions
+): Promise<SocraticHintResponse> {
+  const cacheKey = buildAiCacheKey('socratic_hint', {
+    question_content: payload.question_content,
+    options: payload.options,
+    subject: payload.subject || '',
+    grade_level: payload.grade_level || '',
+    hint_step: payload.hint_step,
+  });
+
+  if (!options?.bypassCache) {
+    const cached = await getAiCachedValue<SocraticHintResponse>(cacheKey);
+    if (cached && cached.hint) {
+      return cached;
+    }
+  }
+
+  const channelKey = options?.channelKey || `socratic:${cacheKey}`;
+  const { signal, cleanup } = createAbortableAiRequest(channelKey, options?.signal);
+
+  try {
+    const res = await api.post<SocraticHintResponse>('/api/learning/socratic-hint', payload, { signal });
+    if (res.hint && res.hint.trim()) {
+      void setAiCachedValue(cacheKey, 'socratic_hint', res, options?.ttlMs);
+    }
+    return res;
+  } finally {
+    cleanup();
+  }
+}
 
 export const photoToStudy = (image: File, subject?: string, gradeLevel?: string) => {
   const form = new FormData();
@@ -487,6 +678,40 @@ export const getAdminFeedback = (params?: { status?: string; page?: number; limi
 export const updateAdminFeedback = (id: string, payload: UpdateFeedbackPayload) =>
   api.patch<FeedbackItem>(`/api/admin/feedback/${encodeURIComponent(id)}`, payload);
 
+// ============================================================
+// 7. v3.0 Ultra — Economy, MetaLearn Coin & Outbox Sync API
+// ============================================================
+
+export const getEconomyWallet = () => api.get<UserWallet>('/api/economy/wallet');
+
+export const earnEconomyCoins = (payload: EarnCoinsPayload) =>
+  api.post<EarnCoinsResponse>('/api/economy/earn', payload);
+
+export const checkinEconomyDaily = (payload?: DailyCheckinPayload) =>
+  api.post<DailyCheckinResponse>('/api/economy/checkin', payload || {});
+
+export const purchaseEconomyItem = (payload: PurchaseItemPayload) =>
+  api.post<PurchaseItemResponse>('/api/economy/purchase', payload);
+
+export const equipEconomyLoadout = (payload: EquipLoadoutPayload) =>
+  api.put<EquipLoadoutResponse>('/api/economy/equip', payload);
+
+export const getEconomyLedger = (params?: { page?: number; limit?: number }) =>
+  api.get<CoinLedgerResponse>(`/api/economy/ledger${toQueryString(params || {})}`);
+
+export const syncEconomyOutbox = (payload: SyncOutboxPayload) =>
+  api.post<SyncOutboxResponse>('/api/economy/sync-outbox', payload);
+
+export const economyApi = {
+  getEconomyWallet,
+  earnEconomyCoins,
+  checkinEconomyDaily,
+  purchaseEconomyItem,
+  equipEconomyLoadout,
+  getEconomyLedger,
+  syncEconomyOutbox,
+};
+
 export const v2Api = {
   requestOtp,
   registerWithOtp,
@@ -537,4 +762,11 @@ export const v2Api = {
   submitFeedback,
   getAdminFeedback,
   updateAdminFeedback,
+  getEconomyWallet,
+  earnEconomyCoins,
+  checkinEconomyDaily,
+  purchaseEconomyItem,
+  equipEconomyLoadout,
+  getEconomyLedger,
+  syncEconomyOutbox,
 };

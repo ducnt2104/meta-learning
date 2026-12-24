@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
+  BookMarked,
   BookOpen,
   ClipboardCheck,
   GraduationCap,
@@ -12,6 +13,7 @@ import {
 } from 'lucide-react';
 import { Layout } from '@/components/Layout';
 import { launchOnboardingTour } from '@/components/OnboardingTour';
+import { openHandbook } from '@/components/HandbookCornerWidget';
 
 type GuideRole = 'STUDENT' | 'TEACHER';
 
@@ -99,14 +101,24 @@ export function GuidePage() {
               Làm quen nhanh các tính năng học tập, mô hình 2D/3D và phòng thi chuẩn A50.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => launchOnboardingTour(role)}
-            className="btn-accent text-xs"
-          >
-            <PlayCircle className="h-4 w-4" />
-            Chạy hướng dẫn tương tác
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => openHandbook()}
+              className="btn-secondary text-xs"
+            >
+              <BookMarked className="h-4 w-4 text-accent-600" />
+              Mở Cuốn Sổ Hướng Dẫn nhanh
+            </button>
+            <button
+              type="button"
+              onClick={() => launchOnboardingTour(role)}
+              className="btn-accent text-xs"
+            >
+              <PlayCircle className="h-4 w-4" />
+              Chạy hướng dẫn tương tác
+            </button>
+          </div>
         </header>
 
         {/* Role Switch */}

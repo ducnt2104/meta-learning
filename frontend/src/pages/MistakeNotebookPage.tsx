@@ -22,6 +22,7 @@ import { MathText } from '@/components/MathText';
 import { MarkdownRichBlock } from '@/components/MarkdownRichBlock';
 import { EmptyState } from '@/components/EmptyState';
 import { useToast } from '@/contexts/ToastContext';
+import { awardMetaLearnCoin, getUtc7DateString } from '@/contexts/EconomyContext';
 import {
   api,
   explainQuestion,
@@ -293,6 +294,11 @@ export function MistakeNotebookPage() {
     try {
       const updated = (await reviewMistake(entry.id, quality)) as ExtendedMistakeEntry;
       setEntries((prev) => prev.map((it) => (it.id === entry.id ? { ...it, ...updated } : it)));
+      awardMetaLearnCoin({
+        reason: 'mistake_review',
+        idempotencyKey: `mistake_review_${entry.id}_${getUtc7DateString()}`,
+        label: 'Ôn tập thẻ câu sai (+15 MLC)',
+      });
       const labels: Record<1 | 3 | 4 | 5, string> = {
         1: 'Đã đặt lại lịch ôn sớm (Quên)',
         3: 'Đã cập nhật lịch lặp lại (Khó)',
@@ -441,6 +447,7 @@ export function MistakeNotebookPage() {
             </button>
             <button
               type="button"
+              data-tour-id="mistake-flashcard-btn"
               onClick={() => {
                 setViewMode('flashcard');
                 setCardIdx(0);

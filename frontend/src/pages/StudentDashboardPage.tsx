@@ -3,8 +3,11 @@ import { Link } from 'react-router-dom';
 import {
   ArrowRight,
   BarChart3,
+  BookMarked,
   BookOpen,
   BookX,
+  CalendarCheck2,
+  Coins,
   Edit3,
   FileCheck2,
   FilePlus2,
@@ -13,6 +16,7 @@ import {
   KeyRound,
   Plus,
   QrCode,
+  ShoppingBag,
   Sparkles,
   Trash2,
   Users,
@@ -31,9 +35,12 @@ import { SkeletonDashboard } from '@/components/Skeleton';
 import { EmptyState } from '@/components/EmptyState';
 import { QrModal } from '@/components/QrModal';
 import { ConfirmModal } from '@/components/ConfirmModal';
+import { openHandbook } from '@/components/HandbookCornerWidget';
 import { useAuth } from '@/contexts/AuthContext';
+import { useEconomy, useRollingNumber } from '@/contexts/EconomyContext';
 import { useTheme } from '@/contexts/ThemeContext';
 import { useToast } from '@/contexts/ToastContext';
+import { AvatarRenderer, BadgeRenderer, TitleRenderer } from '@/effects/AvatarRenderer';
 import { api } from '@/lib/api';
 import { formatDateShort, formatDateTime, formatDurationSeconds, formatScore } from '@/lib/format';
 import type { ClassItem, Exam, LearningPath, SubmissionResult } from '@/types';
@@ -61,6 +68,15 @@ interface OverviewResponse {
 export function StudentDashboardPage() {
   const { user } = useAuth();
   const { settings } = useTheme();
+  const {
+    wallet,
+    checkedInToday,
+    streakMultiplier,
+    nextCheckinReward,
+    dailyCheckin,
+    effectToggles,
+  } = useEconomy();
+  const displayBalance = useRollingNumber(wallet.balance, 460);
   const toast = useToast();
 
   const [loading, setLoading] = useState(true);
@@ -169,30 +185,91 @@ export function StudentDashboardPage() {
   return (
     <Layout>
       <div className="space-y-8">
-        {/* Header & Quick Shortcuts */}
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <h1 className="text-2xl font-semibold text-ink">
-              Xin chào, {user?.full_name || user?.username}
-            </h1>
-            <p className="mt-1 text-sm text-ink-muted">
-              Tổng quan tiến độ học tập, lịch ôn hôm nay và bài thi gần đây của bạn.
-            </p>
+        {/* Header & Equipped Profile Identity + Quick Shortcuts */}
+        <div className="card flex flex-col gap-4 p-5 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex min-w-0 items-center gap-3.5">
+            <Link
+              to="/shop"
+              className="shrink-0 transition-transform hover:scale-[1.03]"
+              title="Đổi Avatar, Khung & Danh hiệu tại Cửa hàng"
+            >
+              <AvatarRenderer
+                size={58}
+                avatarId={wallet.equipped.avatar}
+                frameId={wallet.equipped.avatar_frame}
+                customAvatarUrl={wallet.equipped.custom_avatar_url}
+                showFrame={effectToggles.avatarFrames}
+                alt={user?.full_name || user?.username}
+              />
+            </Link>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <h1 className="truncate text-xl font-bold text-ink sm:text-2xl">
+                  Xin chào, {user?.full_name || user?.username}
+                </h1>
+                <BadgeRenderer badgeId={wallet.equipped.badge} size={22} />
+              </div>
+              <div className="mt-1 flex flex-wrap items-center gap-2">
+                <TitleRenderer titleId={wallet.equipped.title} size="xs" />
+                <span className="text-xs text-ink-muted">
+                  Tổng quan tiến độ học tập, lịch ôn hôm nay và bài thi gần đây.
+                </span>
+              </div>
+            </div>
           </div>
-          <div className="flex flex-wrap gap-2">
-            <Link to="/library" className="btn-secondary min-h-[38px] text-xs">
-              <FlaskConical className="h-3.5 w-3.5" /> Thư viện 2D/3D
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center gap-2 rounded-xl border border-amber-400/35 bg-amber-500/10 px-3 py-1.5">
+              <Coins className="h-4 w-4 text-amber-500" />
+              <div className="leading-tight">
+                <p className="font-mono text-sm font-bold tabular-nums text-ink">
+                  {displayBalance.toLocaleString('vi-VN')}{' '}
+                  <span className="text-[11px] font-semibold text-amber-600 dark:text-amber-400">MLC</span>
+                </p>
+                <p className="text-[10px] text-ink-muted">
+                  Chuỗi {wallet.daily_streak} ngày · ×{streakMultiplier.toFixed(1)}
+                </p>
+              </div>
+              {!checkedInToday && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    const r = e.currentTarget.getBoundingClientRect();
+                    dailyCheckin({ x: r.left + r.width / 2, y: r.top + r.height / 2 });
+                  }}
+                  className="ml-1 inline-flex items-center gap-1 rounded-lg bg-amber-500 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-amber-600"
+                >
+                  <CalendarCheck2 className="h-3 w-3" /> +{nextCheckinReward}
+                </button>
+              )}
+            </div>
+
+            <Link to="/shop" className="btn-accent min-h-[38px] text-xs">
+              <ShoppingBag className="h-3.5 w-3.5" /> Cửa hàng 520+
             </Link>
-            <Link to="/mistakes" className="btn-secondary min-h-[38px] text-xs">
-              <BookX className="h-3.5 w-3.5" /> Sổ tay câu sai
-            </Link>
-            <Link to="/join" className="btn-secondary min-h-[38px] text-xs">
-              <KeyRound className="h-3.5 w-3.5" /> Vào phòng thi
-            </Link>
-            <Link to="/learn" className="btn-accent min-h-[38px] text-xs">
-              <Sparkles className="h-3.5 w-3.5" /> Học chủ đề mới
-            </Link>
+            <button
+              type="button"
+              onClick={() => openHandbook()}
+              className="btn-secondary min-h-[38px] text-xs"
+            >
+              <BookMarked className="h-3.5 w-3.5 text-accent-600" /> Sổ tay hướng dẫn
+            </button>
           </div>
+        </div>
+
+        <div className="flex flex-wrap gap-2">
+          <Link to="/library" className="btn-secondary min-h-[38px] text-xs">
+            <FlaskConical className="h-3.5 w-3.5" /> Thư viện 2D/3D
+          </Link>
+          <Link to="/mistakes" className="btn-secondary min-h-[38px] text-xs">
+            <BookX className="h-3.5 w-3.5" /> Sổ tay câu sai
+          </Link>
+          <Link to="/join" className="btn-secondary min-h-[38px] text-xs">
+            <KeyRound className="h-3.5 w-3.5" /> Vào phòng thi
+          </Link>
+          <Link to="/learn" className="btn-accent min-h-[38px] text-xs">
+            <Sparkles className="h-3.5 w-3.5" /> Học chủ đề mới
+          </Link>
         </div>
 
         {/* Real KPI Cards */}

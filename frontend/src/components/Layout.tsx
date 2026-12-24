@@ -11,6 +11,7 @@ import {
   Search,
   Settings,
   ShieldCheck,
+  ShoppingBag,
   SlidersHorizontal,
   TreePine,
   UserPlus,
@@ -21,19 +22,21 @@ import {
 import { BrandLogo } from './BrandLogo';
 import { BrandFooter } from './BrandFooter';
 import { FeedbackWidget } from './FeedbackWidget';
-import { OnboardingTour } from './OnboardingTour';
 import { SyncGuestModal } from './SyncGuestModal';
 import { CommandPalette } from './CommandPalette';
 import { SettingsDrawer } from './SettingsDrawer';
 import { SeasonalEffects } from './SeasonalEffects';
 import { StudyFocusBar } from './StudyFocusBar';
 import { NotificationBell } from './NotificationBell';
+import { CoinWalletBadge } from './CoinWalletBadge';
 import { useAuth } from '@/contexts/AuthContext';
+import { useEconomy } from '@/contexts/EconomyContext';
 import { useTheme } from '@/contexts/ThemeContext';
 import { useToast } from '@/contexts/ToastContext';
+import { AvatarRenderer, BadgeRenderer, TitleRenderer } from '@/effects/AvatarRenderer';
 import { getGuestItemCount } from '@/lib/indexedDb';
 import { flushSubmissionQueue, subscribeQueueCount } from '@/lib/offlineQueue';
-import { getInitials, roleLabel } from '@/lib/format';
+import { roleLabel } from '@/lib/format';
 
 interface SubLink {
   to: string;
@@ -42,6 +45,7 @@ interface SubLink {
 
 interface PrimaryNavGroup {
   id: 'overview' | 'learn' | 'exam' | 'classes' | 'settings';
+  tourId: 'nav-overview' | 'nav-learn' | 'nav-exam' | 'nav-classes' | 'nav-settings';
   to: string;
   label: string;
   mobileLabel: string;
@@ -52,7 +56,8 @@ interface PrimaryNavGroup {
 
 export function Layout({ children }: { children: React.ReactNode }) {
   const { user, isAuthenticated, logout } = useAuth();
-  const { settings } = useTheme();
+  const { settings, activeTheme } = useTheme();
+  const { wallet, effectToggles } = useEconomy();
   const toast = useToast();
   const navigate = useNavigate();
   const location = useLocation();
@@ -131,6 +136,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
   const primaryNav: PrimaryNavGroup[] = [
     {
       id: 'overview',
+      tourId: 'nav-overview',
       to: overviewPath,
       label: 'Tổng quan',
       mobileLabel: 'Tổng quan',
@@ -139,6 +145,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
     },
     {
       id: 'learn',
+      tourId: 'nav-learn',
       to: '/library',
       label: 'Học tập & Thư viện',
       mobileLabel: 'Học tập',
@@ -152,6 +159,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
     },
     {
       id: 'exam',
+      tourId: 'nav-exam',
       to: '/join',
       label: 'Phòng thi & Đề thi',
       mobileLabel: 'Phòng thi',
@@ -169,6 +177,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
     },
     {
       id: 'classes',
+      tourId: 'nav-classes',
       to: '/classes',
       label: 'Lớp học',
       mobileLabel: 'Lớp học',
@@ -177,13 +186,15 @@ export function Layout({ children }: { children: React.ReactNode }) {
     },
     {
       id: 'settings',
+      tourId: 'nav-settings',
       to: '/settings',
       label: 'Cài đặt & Hướng dẫn',
       mobileLabel: 'Cài đặt',
       icon: Settings,
-      matchPrefixes: ['/settings', '/guide', '/about', '/terms', '/privacy', '/admin'],
+      matchPrefixes: ['/settings', '/shop', '/guide', '/about', '/terms', '/privacy', '/admin'],
       subLinks: [
         { to: '/settings', label: 'Giao diện & Hồ sơ' },
+        { to: '/shop', label: 'Cửa hàng 520+ Hiệu ứng' },
         { to: '/guide', label: 'Hướng dẫn sử dụng' },
         ...(user?.role === 'ADMIN' ? [{ to: '/admin', label: 'Quản trị hệ thống' }] : []),
       ],
@@ -202,22 +213,28 @@ export function Layout({ children }: { children: React.ReactNode }) {
     navigate('/');
   };
 
+  const isSeasonalRibbon =
+    activeTheme === 'tet' ||
+    activeTheme === 'xmas' ||
+    activeTheme === 'mid-autumn' ||
+    activeTheme === 'sakura';
+
   return (
     <div className="app-shell flex min-h-screen bg-canvas text-ink">
       {/* Desktop Sidebar — strictly 5 top-level items */}
       {!zenMode && (
         <aside className="no-print hidden w-64 shrink-0 flex-col border-r border-line bg-surface lg:sticky lg:top-0 lg:flex lg:h-screen lg:overflow-hidden">
-          {settings.theme === 'festive' && <div className="festive-ribbon no-print" aria-hidden="true" />}
+          {isSeasonalRibbon && <div className="festive-ribbon no-print" aria-hidden="true" />}
 
           <div className="flex h-14 items-center justify-between border-b border-line px-4">
             <Link to="/" className="flex items-center gap-2.5">
               <BrandLogo className="h-7 w-7" />
               <span className="flex items-center gap-1 text-sm font-semibold tracking-tight text-ink">
                 MetaLearn <span className="text-accent-600">AI</span>
-                {settings.theme === 'festive' && settings.festiveVariant === 'xmas' && (
+                {activeTheme === 'xmas' && (
                   <TreePine className="h-3.5 w-3.5 text-status-success" aria-hidden="true" />
                 )}
-                {settings.theme === 'festive' && settings.festiveVariant === 'tet' && (
+                {activeTheme === 'tet' && (
                   <Flame className="h-3.5 w-3.5 text-secondary-500" aria-hidden="true" />
                 )}
               </span>
@@ -244,20 +261,6 @@ export function Layout({ children }: { children: React.ReactNode }) {
           </div>
 
           <nav className="flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto px-3 py-4" aria-label="Điều hướng chính">
-            <button
-              type="button"
-              onClick={() => setPaletteOpen(true)}
-              className="mb-3 flex items-center justify-between rounded-lg border border-line bg-surface-muted/60 px-3 py-2 text-xs text-ink-muted transition-colors hover:border-line-strong hover:text-ink"
-            >
-              <span className="flex items-center gap-2">
-                <Search className="h-3.5 w-3.5" />
-                Tìm nhanh...
-              </span>
-              <kbd className="rounded border border-line bg-surface px-1.5 py-0.5 font-mono text-[10px]">
-                Ctrl K
-              </kbd>
-            </button>
-
             {primaryNav.map((group) => {
               const Icon = group.icon;
               const active = isGroupActive(group);
@@ -265,6 +268,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
                 <div key={group.id} className="space-y-0.5">
                   <NavLink
                     to={group.to}
+                    data-tour-id={group.tourId}
                     className={`flex items-center gap-2.5 rounded-lg px-3 py-2.5 text-sm font-medium transition-colors ${
                       active
                         ? 'bg-accent-600 text-white'
@@ -281,7 +285,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
                         <NavLink
                           key={sub.to}
                           to={sub.to}
-                          end={sub.to === '/library' || sub.to === '/settings' || sub.to === '/join'}
+                          end={sub.to === '/library' || sub.to === '/settings' || sub.to === '/join' || sub.to === '/shop'}
                           className={({ isActive }) =>
                             `block rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
                               isActive
@@ -303,67 +307,105 @@ export function Layout({ children }: { children: React.ReactNode }) {
           <div className="shrink-0 border-t border-line p-3">
             <StudyFocusBar variant="sidebar" zenMode={zenMode} onToggleZen={() => setZenMode((z) => !z)} />
 
-            <div className="mb-2 flex items-center justify-between gap-1 px-0.5">
-              <div className="flex items-center gap-1">
-                <NotificationBell />
-                {user?.role === 'ADMIN' && (
-                  <Link
-                    to="/admin"
-                    className="inline-flex items-center gap-1 rounded-lg border border-line px-2 py-1 text-[11px] font-medium text-ink-secondary hover:bg-surface-muted hover:text-ink"
-                    title="Quản trị hệ thống"
-                  >
-                    <ShieldCheck className="h-3.5 w-3.5 text-accent-600" />
-                    Quản trị
-                  </Link>
-                )}
+            {user?.role === 'ADMIN' && (
+              <div className="mb-2 flex items-center justify-between px-0.5">
+                <Link
+                  to="/admin"
+                  className="inline-flex items-center gap-1 rounded-lg border border-line px-2 py-1 text-[11px] font-medium text-ink-secondary hover:bg-surface-muted hover:text-ink"
+                  title="Quản trị hệ thống"
+                >
+                  <ShieldCheck className="h-3.5 w-3.5 text-accent-600" />
+                  Quản trị
+                </Link>
               </div>
-              <button
-                type="button"
-                onClick={() => setSettingsOpen(true)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-line px-2.5 py-1 text-[11px] font-medium text-ink-secondary hover:bg-surface-muted hover:text-ink"
-                title="Đổi giao diện & cỡ chữ"
-                aria-label="Đổi giao diện và cỡ chữ"
-              >
-                <SlidersHorizontal className="h-3.5 w-3.5" />
-                Giao diện
-              </button>
-            </div>
+            )}
 
             {isAuthenticated && user ? (
-              <div className="flex items-center gap-2.5 rounded-xl border border-line bg-surface-muted/60 p-2">
-                <Link
-                  to="/settings"
-                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-accent-600 text-xs font-semibold text-white"
-                  title="Hồ sơ cá nhân"
-                >
-                  {getInitials(user.full_name || user.username)}
-                </Link>
-                <Link to="/settings" className="min-w-0 flex-1">
-                  <p className="truncate text-xs font-semibold text-ink">
-                    {user.full_name || user.username}
-                  </p>
-                  <p className="truncate text-[11px] text-ink-muted">{roleLabel(user.role)}</p>
-                </Link>
-                <button
-                  type="button"
-                  onClick={handleLogout}
-                  className="rounded-lg p-1.5 text-ink-muted hover:bg-surface hover:text-status-danger"
-                  title="Đăng xuất"
-                  aria-label="Đăng xuất"
-                >
-                  <LogOut className="h-4 w-4" />
-                </button>
+              <div className="rounded-xl border border-line bg-surface-muted/60 p-2.5">
+                <div className="flex items-center gap-2.5">
+                  <Link
+                    to="/shop"
+                    className="shrink-0 transition-transform hover:scale-[1.04]"
+                    title="Tùy chỉnh Avatar, Khung & Danh hiệu tại Cửa hàng"
+                  >
+                    <AvatarRenderer
+                      size={38}
+                      avatarId={wallet.equipped.avatar}
+                      frameId={wallet.equipped.avatar_frame}
+                      customAvatarUrl={wallet.equipped.custom_avatar_url}
+                      showFrame={effectToggles.avatarFrames}
+                      alt={user.full_name || user.username}
+                    />
+                  </Link>
+                  <Link to="/settings" className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1">
+                      <p className="truncate text-xs font-semibold text-ink">
+                        {user.full_name || user.username}
+                      </p>
+                      <BadgeRenderer badgeId={wallet.equipped.badge} size={18} />
+                    </div>
+                    <p className="truncate text-[10px] text-ink-muted">{roleLabel(user.role)}</p>
+                  </Link>
+                  <button
+                    type="button"
+                    onClick={handleLogout}
+                    className="rounded-lg p-1.5 text-ink-muted hover:bg-surface hover:text-status-danger"
+                    title="Đăng xuất"
+                    aria-label="Đăng xuất"
+                  >
+                    <LogOut className="h-4 w-4" />
+                  </button>
+                </div>
+                <div className="mt-2 flex items-center justify-between gap-1.5 border-t border-line/70 pt-2">
+                  <div className="min-w-0 truncate">
+                    <TitleRenderer titleId={wallet.equipped.title} size="xs" />
+                  </div>
+                  <Link
+                    to="/shop"
+                    className="inline-flex shrink-0 items-center gap-1 rounded-md border border-line bg-surface px-2 py-0.5 text-[10px] font-semibold text-accent-600 transition-colors hover:border-accent-500"
+                    title="Mở Cửa hàng 520+ Hiệu ứng"
+                  >
+                    <ShoppingBag className="h-3 w-3" />
+                    Shop
+                  </Link>
+                </div>
               </div>
             ) : (
-              <div className="grid grid-cols-2 gap-1.5">
-                <Link to="/login" className="btn-secondary min-h-[36px] px-2 py-1.5 text-xs">
-                  <LogIn className="h-3.5 w-3.5" />
-                  Đăng nhập
+              <div className="space-y-2">
+                <Link
+                  to="/shop"
+                  className="flex items-center gap-2 rounded-xl border border-line bg-surface-muted/60 p-2 transition-colors hover:border-accent-500"
+                  title="Tùy chỉnh Avatar, Danh hiệu & Cửa hàng 520+ Hiệu ứng"
+                >
+                  <AvatarRenderer
+                    size={34}
+                    avatarId={wallet.equipped.avatar}
+                    frameId={wallet.equipped.avatar_frame}
+                    customAvatarUrl={wallet.equipped.custom_avatar_url}
+                    showFrame={effectToggles.avatarFrames}
+                    alt="Khách MetaLearn"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1">
+                      <span className="truncate text-[11px] font-semibold text-ink">Hồ sơ Khách</span>
+                      <BadgeRenderer badgeId={wallet.equipped.badge} size={16} />
+                    </div>
+                    <div className="mt-0.5 truncate">
+                      <TitleRenderer titleId={wallet.equipped.title} size="xs" />
+                    </div>
+                  </div>
+                  <ShoppingBag className="h-3.5 w-3.5 shrink-0 text-accent-600" />
                 </Link>
-                <Link to="/register" className="btn-accent min-h-[36px] px-2 py-1.5 text-xs">
-                  <UserPlus className="h-3.5 w-3.5" />
-                  Đăng ký
-                </Link>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <Link to="/login" className="btn-secondary min-h-[36px] px-2 py-1.5 text-xs">
+                    <LogIn className="h-3.5 w-3.5" />
+                    Đăng nhập
+                  </Link>
+                  <Link to="/register" className="btn-accent min-h-[36px] px-2 py-1.5 text-xs">
+                    <UserPlus className="h-3.5 w-3.5" />
+                    Đăng ký
+                  </Link>
+                </div>
               </div>
             )}
           </div>
@@ -372,20 +414,58 @@ export function Layout({ children }: { children: React.ReactNode }) {
 
       {/* Main Column */}
       <div className="print-shell-col flex min-w-0 flex-1 flex-col">
-        {settings.theme === 'festive' && <div className="festive-ribbon no-print" aria-hidden="true" />}
+        {isSeasonalRibbon && <div className="festive-ribbon no-print" aria-hidden="true" />}
+
+        {/* Desktop Topbar Header */}
+        {!zenMode && (
+          <header className="no-print sticky top-0 z-30 hidden h-14 items-center justify-between gap-4 border-b border-line bg-surface/95 px-6 backdrop-blur-sm lg:flex">
+            <button
+              type="button"
+              data-tour-id="header-search-btn"
+              onClick={() => setPaletteOpen(true)}
+              className="flex w-full max-w-sm items-center justify-between rounded-xl border border-line bg-surface-muted/60 px-3.5 py-2 text-xs text-ink-muted transition-colors hover:border-line-strong hover:text-ink"
+            >
+              <span className="flex items-center gap-2 truncate">
+                <Search className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">Tìm nhanh bài học, mã đề, cửa hàng...</span>
+              </span>
+              <kbd className="ml-2 shrink-0 rounded border border-line bg-surface px-1.5 py-0.5 font-mono text-[10px]">
+                Ctrl K
+              </kbd>
+            </button>
+
+            <div className="flex items-center gap-2">
+              <CoinWalletBadge align="right" />
+              <NotificationBell />
+              <button
+                type="button"
+                data-tour-id="header-theme-btn"
+                onClick={() => setSettingsOpen(true)}
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-full border border-line bg-surface px-3 py-1.5 text-xs font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-surface-muted hover:text-ink"
+                title="20 Chủ đề, Hiệu ứng & Cỡ chữ"
+                aria-label="Đổi giao diện, hiệu ứng và cỡ chữ"
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5 text-accent-600" />
+                <span>Giao diện</span>
+              </button>
+            </div>
+          </header>
+        )}
 
         {/* Mobile Topbar */}
-        <header className="no-print sticky top-0 z-30 flex h-14 items-center justify-between border-b border-line bg-surface/95 px-4 lg:hidden">
-          <Link to="/" className="flex items-center gap-2">
-            <BrandLogo className="h-6 w-6" />
-            <span className="text-sm font-semibold tracking-tight text-ink">
+        <header className="no-print sticky top-0 z-30 flex h-14 items-center justify-between gap-2 border-b border-line bg-surface/95 px-3 sm:px-4 lg:hidden">
+          <Link to="/" className="flex min-w-0 items-center gap-2">
+            <BrandLogo className="h-6 w-6 shrink-0" />
+            <span className="hidden truncate text-sm font-semibold tracking-tight text-ink min-[380px]:inline">
               MetaLearn <span className="text-accent-600">AI</span>
             </span>
           </Link>
-          <div className="flex items-center gap-1">
+          <div className="flex shrink-0 items-center gap-1">
+            <CoinWalletBadge compact align="right" />
             <NotificationBell />
             <button
               type="button"
+              data-tour-id="header-search-btn"
               onClick={() => setPaletteOpen(true)}
               className="flex h-10 w-10 items-center justify-center rounded-lg text-ink-secondary hover:bg-surface-muted"
               aria-label="Tìm nhanh"
@@ -394,6 +474,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
             </button>
             <button
               type="button"
+              data-tour-id="header-theme-btn"
               onClick={() => setSettingsOpen(true)}
               className="flex h-10 w-10 items-center justify-center rounded-lg text-ink-secondary hover:bg-surface-muted"
               aria-label="Cài đặt giao diện và cỡ chữ"
@@ -401,7 +482,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
               <SlidersHorizontal className="h-4 w-4" />
             </button>
             {!isAuthenticated && (
-              <Link to="/login" className="btn-accent min-h-[36px] px-3 py-1.5 text-xs">
+              <Link to="/login" className="btn-accent hidden min-h-[36px] px-3 py-1.5 text-xs sm:inline-flex">
                 Đăng nhập
               </Link>
             )}
@@ -477,6 +558,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
                 <Link
                   key={group.id}
                   to={group.to}
+                  data-tour-id={group.tourId}
                   className={`relative flex min-h-[44px] min-w-[44px] flex-col items-center justify-center gap-1 px-1 text-[11px] font-medium transition-colors ${
                     active ? 'font-semibold text-accent-600' : 'text-ink-muted hover:text-ink'
                   }`}
@@ -517,7 +599,6 @@ export function Layout({ children }: { children: React.ReactNode }) {
       )}
 
       <FeedbackWidget />
-      <OnboardingTour />
       <SyncGuestModal
         open={syncOpen}
         localCounts={localCounts}

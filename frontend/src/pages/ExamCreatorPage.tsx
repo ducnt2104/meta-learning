@@ -32,6 +32,7 @@ import { ImportPreviewModal, type UnifiedImportPreview } from '@/components/Impo
 import { LoadingSpinner } from '@/components/EmptyState';
 import { useAuth } from '@/contexts/AuthContext';
 import { useToast } from '@/contexts/ToastContext';
+import { awardMetaLearnCoin } from '@/contexts/EconomyContext';
 import {
   api,
   checkExamCode,
@@ -655,7 +656,12 @@ export function ExamCreatorPage() {
         await api.patch(`/api/exams/${id}`, payload);
         toast.success('Đã cập nhật đề thi thành công!');
       } else {
-        await api.post('/api/exams', payload);
+        const created = await api.post<Exam>('/api/exams', payload);
+        awardMetaLearnCoin({
+          reason: 'create_content',
+          idempotencyKey: `create_exam_${created?.id || Date.now()}`,
+          label: 'Tạo đề thi mới (+35 MLC)',
+        });
         toast.success('Đã xuất bản đề thi mới chuẩn A50!');
       }
       navigate(user?.role === 'STUDENT' ? '/dashboard' : '/teacher');

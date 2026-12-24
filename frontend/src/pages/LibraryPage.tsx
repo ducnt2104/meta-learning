@@ -589,7 +589,7 @@ export function LibraryPage() {
         </div>
 
         {/* Built-in 3D & 2D Interactive Studios */}
-        <section className="card space-y-4 p-4 sm:p-5">
+        <section data-tour-id="library-3d-studio" className="card space-y-4 p-4 sm:p-5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 className="text-base font-semibold text-ink">Không gian Mô phỏng Trực quan 3D & 2D</h2>

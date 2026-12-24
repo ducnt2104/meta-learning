@@ -954,7 +954,11 @@ export function LearnPage() {
 
         <div className="grid gap-6 lg:grid-cols-[1.2fr_1fr]">
           {/* Topic / Document Study Path Form */}
-          <form onSubmit={handleStartOnboarding} className="card space-y-5 p-5 sm:p-6">
+          <form
+            onSubmit={handleStartOnboarding}
+            data-tour-id="learn-diagnostic-card"
+            className="card space-y-5 p-5 sm:p-6"
+          >
             <div>
               <label className="label" htmlFor="topic-input">
                 Bạn muốn học chủ đề nào hôm nay?

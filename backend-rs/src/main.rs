@@ -18,6 +18,7 @@ mod media;
 mod models;
 mod models_v2;
 mod models_v25;
+mod models_v3;
 mod rate_limit;
 mod routes;
 mod scoring;
@@ -40,7 +41,7 @@ use crate::worker::BgWorkerHandle;
 use axum::extract::DefaultBodyLimit;
 use axum::http::{header, HeaderValue, Method};
 use axum::middleware;
-use axum::routing::{any, delete, get, patch, post};
+use axum::routing::{any, delete, get, patch, post, put};
 use axum::Router;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -538,6 +539,14 @@ async fn main() {
             "/api/learning/paths/{path_id}/modules/{module_id}/complete",
             post(routes::learning::complete_module),
         )
+        // MetaLearn Coin Economy & Outbox Sync v3.0
+        .route("/api/economy/wallet", get(routes::economy::get_wallet))
+        .route("/api/economy/earn", post(routes::economy::earn_coins))
+        .route("/api/economy/checkin", post(routes::economy::daily_checkin))
+        .route("/api/economy/purchase", post(routes::economy::purchase_item))
+        .route("/api/economy/equip", put(routes::economy::equip_loadout))
+        .route("/api/economy/ledger", get(routes::economy::list_ledger))
+        .route("/api/economy/sync-outbox", post(routes::economy::sync_outbox))
         // Return JSON 404 for unknown /api/* routes instead of SPA index.html
         .route("/api/{*rest}", any(api_not_found))
         .layer(middleware::from_fn_with_state(limiter, rate_limit_middleware));

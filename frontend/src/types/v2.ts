@@ -812,3 +812,317 @@ export function formatCenti(centi: number | null | undefined): string {
   if (centi === null || centi === undefined) return '—';
   return (centi / 100).toFixed(2).replace(/\.?0+$/, (m) => (m.startsWith('.') ? '' : m));
 }
+
+// ============================================================
+// MetaLearn AI v3.0 Ultra — Economy, Wallet, Ledger & Outbox
+// ============================================================
+
+export type ShopCategoryId =
+  | 'titles'
+  | 'badges'
+  | 'ui_effects'
+  | 'sound_packs'
+  | 'backgrounds'
+  | 'task_effects'
+  | 'cursor_trails'
+  | 'click_effects'
+  | 'avatars'
+  | 'avatar_frames';
+
+export type ItemRarity = 'common' | 'rare' | 'epic' | 'legendary' | 'mythic';
+
+export type CoinRewardReason =
+  | 'onboarding_complete'
+  | 'handbook_chapter_first'
+  | 'handbook_chapter_read'
+  | 'daily_checkin'
+  | 'complete_module'
+  | 'exam_submit'
+  | 'exam_high_score'
+  | 'practice_combo'
+  | 'mistake_review'
+  | 'pomodoro_complete'
+  | 'create_content'
+  | 'milestone_claim';
+
+export interface CoinRewardRule {
+  reason: CoinRewardReason;
+  baseAmount: number;
+  maxCount: number;
+  isLifetimeCap: boolean;
+  label: string;
+}
+
+export const COIN_REWARD_RULES: Record<CoinRewardReason, CoinRewardRule> = {
+  onboarding_complete: {
+    reason: 'onboarding_complete',
+    baseAmount: 100,
+    maxCount: 1,
+    isLifetimeCap: true,
+    label: 'Hoàn thành hướng dẫn khởi đầu',
+  },
+  handbook_chapter_first: {
+    reason: 'handbook_chapter_first',
+    baseAmount: 40,
+    maxCount: 1,
+    isLifetimeCap: true,
+    label: 'Đọc chương Sổ tay đầu tiên',
+  },
+  handbook_chapter_read: {
+    reason: 'handbook_chapter_read',
+    baseAmount: 15,
+    maxCount: 5,
+    isLifetimeCap: true,
+    label: 'Đọc hoàn thành chương Sổ tay',
+  },
+  daily_checkin: {
+    reason: 'daily_checkin',
+    baseAmount: 20,
+    maxCount: 1,
+    isLifetimeCap: false,
+    label: 'Điểm danh mỗi ngày',
+  },
+  complete_module: {
+    reason: 'complete_module',
+    baseAmount: 50,
+    maxCount: 10,
+    isLifetimeCap: false,
+    label: 'Hoàn thành học phần lộ trình',
+  },
+  exam_submit: {
+    reason: 'exam_submit',
+    baseAmount: 30,
+    maxCount: 10,
+    isLifetimeCap: false,
+    label: 'Hoàn thành bài kiểm tra',
+  },
+  exam_high_score: {
+    reason: 'exam_high_score',
+    baseAmount: 40,
+    maxCount: 10,
+    isLifetimeCap: false,
+    label: 'Đạt điểm cao bài kiểm tra (≥80%)',
+  },
+  practice_combo: {
+    reason: 'practice_combo',
+    baseAmount: 15,
+    maxCount: 15,
+    isLifetimeCap: false,
+    label: 'Chuỗi trả lời đúng luyện tập',
+  },
+  mistake_review: {
+    reason: 'mistake_review',
+    baseAmount: 15,
+    maxCount: 20,
+    isLifetimeCap: false,
+    label: 'Ôn tập Sổ tay lỗi sai',
+  },
+  pomodoro_complete: {
+    reason: 'pomodoro_complete',
+    baseAmount: 25,
+    maxCount: 12,
+    isLifetimeCap: false,
+    label: 'Hoàn thành phiên tập trung',
+  },
+  create_content: {
+    reason: 'create_content',
+    baseAmount: 35,
+    maxCount: 6,
+    isLifetimeCap: false,
+    label: 'Tạo học liệu / đề thi mới',
+  },
+  milestone_claim: {
+    reason: 'milestone_claim',
+    baseAmount: 50,
+    maxCount: 50,
+    isLifetimeCap: true,
+    label: 'Nhận thưởng cột mốc thành tích',
+  },
+};
+
+export function computeStreakMultiplier(streak: number): number {
+  if (streak >= 14) return 2.5;
+  if (streak >= 7) return 2.0;
+  if (streak >= 5) return 1.5;
+  if (streak >= 3) return 1.2;
+  return 1.0;
+}
+
+export interface EquippedLoadout {
+  title?: string | null;
+  badge?: string | null;
+  ui_effect?: string | null;
+  sound_pack?: string | null;
+  background?: string | null;
+  task_effect?: string | null;
+  cursor_trail?: string | null;
+  click_effect?: string | null;
+  avatar?: string | null;
+  avatar_frame?: string | null;
+  theme?: string | null;
+  custom_avatar_url?: string | null;
+}
+
+export interface LoadoutPreset {
+  id: string;
+  name: string;
+  equipped: EquippedLoadout;
+  created_at: string;
+}
+
+export interface UserWallet {
+  id?: string;
+  user_id?: string;
+  balance: number;
+  total_earned: number;
+  daily_streak: number;
+  last_checkin_date?: string | null;
+  owned_items: string[];
+  equipped: EquippedLoadout;
+  presets: LoadoutPreset[];
+  onboarding_completed_v1: boolean;
+  read_handbook_chapters: string[];
+  claimed_milestones: string[];
+  daily_caps_date?: string;
+  daily_caps_used: Record<string, number>;
+  version: number;
+  updated_at_ms: number;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface CoinLedgerEntry {
+  id: string;
+  user_id?: string;
+  idempotency_key: string;
+  reason: string;
+  amount: number;
+  balance_after: number;
+  metadata?: Record<string, unknown>;
+  created_at: string;
+  created_at_ms: number;
+}
+
+export interface EarnCoinsPayload {
+  idempotency_key: string;
+  reason: CoinRewardReason | string;
+  amount?: number;
+  metadata?: Record<string, unknown>;
+}
+
+export interface EarnCoinsResponse {
+  awarded: number;
+  balance: number;
+  total_earned: number;
+  duplicate: boolean;
+  streak_multiplier?: number;
+  ledger_entry?: CoinLedgerEntry | null;
+}
+
+export interface DailyCheckinPayload {
+  idempotency_key?: string;
+}
+
+export interface DailyCheckinResponse {
+  awarded: number;
+  balance: number;
+  daily_streak: number;
+  streak_multiplier: number;
+  already_checked_in: boolean;
+  checkin_date: string;
+}
+
+export interface PurchaseItemPayload {
+  idempotency_key: string;
+  item_id: string;
+  category: ShopCategoryId | 'themes' | string;
+  price: number;
+}
+
+export interface PurchaseItemResponse {
+  purchased: boolean;
+  balance: number;
+  owned_items: string[];
+  duplicate: boolean;
+  ledger_entry?: CoinLedgerEntry | null;
+}
+
+export interface EquipLoadoutPayload {
+  equipped: EquippedLoadout;
+  presets?: LoadoutPreset[];
+  onboarding_completed_v1?: boolean;
+  read_handbook_chapters?: string[];
+  custom_avatar_url?: string | null;
+  updated_at_ms?: number;
+}
+
+export interface EquipLoadoutResponse {
+  ok: boolean;
+  applied?: boolean;
+  conflict_resolved?: boolean;
+  wallet: UserWallet;
+}
+
+export type CoinLedgerResponse = PaginatedResponse<CoinLedgerEntry>;
+
+export type OutboxMutationKind = 'earn' | 'checkin' | 'purchase' | 'equip';
+export type OutboxMutationStatus = 'pending' | 'syncing' | 'failed';
+export type SyncEngineStatus = 'synced' | 'syncing' | 'pending' | 'offline';
+
+export interface SyncOutboxMutation {
+  id: string;
+  kind: OutboxMutationKind;
+  payload: Record<string, unknown>;
+  created_at_ms: number;
+}
+
+export interface LocalOutboxRecord extends SyncOutboxMutation {
+  retry_count: number;
+  next_retry_at_ms: number;
+  last_error?: string;
+  status: OutboxMutationStatus;
+}
+
+export interface SyncOutboxPayload {
+  mutations: SyncOutboxMutation[];
+}
+
+export interface SyncOutboxError {
+  id: string;
+  kind?: string;
+  code?: string;
+  message?: string;
+  error?: string;
+}
+
+export interface SyncOutboxResponse {
+  applied_ids: string[];
+  skipped_ids: string[];
+  errors: SyncOutboxError[];
+  wallet: UserWallet;
+}
+
+export interface WalletStateRecord {
+  key: string;
+  wallet: UserWallet;
+  updated_at_ms: number;
+}
+
+export interface AiLocalCacheEntry<T = unknown> {
+  key: string;
+  namespace: string;
+  payload: T;
+  created_at_ms: number;
+  expires_at_ms: number;
+  last_accessed_ms: number;
+  hits: number;
+}
+
+export interface HandbookProgressRecord {
+  chapter_id: string;
+  completed: boolean;
+  scroll_percent: number;
+  reward_claimed: boolean;
+  updated_at_ms: number;
+}
+

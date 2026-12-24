@@ -3,6 +3,7 @@ import ReactDOM from 'react-dom/client';
 import { App } from './App';
 import { flushSubmissionQueue } from './lib/offlineQueue';
 import './index.css';
+import '@/effects/effects.css';
 
 if (typeof window !== 'undefined') {
   window.addEventListener('online', () => {

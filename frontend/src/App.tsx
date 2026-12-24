@@ -1,12 +1,15 @@
 import { Suspense, lazy } from 'react';
-import { BrowserRouter, Route, Routes } from 'react-router-dom';
+import { BrowserRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { ThemeProvider } from '@/contexts/ThemeContext';
 import { ToastProvider } from '@/contexts/ToastContext';
 import { AuthProvider } from '@/contexts/AuthContext';
+import { EconomyProvider, GlobalEffectsOverlay } from '@/contexts/EconomyContext';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { ProtectedRoute } from '@/components/ProtectedRoute';
 import { Layout } from '@/components/Layout';
 import { LoadingSpinner } from '@/components/EmptyState';
+import { OnboardingTour } from '@/components/OnboardingTour';
+import { HandbookCornerWidget } from '@/components/HandbookCornerWidget';
 import { LandingPage } from '@/pages/LandingPage';
 import { AboutPage } from '@/pages/AboutPage';
 import { TermsPage } from '@/pages/TermsPage';
@@ -36,6 +39,20 @@ const LazyInteractiveLessonStudio = lazy(() =>
   import('@/components/InteractiveLessonStudio').then((m) => ({ default: m.InteractiveLessonStudio }))
 );
 
+const LazyShopPage = lazy(() =>
+  import('@/pages/ShopPage').then((m) => ({ default: m.ShopPage }))
+);
+
+const AUTH_HIDDEN_HANDBOOK_PATHS = new Set(['/login', '/register', '/forgot-password']);
+
+function ConditionalHandbookWidget() {
+  const { pathname } = useLocation();
+  if (AUTH_HIDDEN_HANDBOOK_PATHS.has(pathname)) {
+    return null;
+  }
+  return <HandbookCornerWidget />;
+}
+
 function StandaloneLessonStudioRoute() {
   return (
     <Layout>
@@ -54,14 +71,23 @@ export function App() {
       <ThemeProvider>
         <ToastProvider>
           <AuthProvider>
-            <BrowserRouter>
-              <Routes>
-                <Route path="/" element={<LandingPage />} />
-                <Route path="/about" element={<AboutPage />} />
-                <Route path="/terms" element={<TermsPage />} />
-                <Route path="/privacy" element={<PrivacyPage />} />
-                <Route path="/guide" element={<GuidePage />} />
-                <Route path="/settings" element={<SettingsPage />} />
+            <EconomyProvider>
+              <BrowserRouter>
+                <Routes>
+                  <Route path="/" element={<LandingPage />} />
+                  <Route path="/about" element={<AboutPage />} />
+                  <Route path="/terms" element={<TermsPage />} />
+                  <Route path="/privacy" element={<PrivacyPage />} />
+                  <Route path="/guide" element={<GuidePage />} />
+                  <Route path="/settings" element={<SettingsPage />} />
+                  <Route
+                    path="/shop"
+                    element={
+                      <Suspense fallback={<LoadingSpinner label="Đang mở Cửa hàng MetaLearn Coin..." />}>
+                        <LazyShopPage />
+                      </Suspense>
+                    }
+                  />
 
                 {/* Auth (Real Email OTP) */}
                 <Route path="/login" element={<LoginPage />} />
@@ -175,9 +201,13 @@ export function App() {
                   }
                 />
 
-                <Route path="*" element={<NotFoundPage />} />
-              </Routes>
-            </BrowserRouter>
+                  <Route path="*" element={<NotFoundPage />} />
+                </Routes>
+                <GlobalEffectsOverlay />
+                <OnboardingTour />
+                <ConditionalHandbookWidget />
+              </BrowserRouter>
+            </EconomyProvider>
           </AuthProvider>
         </ToastProvider>
       </ThemeProvider>

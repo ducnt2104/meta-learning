@@ -1,6 +1,7 @@
 pub mod admin;
 pub mod auth;
 pub mod classroom;
+pub mod economy;
 pub mod exams;
 pub mod feedback;
 pub mod health;

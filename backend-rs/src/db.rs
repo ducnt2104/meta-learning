@@ -694,6 +694,46 @@ async fn ensure_indexes(db: &Database) {
         ],
     )
     .await;
+
+    // user_wallets (MetaLearn Coin Economy v3.0)
+    create_indexes_resilient(
+        db,
+        "user_wallets",
+        vec![
+            IndexModel::builder()
+                .keys(doc! { "id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "user_id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+        ],
+    )
+    .await;
+
+    // coin_ledger (Authoritative idempotent MetaLearn Coin transaction log)
+    create_indexes_resilient(
+        db,
+        "coin_ledger",
+        vec![
+            IndexModel::builder()
+                .keys(doc! { "id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "user_id": 1, "idempotency_key": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "user_id": 1, "created_at_ms": -1 })
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "user_id": 1, "reason": 1, "created_at_ms": -1 })
+                .build(),
+        ],
+    )
+    .await;
 }
 
 /// Bootstraps an initial Super Admin ONLY when both `ADMIN_INIT_USERNAME` and `ADMIN_INIT_PASSWORD`

@@ -16,6 +16,7 @@ import {
 import { api } from '@/lib/api';
 import { getGuestSessionId } from '@/lib/indexedDb';
 import { useToast } from '@/contexts/ToastContext';
+import { awardMetaLearnCoin } from '@/contexts/EconomyContext';
 import { formatDurationSeconds } from '@/lib/format';
 
 type AmbientTrack = 'off' | 'rain' | 'forest' | 'lofi';
@@ -455,6 +456,11 @@ export function StudyFocusBar({
     playAlertChime(false);
     if (mode === 'focus') {
       persistSession(true);
+      awardMetaLearnCoin({
+        reason: 'pomodoro_complete',
+        idempotencyKey: `pomo_${sessionStartIsoRef.current || Date.now()}_${focusMinutes}`,
+        label: 'Hoàn thành phiên tập trung Pomodoro (+25 MLC)',
+      });
       setCycles((c) => c + 1);
       const nextSec = breakMinutes * 60;
       endTimeRef.current = Date.now() + nextSec * 1000;
@@ -650,7 +656,7 @@ export function StudyFocusBar({
 
   if (variant === 'sidebar') {
     return (
-      <div ref={containerRef} className="relative mb-2">
+      <div ref={containerRef} data-tour-id="focus-study-bar" className="relative mb-2">
         <div className="flex items-center justify-between gap-2 rounded-xl border border-line bg-surface-muted/60 px-2.5 py-1.5">
           <button
             type="button"
@@ -690,6 +696,7 @@ export function StudyFocusBar({
   return (
     <div
       ref={containerRef}
+      data-tour-id="focus-study-bar"
       className="no-print fixed bottom-20 left-3 z-30 w-fit max-w-[calc(100vw-6rem)] lg:bottom-5 lg:left-5"
       data-no-print="true"
     >
