@@ -41,7 +41,15 @@ services:
         sync: false
       - key: ADMIN_INIT_PASSWORD
         sync: false
-      # Real Email OTP Delivery (Resend HTTPS ưu tiên, SMTP dự phòng)
+      # Real Email OTP Delivery (auto: Webhook Apps Script -> Resend HTTPS -> SMTP)
+      - key: OTP_PROVIDER
+        value: auto
+      - key: OTP_PEPPER
+        sync: false
+      - key: OTP_WEBHOOK_URL
+        sync: false
+      - key: OTP_WEBHOOK_SECRET
+        sync: false
       - key: RESEND_API_KEY
         sync: false
       - key: RESEND_FROM_EMAIL

@@ -32,8 +32,68 @@ impl OtpPurpose {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EmailProvider {
+    Webhook,
     Resend,
     Smtp,
+}
+
+fn provider_order(mode: &str) -> Vec<EmailProvider> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "webhook" | "apps_script" | "appsscript" | "gas" | "google_apps_script" => {
+            vec![EmailProvider::Webhook]
+        }
+        "resend" => vec![EmailProvider::Resend],
+        "smtp" => vec![EmailProvider::Smtp],
+        _ => vec![
+            EmailProvider::Webhook,
+            EmailProvider::Resend,
+            EmailProvider::Smtp,
+        ],
+    }
+}
+
+fn parse_webhook_response(status_code: u16, body: &str) -> Result<(), String> {
+    let trimmed = body.trim();
+    if !(200..300).contains(&status_code) {
+        let preview: String = trimmed.chars().take(240).collect();
+        return Err(format!("Webhook HTTP {status_code}: {preview}"));
+    }
+
+    let lower_head: String = trimmed.chars().take(64).collect::<String>().to_ascii_lowercase();
+    if lower_head.starts_with("<!doctype html") || lower_head.starts_with("<html") {
+        return Err(
+            "Webhook trả về trang HTML thay vì JSON (kiểm tra quyền deploy Web App Google Apps Script: Execute as Me, Who has access: Anyone)."
+                .to_string(),
+        );
+    }
+
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        let explicitly_failed = val.get("ok").and_then(|v| v.as_bool()) == Some(false)
+            || val.get("success").and_then(|v| v.as_bool()) == Some(false);
+        let err_msg = val
+            .get("error")
+            .and_then(|v| v.as_str())
+            .or_else(|| val.get("message").and_then(|v| v.as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if explicitly_failed {
+            return Err(format!(
+                "Webhook từ chối gửi email: {}",
+                err_msg.unwrap_or("unknown error")
+            ));
+        }
+        if let Some(err) = val
+            .get("error")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Err(format!("Webhook báo lỗi: {err}"));
+        }
+    }
+
+    Ok(())
 }
 
 pub struct EmailService {
@@ -62,67 +122,112 @@ impl EmailService {
             render_otp_email(otp_code, purpose, recipient_name, &self.config.app_public_url);
 
         let mut last_err: Option<String> = None;
+        let order = provider_order(&self.config.otp_provider);
 
-        // 1. Primary transport: Resend HTTPS API
-        if let Some(ref api_key) = self.config.resend_api_key {
-            match self
-                .send_via_resend(api_key, to_email, &subject, &html_body, &text_body)
-                .await
-            {
-                Ok(()) => {
-                    tracing::info!(
-                        provider = "resend",
-                        purpose = purpose.as_str(),
-                        "Sent OTP email successfully"
-                    );
-                    return Ok(EmailProvider::Resend);
+        for provider in order {
+            match provider {
+                EmailProvider::Webhook => {
+                    if let Some(ref webhook_url) = self.config.otp_webhook_url {
+                        match self
+                            .send_via_webhook(
+                                webhook_url,
+                                self.config.otp_webhook_secret.as_deref(),
+                                to_email,
+                                otp_code,
+                                purpose,
+                                recipient_name,
+                                &subject,
+                                &html_body,
+                                &text_body,
+                            )
+                            .await
+                        {
+                            Ok(()) => {
+                                tracing::info!(
+                                    provider = "webhook",
+                                    purpose = purpose.as_str(),
+                                    "Sent OTP email successfully via webhook"
+                                );
+                                return Ok(EmailProvider::Webhook);
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    provider = "webhook",
+                                    error = %err,
+                                    "Webhook email delivery failed; checking next provider"
+                                );
+                                last_err = Some(err);
+                            }
+                        }
+                    }
                 }
-                Err(err) => {
-                    tracing::warn!(
-                        provider = "resend",
-                        error = %err,
-                        "Resend email delivery failed; checking SMTP fallback"
-                    );
-                    last_err = Some(err);
+                EmailProvider::Resend => {
+                    if let Some(ref api_key) = self.config.resend_api_key {
+                        match self
+                            .send_via_resend(api_key, to_email, &subject, &html_body, &text_body)
+                            .await
+                        {
+                            Ok(()) => {
+                                tracing::info!(
+                                    provider = "resend",
+                                    purpose = purpose.as_str(),
+                                    "Sent OTP email successfully"
+                                );
+                                return Ok(EmailProvider::Resend);
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    provider = "resend",
+                                    error = %err,
+                                    "Resend email delivery failed; checking next provider"
+                                );
+                                last_err = Some(err);
+                            }
+                        }
+                    }
                 }
-            }
-        }
-
-        // 2. Fallback transport: SMTP via lettre (STARTTLS / TLS rustls)
-        if let (Some(host), Some(user), Some(pass)) = (
-            self.config.smtp_host.as_deref(),
-            self.config.smtp_user.as_deref(),
-            self.config.smtp_pass.as_deref(),
-        ) {
-            let from_addr = self
-                .config
-                .smtp_from
-                .as_deref()
-                .unwrap_or(&self.config.resend_from_email);
-            match send_via_smtp(
-                host,
-                self.config.smtp_port,
-                user,
-                pass,
-                from_addr,
-                to_email,
-                &subject,
-                &html_body,
-                &text_body,
-            )
-            .await
-            {
-                Ok(()) => {
-                    tracing::info!(
-                        provider = "smtp",
-                        purpose = purpose.as_str(),
-                        "Sent OTP email successfully via SMTP"
-                    );
-                    return Ok(EmailProvider::Smtp);
-                }
-                Err(err) => {
-                    tracing::error!(provider = "smtp", error = %err, "SMTP email delivery failed");
-                    last_err = Some(err);
+                EmailProvider::Smtp => {
+                    if let (Some(host), Some(user), Some(pass)) = (
+                        self.config.smtp_host.as_deref(),
+                        self.config.smtp_user.as_deref(),
+                        self.config.smtp_pass.as_deref(),
+                    ) {
+                        let from_addr = self
+                            .config
+                            .smtp_from
+                            .as_deref()
+                            .unwrap_or(&self.config.resend_from_email);
+                        match send_via_smtp(
+                            host,
+                            self.config.smtp_port,
+                            user,
+                            pass,
+                            from_addr,
+                            to_email,
+                            &subject,
+                            &html_body,
+                            &text_body,
+                        )
+                        .await
+                        {
+                            Ok(()) => {
+                                tracing::info!(
+                                    provider = "smtp",
+                                    purpose = purpose.as_str(),
+                                    "Sent OTP email successfully via SMTP"
+                                );
+                                return Ok(EmailProvider::Smtp);
+                            }
+                            Err(err) => {
+                                tracing::error!(
+                                    provider = "smtp",
+                                    error = %err,
+                                    "SMTP email delivery failed"
+                                );
+                                last_err = Some(err);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -136,9 +241,72 @@ impl EmailService {
         } else {
             Err(AppError::ServiceUnavailable {
                 code: "EMAIL_NOT_CONFIGURED",
-                message: "Hệ thống gửi email OTP chưa được cấu hình (RESEND_API_KEY hoặc SMTP). Vui lòng liên hệ Đội ngũ DNT qua dongnaitechnology.vn@gmail.com.".to_string(),
+                message: "Hệ thống gửi email OTP chưa được cấu hình (OTP_WEBHOOK_URL, RESEND_API_KEY hoặc SMTP). Vui lòng liên hệ Đội ngũ DNT qua dongnaitechnology.vn@gmail.com.".to_string(),
             })
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_via_webhook(
+        &self,
+        webhook_url: &str,
+        webhook_secret: Option<&str>,
+        to_email: &str,
+        otp_code: &str,
+        purpose: OtpPurpose,
+        recipient_name: Option<&str>,
+        subject: &str,
+        html_body: &str,
+        text_body: &str,
+    ) -> Result<(), String> {
+        let mut payload = json!({
+            "to": to_email,
+            "email": to_email,
+            "recipient": to_email,
+            "subject": subject,
+            "html": html_body,
+            "htmlBody": html_body,
+            "text": text_body,
+            "body": text_body,
+            "otp": otp_code,
+            "code": otp_code,
+            "otp_code": otp_code,
+            "purpose": purpose.as_str(),
+            "app": "MetaLearn AI",
+            "brand": "MetaLearn AI — Đội ngũ DNT",
+            "expires_in_minutes": 5,
+            "ttlMinutes": 5,
+        });
+
+        if let Some(name) = recipient_name.map(str::trim).filter(|s| !s.is_empty()) {
+            payload["recipient_name"] = json!(name);
+            payload["name"] = json!(name);
+        }
+
+        let mut req = self
+            .http
+            .post(webhook_url)
+            .header(reqwest::header::ACCEPT, "application/json, text/plain, */*");
+
+        if let Some(secret) = webhook_secret.map(str::trim).filter(|s| !s.is_empty()) {
+            payload["secret"] = json!(secret);
+            payload["webhook_secret"] = json!(secret);
+            payload["token"] = json!(secret);
+            req = req
+                .header("X-OTP-Secret", secret)
+                .header("X-Webhook-Secret", secret)
+                .bearer_auth(secret);
+        }
+
+        let resp = req
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| format!("Webhook HTTP error: {e}"))?;
+
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        parse_webhook_response(status, &body)
     }
 
     async fn send_via_resend(
@@ -376,5 +544,27 @@ mod tests {
         );
         assert!(subj_rst.contains("đặt lại mật khẩu"));
         assert!(html_rst.contains("110293"));
+    }
+
+    #[test]
+    fn resolves_otp_provider_order_and_parses_webhook_responses() {
+        assert_eq!(
+            provider_order("auto"),
+            vec![
+                EmailProvider::Webhook,
+                EmailProvider::Resend,
+                EmailProvider::Smtp
+            ]
+        );
+        assert_eq!(provider_order("webhook"), vec![EmailProvider::Webhook]);
+        assert_eq!(provider_order("resend"), vec![EmailProvider::Resend]);
+        assert_eq!(provider_order("smtp"), vec![EmailProvider::Smtp]);
+
+        assert!(parse_webhook_response(200, r#"{"ok":true,"sent":true}"#).is_ok());
+        assert!(parse_webhook_response(200, "OK").is_ok());
+        assert!(parse_webhook_response(200, r#"{"ok":false,"error":"Unauthorized"}"#).is_err());
+        assert!(parse_webhook_response(200, r#"{"success":false,"message":"Bad secret"}"#).is_err());
+        assert!(parse_webhook_response(200, "<!DOCTYPE html><html><body>Sign in</body></html>").is_err());
+        assert!(parse_webhook_response(403, "Forbidden").is_err());
     }
 }

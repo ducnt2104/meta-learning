@@ -20,6 +20,10 @@ pub struct AppConfig {
     pub admin_init_username: Option<String>,
     pub admin_init_password: Option<String>,
     pub admin_init_email: Option<String>,
+    pub otp_pepper: Option<String>,
+    pub otp_provider: String,
+    pub otp_webhook_url: Option<String>,
+    pub otp_webhook_secret: Option<String>,
     pub resend_api_key: Option<String>,
     pub resend_from_email: String,
     pub smtp_host: Option<String>,
@@ -106,6 +110,13 @@ impl AppConfig {
         let admin_init_password = opt_env("ADMIN_INIT_PASSWORD");
         let admin_init_email = opt_env("ADMIN_INIT_EMAIL");
 
+        let otp_pepper = opt_env("OTP_PEPPER");
+        let otp_provider = opt_env("OTP_PROVIDER")
+            .map(|v| v.to_ascii_lowercase())
+            .unwrap_or_else(|| "auto".to_string());
+        let otp_webhook_url = opt_env("OTP_WEBHOOK_URL");
+        let otp_webhook_secret = opt_env("OTP_WEBHOOK_SECRET");
+
         let resend_api_key = opt_env("RESEND_API_KEY");
         let smtp_host = opt_env("SMTP_HOST");
         let smtp_port = env::var("SMTP_PORT")
@@ -145,6 +156,10 @@ impl AppConfig {
             admin_init_username,
             admin_init_password,
             admin_init_email,
+            otp_pepper,
+            otp_provider,
+            otp_webhook_url,
+            otp_webhook_secret,
             resend_api_key,
             resend_from_email,
             smtp_host,
@@ -163,8 +178,15 @@ impl AppConfig {
         }
     }
 
+    pub fn effective_otp_pepper(&self) -> &str {
+        self.otp_pepper
+            .as_deref()
+            .unwrap_or(self.jwt_secret.as_str())
+    }
+
     pub fn has_email_transport(&self) -> bool {
-        self.resend_api_key.is_some()
+        self.otp_webhook_url.is_some()
+            || self.resend_api_key.is_some()
             || (self.smtp_host.is_some() && self.smtp_user.is_some() && self.smtp_pass.is_some())
     }
 }

@@ -338,7 +338,12 @@ pub async fn request_otp(
 
     // 4. Generate CSPRNG 6-digit OTP and store SHA-256 hash with 5-minute TTL
     let otp_code = generate_otp_6();
-    let code_hash = hash_otp(&email, purpose.as_str(), &otp_code, &state.config.jwt_secret);
+    let code_hash = hash_otp(
+        &email,
+        purpose.as_str(),
+        &otp_code,
+        state.config.effective_otp_pepper(),
+    );
     let otp_id = Uuid::new_v4().to_string();
 
     // Invalidate previous unconsumed OTPs for same email+purpose
@@ -454,7 +459,7 @@ pub async fn register(
     // Atomic OTP verification & consumption (NEVER creates unverified account!)
     verify_and_consume_otp(
         &db,
-        &state.config.jwt_secret,
+        state.config.effective_otp_pepper(),
         &email,
         OtpPurpose::Register,
         &otp_code,
@@ -523,7 +528,7 @@ pub async fn reset_password(
 
     verify_and_consume_otp(
         &db,
-        &state.config.jwt_secret,
+        state.config.effective_otp_pepper(),
         &email,
         OtpPurpose::ResetPassword,
         &otp_code,
