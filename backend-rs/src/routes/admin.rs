@@ -4,6 +4,7 @@ use crate::error::{AppError, AppResult};
 use crate::gemini::PoolSummary;
 use crate::matching::estimate_tokens_saved;
 use crate::models::{now_iso, AuditEvent, Role, SharedLabItem, User, UserPublic};
+use crate::routes::admin_v2::record_admin_audit;
 use crate::state::AppState;
 use axum::extract::{Path, Query, State};
 use axum::Json;
@@ -349,6 +350,8 @@ pub async fn create_user(
             .school_name
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty()),
+        muted_until_ms: None,
+        dashboard_layout: Vec::new(),
         token_version: 0,
         created_at: now.clone(),
         updated_at: now,
@@ -437,6 +440,8 @@ pub async fn bulk_create_users(
                 .school_name
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
+            muted_until_ms: None,
+            dashboard_layout: Vec::new(),
             token_version: 0,
             created_at: now.clone(),
             updated_at: now.clone(),
@@ -485,14 +490,14 @@ pub async fn update_user(
     }
     if let Some(email_raw) = req.email {
         let email = normalize_email(&email_raw);
-        if !email.is_empty() && email != target.email {
-            if users
+        if !email.is_empty()
+            && email != target.email
+            && users
                 .find_one(doc! { "email": &email, "id": { "$ne": &id } })
                 .await?
                 .is_some()
-            {
-                return Err(AppError::conflict("Email đã được dùng bởi tài khoản khác."));
-            }
+        {
+            return Err(AppError::conflict("Email đã được dùng bởi tài khoản khác."));
         }
         set_doc.insert("email", email);
     }
@@ -537,6 +542,17 @@ pub async fn update_user(
         .find_one(doc! { "id": &id })
         .await?
         .ok_or_else(|| AppError::not_found("Không tìm thấy người dùng."))?;
+
+    record_admin_audit(
+        &db,
+        &auth.user,
+        "USER_UPDATE",
+        "user",
+        Some(updated.id.clone()),
+        "Cập nhật thông tin tài khoản người dùng",
+        serde_json::json!({ "username": updated.username, "role": updated.role, "is_active": updated.is_active }),
+    )
+    .await;
 
     Ok(Json(UserPublic::from(updated)))
 }
@@ -593,6 +609,16 @@ pub async fn delete_user(
     if res.deleted_count == 0 {
         return Err(AppError::not_found("Không tìm thấy người dùng."));
     }
+    record_admin_audit(
+        &db,
+        &auth.user,
+        "USER_DELETE",
+        "user",
+        Some(id),
+        "Xóa tài khoản người dùng",
+        serde_json::json!({}),
+    )
+    .await;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 

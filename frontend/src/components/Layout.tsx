@@ -9,7 +9,6 @@ import {
   LogIn,
   LogOut,
   Search,
-  Settings,
   ShieldCheck,
   ShoppingBag,
   SlidersHorizontal,
@@ -22,6 +21,7 @@ import {
 import { BrandLogo } from './BrandLogo';
 import { BrandFooter } from './BrandFooter';
 import { FeedbackWidget } from './FeedbackWidget';
+import { FloatingQuickHub } from './FloatingQuickHub';
 import { SyncGuestModal } from './SyncGuestModal';
 import { CommandPalette } from './CommandPalette';
 import { SettingsDrawer } from './SettingsDrawer';
@@ -76,11 +76,6 @@ export function Layout({ children }: { children: React.ReactNode }) {
     return () => window.removeEventListener('metalearn:toggle-zen', onZen);
   }, []);
 
-  const showFocusBar =
-    settings.showFocusBar ||
-    location.pathname.startsWith('/learn') ||
-    location.pathname.startsWith('/library');
-
   const isExamRoom = location.pathname.startsWith('/exam/');
 
   const refreshGuestCounts = () => {
@@ -132,7 +127,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
     ? '/teacher'
     : '/dashboard';
 
-  // Strictly 5 top-level navigation items
+  // 5 primary navigation groups (Desktop sidebar + Mobile Bottom Nav + Mobile Sub-Nav Pill Bar)
   const primaryNav: PrimaryNavGroup[] = [
     {
       id: 'overview',
@@ -142,61 +137,83 @@ export function Layout({ children }: { children: React.ReactNode }) {
       mobileLabel: 'Tổng quan',
       icon: LayoutDashboard,
       matchPrefixes: ['/dashboard', '/teacher'],
+      subLinks: isAuthenticated
+        ? [
+            { to: overviewPath, label: 'Bảng điều khiển' },
+            { to: '/guide', label: 'Hướng dẫn' },
+          ]
+        : undefined,
     },
     {
       id: 'learn',
       tourId: 'nav-learn',
       to: '/library',
-      label: 'Học tập & Thư viện',
+      label: 'Học tập',
       mobileLabel: 'Học tập',
       icon: BookOpen,
-      matchPrefixes: ['/library', '/learn', '/mistakes'],
+      matchPrefixes: ['/library', '/learn', '/mistakes', '/quests'],
       subLinks: [
-        { to: '/library', label: 'Thư viện 2D/3D' },
+        { to: '/library', label: 'Mô phỏng 2D/3D' },
         { to: '/learn', label: 'Học thích ứng AI' },
-        ...(isAuthenticated ? [{ to: '/mistakes', label: 'Sổ tay câu sai' }] : []),
+        ...(isAuthenticated
+          ? [
+              { to: '/mistakes', label: 'Sổ tay câu sai' },
+              { to: '/quests', label: 'Nhiệm vụ' },
+            ]
+          : []),
       ],
     },
     {
       id: 'exam',
       tourId: 'nav-exam',
       to: '/join',
-      label: 'Phòng thi & Đề thi',
+      label: 'Phòng thi',
       mobileLabel: 'Phòng thi',
       icon: ClipboardCheck,
       matchPrefixes: ['/join', '/exam', '/exams', '/banks'],
       subLinks: [
-        { to: '/join', label: 'Vào phòng thi' },
+        { to: '/join', label: 'Vào phòng' },
         ...(isAuthenticated
           ? [
-              { to: '/exams/new', label: 'Tạo đề thi mới' },
-              { to: '/banks', label: 'Ngân hàng & Ma trận' },
+              { to: '/exams/new', label: 'Tạo đề & Nhập file' },
+              { to: '/banks', label: 'Ngân hàng đề' },
             ]
           : []),
+        { to: '/join?tab=history', label: 'Lịch sử' },
       ],
     },
     {
       id: 'classes',
       tourId: 'nav-classes',
       to: '/classes',
-      label: 'Lớp học',
-      mobileLabel: 'Lớp học',
+      label: 'Cộng đồng',
+      mobileLabel: 'Cộng đồng',
       icon: Users,
-      matchPrefixes: ['/classes'],
+      matchPrefixes: ['/classes', '/chat', '/inbox'],
+      subLinks: [
+        { to: '/classes', label: 'Lớp học' },
+        ...(isAuthenticated
+          ? [
+              { to: '/chat', label: 'Trò chuyện' },
+              { to: '/inbox', label: 'Hòm thư' },
+            ]
+          : []),
+        { to: '/guide', label: 'Hỗ trợ' },
+      ],
     },
     {
       id: 'settings',
       tourId: 'nav-settings',
-      to: '/settings',
-      label: 'Cài đặt & Hướng dẫn',
-      mobileLabel: 'Cài đặt',
-      icon: Settings,
-      matchPrefixes: ['/settings', '/shop', '/guide', '/about', '/terms', '/privacy', '/admin'],
+      to: '/shop',
+      label: 'Cửa hàng & Hồ sơ',
+      mobileLabel: 'Cửa hàng',
+      icon: ShoppingBag,
+      matchPrefixes: ['/shop', '/settings', '/profile', '/guide', '/about', '/terms', '/privacy', '/admin'],
       subLinks: [
-        { to: '/settings', label: 'Giao diện & Hồ sơ' },
-        { to: '/shop', label: 'Cửa hàng 520+ Hiệu ứng' },
-        { to: '/guide', label: 'Hướng dẫn sử dụng' },
-        ...(user?.role === 'ADMIN' ? [{ to: '/admin', label: 'Quản trị hệ thống' }] : []),
+        { to: '/shop', label: 'Cửa hàng' },
+        { to: '/settings', label: 'Cài đặt' },
+        ...(isAuthenticated ? [{ to: '/profile', label: 'Hồ sơ' }] : []),
+        ...(user?.role === 'ADMIN' ? [{ to: '/admin', label: 'Quản trị' }] : []),
       ],
     },
   ];
@@ -207,6 +224,20 @@ export function Layout({ children }: { children: React.ReactNode }) {
       (prefix) => location.pathname === prefix || location.pathname.startsWith(`${prefix}/`)
     );
   };
+
+  const isSubLinkActive = (to: string): boolean => {
+    const [targetPath, targetSearch] = to.split('?');
+    if (location.pathname !== targetPath) return false;
+    if (targetSearch) {
+      return location.search === `?${targetSearch}`;
+    }
+    if (targetPath === '/join' && location.search.includes('tab=history')) return false;
+    if (targetPath === '/shop' && location.search.includes('tab=milestones')) return false;
+    if (targetPath === '/settings' && location.search.includes('tab=profile')) return false;
+    return true;
+  };
+
+  const activeGroup = primaryNav.find((g) => isGroupActive(g));
 
   const handleLogout = () => {
     logout();
@@ -281,22 +312,22 @@ export function Layout({ children }: { children: React.ReactNode }) {
 
                   {active && group.subLinks && group.subLinks.length > 0 && (
                     <div className="ml-5 space-y-0.5 border-l border-line pl-3 py-1">
-                      {group.subLinks.map((sub) => (
-                        <NavLink
-                          key={sub.to}
-                          to={sub.to}
-                          end={sub.to === '/library' || sub.to === '/settings' || sub.to === '/join' || sub.to === '/shop'}
-                          className={({ isActive }) =>
-                            `block rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
-                              isActive
+                      {group.subLinks.map((sub) => {
+                        const subActive = isSubLinkActive(sub.to);
+                        return (
+                          <Link
+                            key={sub.to}
+                            to={sub.to}
+                            className={`block rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                              subActive
                                 ? 'bg-accent-50 text-accent-700 dark:bg-accent-950/60 dark:text-accent-300'
                                 : 'text-ink-muted hover:bg-surface-muted hover:text-ink'
-                            }`
-                          }
-                        >
-                          {sub.label}
-                        </NavLink>
-                      ))}
+                            }`}
+                          >
+                            {sub.label}
+                          </Link>
+                        );
+                      })}
                     </div>
                   )}
                 </div>
@@ -363,7 +394,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
                   <Link
                     to="/shop"
                     className="inline-flex shrink-0 items-center gap-1 rounded-md border border-line bg-surface px-2 py-0.5 text-[10px] font-semibold text-accent-600 transition-colors hover:border-accent-500"
-                    title="Mở Cửa hàng 520+ Hiệu ứng"
+                    title="Mở Cửa hàng"
                   >
                     <ShoppingBag className="h-3 w-3" />
                     Shop
@@ -375,7 +406,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
                 <Link
                   to="/shop"
                   className="flex items-center gap-2 rounded-xl border border-line bg-surface-muted/60 p-2 transition-colors hover:border-accent-500"
-                  title="Tùy chỉnh Avatar, Danh hiệu & Cửa hàng 520+ Hiệu ứng"
+                  title="Tùy chỉnh hồ sơ & Cửa hàng"
                 >
                   <AvatarRenderer
                     size={34}
@@ -442,8 +473,8 @@ export function Layout({ children }: { children: React.ReactNode }) {
                 data-tour-id="header-theme-btn"
                 onClick={() => setSettingsOpen(true)}
                 className="inline-flex min-h-[38px] items-center gap-1.5 rounded-full border border-line bg-surface px-3 py-1.5 text-xs font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-surface-muted hover:text-ink"
-                title="20 Chủ đề, Hiệu ứng & Cỡ chữ"
-                aria-label="Đổi giao diện, hiệu ứng và cỡ chữ"
+                title="Cài đặt nhanh giao diện, âm thanh & cỡ chữ"
+                aria-label="Cài đặt nhanh giao diện, âm thanh và cỡ chữ"
               >
                 <SlidersHorizontal className="h-3.5 w-3.5 text-accent-600" />
                 <span>Giao diện</span>
@@ -488,6 +519,33 @@ export function Layout({ children }: { children: React.ReactNode }) {
             )}
           </div>
         </header>
+
+        {/* Mobile Sticky Scrollable Sub-Navigation Pill Bar — ensures every sub-page is 1-tap reachable on mobile */}
+        {!isExamRoom && !zenMode && activeGroup?.subLinks && activeGroup.subLinks.length > 1 && (
+          <div
+            aria-label={`Điều hướng phụ ${activeGroup.label}`}
+            className="no-print sticky top-14 z-20 border-b border-line bg-surface/95 backdrop-blur-sm lg:hidden"
+          >
+            <div className="flex items-center gap-1.5 overflow-x-auto px-3 py-2 scrollbar-none">
+              {activeGroup.subLinks.map((sub) => {
+                const subActive = isSubLinkActive(sub.to);
+                return (
+                  <Link
+                    key={sub.to}
+                    to={sub.to}
+                    className={`inline-flex min-h-[36px] shrink-0 items-center rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
+                      subActive
+                        ? 'border-accent-600 bg-accent-600 text-white shadow-sm'
+                        : 'border-line bg-surface-muted/60 text-ink-secondary hover:bg-surface-muted hover:text-ink'
+                    }`}
+                  >
+                    {sub.label}
+                  </Link>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         {/* Offline Queue Banner */}
         {(!isOnline || queuedCount > 0) && (
@@ -591,13 +649,12 @@ export function Layout({ children }: { children: React.ReactNode }) {
           </button>
         </div>
       )}
-      {zenMode && <StudyFocusBar variant="floating" zenMode={zenMode} onToggleZen={() => setZenMode(false)} />}
-      {showFocusBar && !isExamRoom && !zenMode && (
-        <div className="lg:hidden">
-          <StudyFocusBar variant="floating" zenMode={zenMode} onToggleZen={() => setZenMode((z) => !z)} />
-        </div>
-      )}
 
+      <FloatingQuickHub
+        onOpenSettings={() => setSettingsOpen(true)}
+        zenMode={zenMode}
+        onToggleZen={() => setZenMode((z) => !z)}
+      />
       <FeedbackWidget />
       <SyncGuestModal
         open={syncOpen}

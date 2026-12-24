@@ -734,6 +734,227 @@ async fn ensure_indexes(db: &Database) {
         ],
     )
     .await;
+
+    // mails (Admin & Global Broadcast Inbox — 1 doc per broadcast!)
+    create_indexes_resilient(
+        db,
+        "mails",
+        vec![
+            IndexModel::builder()
+                .keys(doc! { "id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "scope": 1, "created_at_ms": -1 })
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "target_user_ids": 1, "created_at_ms": -1 })
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "classroom_id": 1, "created_at_ms": -1 })
+                .build(),
+        ],
+    )
+    .await;
+
+    // user_mail_claims (per-user read/claim/delete state)
+    create_indexes_resilient(
+        db,
+        "user_mail_claims",
+        vec![
+            IndexModel::builder()
+                .keys(doc! { "id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "user_id": 1, "mail_id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+        ],
+    )
+    .await;
+
+    // giftcodes & giftcode_redemptions
+    create_indexes_resilient(
+        db,
+        "giftcodes",
+        vec![
+            IndexModel::builder()
+                .keys(doc! { "id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "code": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "is_active": 1, "expires_at_ms": 1 })
+                .build(),
+        ],
+    )
+    .await;
+
+    create_indexes_resilient(
+        db,
+        "giftcode_redemptions",
+        vec![
+            IndexModel::builder()
+                .keys(doc! { "id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "giftcode_id": 1, "user_id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "giftcode_id": 1, "redeemed_at_ms": -1 })
+                .build(),
+        ],
+    )
+    .await;
+
+    // admin_audit_logs (persistent admin mutation trail)
+    create_indexes_resilient(
+        db,
+        "admin_audit_logs",
+        vec![
+            IndexModel::builder()
+                .keys(doc! { "id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "created_at_ms": -1 })
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "action": 1, "created_at_ms": -1 })
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "target_id": 1, "created_at_ms": -1 })
+                .build(),
+        ],
+    )
+    .await;
+
+    // mlc_transactions (ACID idempotent wallet mutation journal)
+    create_indexes_resilient(
+        db,
+        "mlc_transactions",
+        vec![
+            IndexModel::builder()
+                .keys(doc! { "id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "idempotency_key": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "user_id": 1, "created_at_ms": -1 })
+                .build(),
+        ],
+    )
+    .await;
+
+    // user_quests (Daily/Weekly Quest Engine)
+    create_indexes_resilient(
+        db,
+        "user_quests",
+        vec![
+            IndexModel::builder()
+                .keys(doc! { "id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "user_id": 1, "period_key": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+        ],
+    )
+    .await;
+
+    // chat_channels, chat_messages, chat_mutes, chat_reports
+    create_indexes_resilient(
+        db,
+        "chat_channels",
+        vec![
+            IndexModel::builder()
+                .keys(doc! { "id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "kind": 1, "last_message_at_ms": -1 })
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "member_ids": 1 })
+                .build(),
+        ],
+    )
+    .await;
+
+    create_indexes_resilient(
+        db,
+        "chat_messages",
+        vec![
+            IndexModel::builder()
+                .keys(doc! { "id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "channel_id": 1, "created_at_ms": -1 })
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "sender_id": 1, "created_at_ms": -1 })
+                .build(),
+        ],
+    )
+    .await;
+
+    create_indexes_resilient(
+        db,
+        "chat_mutes",
+        vec![
+            IndexModel::builder()
+                .keys(doc! { "id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "user_id": 1, "muted_until_ms": -1 })
+                .build(),
+        ],
+    )
+    .await;
+
+    create_indexes_resilient(
+        db,
+        "chat_reports",
+        vec![
+            IndexModel::builder()
+                .keys(doc! { "id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "message_id": 1 })
+                .build(),
+        ],
+    )
+    .await;
+
+    // lab_progress (2D/3D Interactive Lab completion & micro-quiz rewards)
+    create_indexes_resilient(
+        db,
+        "lab_progress",
+        vec![
+            IndexModel::builder()
+                .keys(doc! { "id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "user_id": 1, "lab_slug": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+        ],
+    )
+    .await;
 }
 
 /// Bootstraps an initial Super Admin ONLY when both `ADMIN_INIT_USERNAME` and `ADMIN_INIT_PASSWORD`
@@ -794,6 +1015,8 @@ async fn bootstrap_admin_if_configured(db: &Database, config: &AppConfig) -> App
         education_level: "TU_HOC".to_string(),
         grade_level: String::new(),
         school_name: Some("Đội ngũ DNT".to_string()),
+        muted_until_ms: None,
+        dashboard_layout: Vec::new(),
         token_version: 0,
         created_at: now.clone(),
         updated_at: now,

@@ -1,13 +1,142 @@
+use crate::error::{AppError, AppResult};
 use crate::models::{
     AnswerEntry, AttemptSnapshot, CognitiveLevel, EssayGradingResult, ExamSection, GradedBy,
-    GradingStatus, QuestionSnapshot, QuestionType, ScoringRule, SectionScoreSummary,
-    SubmissionDetail,
+    GradingStatus, Question, QuestionSnapshot, QuestionType, ScoringRule, SectionScoreSummary,
+    SectionScoringConfig, SectionScoringMode, SubmissionDetail,
 };
+use rust_decimal::prelude::ToPrimitive;
+use rust_decimal::Decimal;
 use std::collections::HashMap;
 
 /// Exact conversion from integer centi-points to 2-decimal f64 without IEEE-754 drift.
 pub fn centi_to_points(centi: i64) -> f64 {
-    (centi as f64) / 100.0
+    Decimal::new(centi, 2).to_f64().unwrap_or(0.0)
+}
+
+/// Exact conversion from integer milli-points (1000 = 1.000 pt) to `rust_decimal::Decimal`.
+#[allow(dead_code)]
+pub fn milli_to_decimal(milli: i64) -> Decimal {
+    Decimal::new(milli, 3)
+}
+
+/// Exact Part II True/False progressive scoring in millipoints using `rust_decimal` (zero float drift).
+#[allow(dead_code)]
+pub fn score_true_false_group_milli(
+    correct_sub_count: usize,
+    tf_tiers_milli: &[i64; 5],
+    max_points_milli: i64,
+) -> i64 {
+    if max_points_milli <= 0 {
+        return 0;
+    }
+    let idx = correct_sub_count.min(4);
+    let tier = tf_tiers_milli[idx].max(0);
+    let tier_max = tf_tiers_milli[4].max(1);
+    if max_points_milli == tier_max {
+        return tier;
+    }
+    let scaled = (Decimal::from(tier) * Decimal::from(max_points_milli) / Decimal::from(tier_max))
+        .round_dp(0);
+    scaled.to_i64().unwrap_or(0).clamp(0, max_points_milli)
+}
+
+/// Applies Section-Based Scoring (`PerSectionTotal` or `PerQuestionByPart`) onto `questions`
+/// using exact `rust_decimal` + Hamilton largest-remainder in millipoints (`1000 = 1.000 pt`),
+/// storing exact centi-points (`points_centi`) and Part II `ScoringRule` on each question.
+/// Returns total exam score in millipoints.
+pub fn apply_section_scoring(
+    questions: &mut [Question],
+    cfg: &SectionScoringConfig,
+) -> AppResult<i64> {
+    // Validate monotonic non-negative Part II tiers
+    for w in cfg.tf_tiers_milli.windows(2) {
+        if w[0] < 0 || w[1] < w[0] {
+            return Err(AppError::validation(
+                "INVALID_TF_TIERS",
+                "Thang điểm Phần II Đúng/Sai phải không âm và tăng dần từ 0 đến 4 ý đúng.",
+            ));
+        }
+    }
+
+    let part_ii_rule = ScoringRule {
+        true_false_points_centi: [
+            (Decimal::new(cfg.tf_tiers_milli[0], 1).round_dp(0)).to_i64().unwrap_or(0),
+            (Decimal::new(cfg.tf_tiers_milli[1], 1).round_dp(0)).to_i64().unwrap_or(0),
+            (Decimal::new(cfg.tf_tiers_milli[2], 1).round_dp(0)).to_i64().unwrap_or(0),
+            (Decimal::new(cfg.tf_tiers_milli[3], 1).round_dp(0)).to_i64().unwrap_or(0),
+            (Decimal::new(cfg.tf_tiers_milli[4], 1).round_dp(0)).to_i64().unwrap_or(0),
+        ],
+    };
+
+    let mut by_sec: HashMap<ExamSection, Vec<usize>> = HashMap::new();
+    for (i, q) in questions.iter().enumerate() {
+        by_sec.entry(q.effective_section()).or_default().push(i);
+    }
+
+    let mut total_milli = 0_i64;
+    for (sec, indices) in by_sec {
+        let count = indices.len() as i64;
+        if count == 0 {
+            continue;
+        }
+        match cfg.mode {
+            SectionScoringMode::PerSectionTotal => {
+                if let Some(&sec_total_milli) = cfg.section_totals_milli.get(&sec) {
+                    if sec_total_milli < 0 {
+                        return Err(AppError::validation(
+                            "INVALID_SECTION_SCORE",
+                            "Tổng điểm từng phần không được âm.",
+                        ));
+                    }
+                    let sec_total_centi = Decimal::new(sec_total_milli, 1)
+                        .round_dp(0)
+                        .to_i64()
+                        .unwrap_or(0);
+                    let base = sec_total_centi / count;
+                    let rem = (sec_total_centi % count).max(0) as usize;
+                    for (pos, &qi) in indices.iter().enumerate() {
+                        let extra = if pos < rem { 1 } else { 0 };
+                        questions[qi].points_centi = Some(base + extra);
+                        if sec == ExamSection::PartIi {
+                            questions[qi].scoring_rule = Some(part_ii_rule.clone());
+                        }
+                    }
+                    total_milli += sec_total_milli;
+                } else {
+                    for &qi in &indices {
+                        total_milli += questions[qi].effective_points_centi() * 10;
+                    }
+                }
+            }
+            SectionScoringMode::PerQuestionByPart => {
+                if let Some(&per_q_milli) = cfg.per_question_milli.get(&sec) {
+                    if per_q_milli < 0 {
+                        return Err(AppError::validation(
+                            "INVALID_SECTION_SCORE",
+                            "Điểm mỗi câu theo phần không được âm.",
+                        ));
+                    }
+                    let per_q_centi = Decimal::new(per_q_milli, 1)
+                        .round_dp(0)
+                        .to_i64()
+                        .unwrap_or(0);
+                    for &qi in &indices {
+                        questions[qi].points_centi = Some(per_q_centi);
+                        if sec == ExamSection::PartIi {
+                            questions[qi].scoring_rule = Some(part_ii_rule.clone());
+                        }
+                    }
+                    total_milli += per_q_milli * count;
+                } else {
+                    for &qi in &indices {
+                        total_milli += questions[qi].effective_points_centi() * 10;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(total_milli)
 }
 
 /// Converts f64 score to integer centi-points using exact half-up rounding.
@@ -58,18 +187,16 @@ pub fn score_true_false_group(
 pub fn validate_a50_short_answer(raw: &str) -> Result<String, String> {
     let normalized = raw
         .trim()
-        .replace('\u{00a0}', "")
-        .replace(' ', "")
-        .replace('−', "-")
-        .replace('–', "-")
+        .replace(['\u{00a0}', ' '], "")
+        .replace(['−', '–'], "-")
         .replace('.', ",");
 
     if normalized.is_empty() {
-        return Err("Đáp án trả lời ngắn chuẩn A50 không được để trống.".to_string());
+        return Err("Đáp án trả lời ngắn không được để trống.".to_string());
     }
     if normalized.chars().count() > 4 {
         return Err(format!(
-            "Đáp án '{}' vượt quá 4 ký tự theo chuẩn phiếu A50 Bộ GD&ĐT (tối đa 4 ô: số 0-9, dấu '-' ở đầu và tối đa 1 dấu ',').",
+            "Đáp án '{}' vượt quá 4 ký tự theo quy định trả lời ngắn (tối đa 4 ô: số 0-9, dấu '-' ở đầu và tối đa 1 dấu ',').",
             raw.trim()
         ));
     }
@@ -84,7 +211,7 @@ pub fn validate_a50_short_answer(raw: &str) -> Result<String, String> {
             '-' => {
                 if idx != 0 {
                     return Err(format!(
-                        "Dấu '-' trong đáp án '{}' chỉ được phép đứng ở vị trí đầu tiên (chuẩn A50).",
+                        "Dấu '-' trong đáp án '{}' chỉ được phép đứng ở vị trí đầu tiên (đúng định dạng trả lời ngắn).",
                         raw.trim()
                     ));
                 }
@@ -112,7 +239,7 @@ pub fn validate_a50_short_answer(raw: &str) -> Result<String, String> {
             }
             _ => {
                 return Err(format!(
-                    "Đáp án '{}' chứa ký tự '{}' không hợp lệ theo chuẩn A50 (chỉ cho phép 0-9, '-' ở đầu và ',').",
+                    "Đáp án '{}' chứa ký tự '{}' không hợp lệ theo định dạng trả lời ngắn (chỉ cho phép 0-9, '-' ở đầu và ',').",
                     raw.trim(),
                     ch
                 ));
@@ -136,8 +263,7 @@ pub fn normalize_short_answer(raw: &str) -> String {
     let trimmed = raw
         .trim()
         .replace('\u{00a0}', " ")
-        .replace('−', "-") // Unicode minus sign -> ASCII hyphen
-        .replace('–', "-");
+        .replace(['−', '–'], "-");
     let collapsed = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty() {
         return String::new();
@@ -751,6 +877,7 @@ mod tests {
             review_policy: ReviewPolicy::ImmediateFull,
             available_to_ms: None,
             scoring_rule: rule.clone(),
+            section_scoring: None,
             section_order: Vec::new(),
             hide_group_titles: false,
             restart_numbering_per_part: false,

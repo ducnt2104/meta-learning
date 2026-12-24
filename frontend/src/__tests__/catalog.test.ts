@@ -1,36 +1,57 @@
 import { describe, expect, it } from 'vitest';
 import {
+  ALL_CATALOG_ITEMS,
+  ALL_FREE_STARTER_ITEM_IDS,
   ALL_SHOP_ITEMS,
+  ALL_V3_EXTENSION_ITEMS,
+  ANIMATED_THEMES_CATALOG,
   AVATARS_CATALOG,
   AVATAR_FRAMES_CATALOG,
   BACKGROUNDS_CATALOG,
   BADGES_CATALOG,
+  BANNERS_CATALOG,
+  BGM_PACKS_CATALOG,
   CATALOG_BY_CATEGORY,
   CATALOG_STATS,
   CATEGORY_META,
+  CHAT_BUBBLES_CATALOG,
   CLICK_EFFECTS_CATALOG,
   CURSOR_TRAILS_CATALOG,
   DEFAULT_EQUIPPED_IDS,
   FREE_STARTER_ITEM_IDS,
+  PETS_CATALOG,
   RARITY_META,
   SHOP_CATEGORY_LIST,
   SHOP_ITEM_MAP,
   SOUND_PACKS_CATALOG,
+  STICKERS_CATALOG,
   TASK_EFFECTS_CATALOG,
   TITLES_CATALOG,
   UI_EFFECTS_CATALOG,
+  V3_CATALOG_BY_CATEGORY,
+  V3_CATEGORY_META,
+  V3_FREE_STARTER_ITEM_IDS,
+  V3_SHOP_CATEGORY_LIST,
+  getAnimatedThemeById,
+  getAnyCatalogItemById,
   getAvatarById,
   getAvatarFrameById,
   getBackgroundById,
   getBadgeById,
+  getBannerById,
+  getBgmPackById,
   getCategoryItems,
+  getChatBubbleById,
   getClickEffectById,
   getCursorTrailById,
+  getPetById,
   getShopItemById,
   getSoundPackById,
+  getStickerPackById,
   getTaskEffectById,
   getTitleById,
   getUiEffectById,
+  resolvePetEvolutionStage,
 } from '@/catalog';
 import type { Rarity, ShopCategoryId } from '@/catalog/types';
 import {
@@ -379,5 +400,65 @@ describe('20-Theme System & Canonical Resolution', () => {
     expect(normalizedFestive.themePack).toBe('xmas');
     expect(normalizedFestive.borderRadius).toBe('pill');
     expect(normalizedFestive.reduceMotion).toBe(true);
+  });
+});
+
+describe('Shop v3.0 Extension Catalogs (Banners, Chat Bubbles, Stickers, Pets, BGM, Animated Themes)', () => {
+  it('registers all 6 v3.0 categories with globally unique IDs, free starters, and valid pricing', () => {
+    expect(V3_SHOP_CATEGORY_LIST).toHaveLength(6);
+    expect(Object.keys(V3_CATEGORY_META).sort()).toEqual([
+      'animated_themes',
+      'banners',
+      'bgm_packs',
+      'chat_bubbles',
+      'pets',
+      'stickers',
+    ]);
+    expect(ALL_V3_EXTENSION_ITEMS.length).toBe(
+      BANNERS_CATALOG.length +
+        CHAT_BUBBLES_CATALOG.length +
+        STICKERS_CATALOG.length +
+        PETS_CATALOG.length +
+        BGM_PACKS_CATALOG.length +
+        ANIMATED_THEMES_CATALOG.length,
+    );
+    expect(ALL_V3_EXTENSION_ITEMS.length).toBe(62);
+    expect(ALL_CATALOG_ITEMS.length).toBe(520 + 62);
+    expect(V3_FREE_STARTER_ITEM_IDS.length).toBe(12);
+    expect(ALL_FREE_STARTER_ITEM_IDS.length).toBe(FREE_STARTER_ITEM_IDS.length + 12);
+
+    const globalIds = new Set<string>();
+    for (const item of ALL_CATALOG_ITEMS) {
+      expect(globalIds.has(item.id)).toBe(false);
+      globalIds.add(item.id);
+      expect(getAnyCatalogItemById(item.id)).toBe(item);
+    }
+
+    for (const cat of Object.keys(V3_CATALOG_BY_CATEGORY) as Array<keyof typeof V3_CATALOG_BY_CATEGORY>) {
+      const items = V3_CATALOG_BY_CATEGORY[cat];
+      expect(items.length).toBeGreaterThanOrEqual(6);
+      expect(items.some((i) => i.price === 0)).toBe(true);
+      for (const item of items) {
+        expect(item.name.trim().length).toBeGreaterThanOrEqual(3);
+        expect(STUB_NAME_PATTERN.test(item.name)).toBe(false);
+        expect(Number.isInteger(item.price) && item.price >= 0).toBe(true);
+        expect(ALL_RARITIES).toContain(item.rarity);
+      }
+    }
+  });
+
+  it('validates typed getters and Study Pet 4-stage evolution resolution', () => {
+    expect(getBannerById('banner_binh_minh_hoc_thuat')?.price).toBe(0);
+    expect(getChatBubbleById('bubble_tinh_gian_xanh')?.price).toBe(0);
+    expect(getStickerPackById('sticker_hoc_tap_co_ban')?.config.stickers.length).toBe(6);
+    expect(getBgmPackById('bgm_lofi_hoc_tap')?.config.mode).toBe('lofi');
+    expect(getAnimatedThemeById('anim_theme_sao_dem_tinh_lang')?.price).toBe(0);
+
+    const starterPet = getPetById('pet_cu_tri_thuc');
+    expect(starterPet).toBeDefined();
+    expect(resolvePetEvolutionStage(0, starterPet!).stage).toBe(1);
+    expect(resolvePetEvolutionStage(150, starterPet!).stage).toBe(2);
+    expect(resolvePetEvolutionStage(500, starterPet!).stage).toBe(3);
+    expect(resolvePetEvolutionStage(1200, starterPet!).stage).toBe(4);
   });
 });

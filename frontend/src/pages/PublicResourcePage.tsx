@@ -219,7 +219,7 @@ export function PublicResourcePage({ kind: explicitKind }: PublicResourcePagePro
                 : qt === 'TRUE_FALSE_GROUP'
                 ? 'Phần II (Đúng/Sai)'
                 : qt === 'SHORT_ANSWER'
-                ? 'Phần III (Trả lời ngắn A50)'
+                ? 'Phần III (Trả lời ngắn)'
                 : 'Phần IV (Tự luận)'}
             </span>
             {q.cognitive_level && (
@@ -284,7 +284,7 @@ export function PublicResourcePage({ kind: explicitKind }: PublicResourcePagePro
 
         {qt === 'SHORT_ANSWER' && Array.isArray(q.accepted_answers) && q.accepted_answers.length > 0 && (
           <A50ShortAnswerInput
-            label="Đáp án chuẩn A50"
+            label="Đáp án đúng"
             value={q.accepted_answers[0] || ''}
             unit={q.unit}
             preview

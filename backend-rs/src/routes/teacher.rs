@@ -390,7 +390,7 @@ pub async fn join_class(
         .await?;
         crate::routes::classroom::push_notifications(
             &db,
-            &[existing.teacher_id.clone()],
+            std::slice::from_ref(&existing.teacher_id),
             crate::models::NotificationKind::ClassJoinRequest,
             &format!("Yêu cầu tham gia lớp {}", existing.name),
             &format!("{} đã gửi yêu cầu tham gia lớp bằng mã {}.", auth.user.full_name, existing.join_code),
@@ -1031,6 +1031,8 @@ pub async fn create_class_student(
         education_level: String::new(),
         grade_level: String::new(),
         school_name: None,
+        muted_until_ms: None,
+        dashboard_layout: Vec::new(),
         token_version: 0,
         created_at: now.clone(),
         updated_at: now.clone(),
@@ -1146,6 +1148,8 @@ pub async fn bulk_create_class_students(
             education_level: String::new(),
             grade_level: String::new(),
             school_name: None,
+            muted_until_ms: None,
+            dashboard_layout: Vec::new(),
             token_version: 0,
             created_at: now.clone(),
             updated_at: now.clone(),

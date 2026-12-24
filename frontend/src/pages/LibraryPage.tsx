@@ -2,6 +2,7 @@ import React, { Suspense, useCallback, useEffect, useMemo, useState } from 'reac
 import { Link, useSearchParams } from 'react-router-dom';
 import {
   Atom,
+  Award,
   BookOpen,
   BookOpenCheck,
   Box,
@@ -16,8 +17,10 @@ import {
   FlaskConical,
   HardDriveDownload,
   LineChart,
+  Play,
   Plus,
   Printer,
+  RotateCcw,
   Search,
   Sparkles,
   TerminalSquare,
@@ -31,6 +34,7 @@ import { MarkdownRichBlock } from '@/components/MarkdownRichBlock';
 import { InteractiveMindmap } from '@/components/InteractiveMindmap';
 import { SkeletonCardGrid } from '@/components/Skeleton';
 import { EmptyState } from '@/components/EmptyState';
+import { LabWorkspaceShell } from '@/components/labs/LabWorkspaceShell';
 import { useAuth } from '@/contexts/AuthContext';
 import { useToast } from '@/contexts/ToastContext';
 import { api, ApiError, getLibraryV2 } from '@/lib/api';
@@ -42,6 +46,28 @@ import {
   saveCachedLibraryItem,
 } from '@/lib/indexedDb';
 import { normalizeVnKeywords } from '@/lib/wasm';
+import {
+  getSubjectCountsFromManifest,
+  loadLabById,
+  loadLabsManifest,
+} from '@/labs-catalog/manifest';
+import {
+  getAllCompletedLabIds,
+  getSavedLabIds,
+  localFuzzyFilterLabs,
+} from '@/labs-catalog/offlineStore';
+import {
+  getLabSubjectMeta,
+  LAB_DIFFICULTY_LABELS,
+  LAB_ENGINE_LABELS,
+  LAB_SUBJECTS,
+  type LabCatalogItem,
+  type LabDifficulty,
+  type LabEngineType,
+  type LabManifestEntry,
+  type LabSubjectId,
+} from '@/labs-catalog/types';
+import { queryLabsWasmSearchIndex } from '@/labs-catalog/wasmBridge';
 import type {
   EducationLevel,
   LibraryAssetType,
@@ -58,6 +84,7 @@ const LazyChemLab = React.lazy(() => import('@/components/labs/ChemistryPeriodic
 const LazyHistoryLab = React.lazy(() => import('@/components/labs/HistoryTimelineLab'));
 
 type StudioKey = '3d' | 'math' | 'physics' | 'chem' | 'algo' | 'history' | null;
+type LibraryViewMode = 'interactive_labs' | 'community' | 'sandbox_studios';
 
 const SUBJECT_OPTIONS = [
   'Tất cả',
@@ -71,6 +98,42 @@ const SUBJECT_OPTIONS = [
   'Ngữ văn',
   'Tiếng Anh',
 ];
+
+const SUBJECT_QUERY_ALIAS: Record<string, LabSubjectId> = {
+  toan: 'toan',
+  'toan hoc': 'toan',
+  'toán': 'toan',
+  'toán học': 'toan',
+  vat_li: 'vat_li',
+  'vat li': 'vat_li',
+  'vat ly': 'vat_li',
+  'vật lí': 'vat_li',
+  'vật lý': 'vat_li',
+  hoa_hoc: 'hoa_hoc',
+  'hoa hoc': 'hoa_hoc',
+  'hóa học': 'hoa_hoc',
+  'hóa': 'hoa_hoc',
+  sinh_hoc: 'sinh_hoc',
+  'sinh hoc': 'sinh_hoc',
+  'sinh học': 'sinh_hoc',
+  tin_hoc: 'tin_hoc',
+  'tin hoc': 'tin_hoc',
+  'tin học': 'tin_hoc',
+  lich_su: 'lich_su',
+  'lich su': 'lich_su',
+  'lịch sử': 'lich_su',
+  dia_li: 'dia_li',
+  'dia li': 'dia_li',
+  'dia ly': 'dia_li',
+  'địa lí': 'dia_li',
+  'địa lý': 'dia_li',
+  ngu_van: 'ngu_van',
+  'ngu van': 'ngu_van',
+  'ngữ văn': 'ngu_van',
+  tieng_anh: 'tieng_anh',
+  'tieng anh': 'tieng_anh',
+  'tiếng anh': 'tieng_anh',
+};
 
 const CONTENT_TYPE_OPTIONS: Array<{ id: string; label: string }> = [
   { id: '', label: 'Tất cả học liệu' },
@@ -117,7 +180,7 @@ const STUDIOS: Array<{
     key: 'chem',
     badge: '2D',
     title: 'Hóa học & Sơ đồ tư duy',
-    desc: 'Bảng tuần hoàn đủ 118 nguyên tố, Sơ đồ cây & Bảng nháp',
+    desc: 'Bảng tuần hoàn nguyên tố, Sơ đồ cây & Bảng nháp',
     icon: FlaskConical,
     tone: 'text-amber-600 dark:text-amber-400',
   },
@@ -148,17 +211,206 @@ function StudioSkeleton() {
   );
 }
 
+const LABS_PER_PAGE = 18;
+
 export function LibraryPage() {
   const { user } = useAuth();
   const toast = useToast();
   const [searchParams, setSearchParams] = useSearchParams();
   const canModerate = user?.role === 'TEACHER' || user?.role === 'ADMIN';
 
+  // Top Library Mode Switch
+  const [viewMode, setViewMode] = useState<LibraryViewMode>(() => {
+    const tab = new URLSearchParams(window.location.search).get('tab');
+    const studio = new URLSearchParams(window.location.search).get('studio');
+    if (tab === 'community') return 'community';
+    if (studio) return 'sandbox_studios';
+    return 'interactive_labs';
+  });
+
+  // ================================================================
+  // 1. Parametric 2D/3D Interactive Labs Catalog (>=450 items / 9 subjects)
+  // ================================================================
+  const [manifest, setManifest] = useState<LabManifestEntry[]>([]);
+  const [loadingManifest, setLoadingManifest] = useState(true);
+  const [labSubject, setLabSubject] = useState<LabSubjectId | 'all'>(() => {
+    const raw = new URLSearchParams(window.location.search).get('subject')?.trim().toLowerCase() || '';
+    return SUBJECT_QUERY_ALIAS[raw] ?? 'all';
+  });
+  const [labGrade, setLabGrade] = useState<number | 'all'>('all');
+  const [labEngine, setLabEngine] = useState<LabEngineType | 'all'>('all');
+  const [labDifficulty, setLabDifficulty] = useState<LabDifficulty | 'all'>('all');
+  const [labQuery, setLabQuery] = useState<string>(() => new URLSearchParams(window.location.search).get('q') || '');
+  const [labOfflineOnly, setLabOfflineOnly] = useState(false);
+  const [labPage, setLabPage] = useState(1);
+  const [savedLabIds, setSavedLabIds] = useState<Set<string>>(new Set());
+  const [completedLabIds, setCompletedLabIds] = useState<Set<string>>(new Set());
+  const [activeLabItem, setActiveLabItem] = useState<LabCatalogItem | null>(null);
+  const [loadingLabItem, setLoadingLabItem] = useState(false);
+  const [searchElapsedMs, setSearchElapsedMs] = useState<number | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    setLoadingManifest(true);
+    Promise.all([loadLabsManifest(), getSavedLabIds(), getAllCompletedLabIds()])
+      .then(([entries, saved, completed]) => {
+        if (!alive) return;
+        setManifest(entries);
+        setSavedLabIds(saved);
+        setCompletedLabIds(completed);
+      })
+      .finally(() => {
+        if (alive) setLoadingManifest(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  // Open specific lab from URL (?lab=...) or sync subject/q params
+  useEffect(() => {
+    const labId = searchParams.get('lab');
+    const subjParam = searchParams.get('subject')?.trim().toLowerCase() || '';
+    const qParam = searchParams.get('q');
+    if (subjParam && SUBJECT_QUERY_ALIAS[subjParam]) {
+      setLabSubject(SUBJECT_QUERY_ALIAS[subjParam]);
+    }
+    if (qParam !== null && qParam !== labQuery) {
+      setLabQuery(qParam);
+    }
+    if (labId) {
+      setViewMode('interactive_labs');
+      setLoadingLabItem(true);
+      void loadLabById(labId, SUBJECT_QUERY_ALIAS[subjParam]).then((found) => {
+        setLoadingLabItem(false);
+        if (found) setActiveLabItem(found);
+      });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchParams]);
+
+  const subjectCounts = useMemo(() => getSubjectCountsFromManifest(manifest), [manifest]);
+  const manifestById = useMemo(() => new Map(manifest.map((e) => [e.id, e])), [manifest]);
+
+  const availableEnginesForSubject = useMemo<LabEngineType[]>(() => {
+    if (labSubject === 'all') {
+      return Object.keys(LAB_ENGINE_LABELS) as LabEngineType[];
+    }
+    return getLabSubjectMeta(labSubject).engines;
+  }, [labSubject]);
+
+  // Reset engine filter if switching to a subject that doesn't use that engine
+  useEffect(() => {
+    if (labEngine !== 'all' && !availableEnginesForSubject.includes(labEngine)) {
+      setLabEngine('all');
+    }
+  }, [labEngine, availableEnginesForSubject]);
+
+  useEffect(() => {
+    setLabPage(1);
+  }, [labSubject, labGrade, labEngine, labDifficulty, labQuery, labOfflineOnly]);
+
+  const filteredLabs = useMemo<LabManifestEntry[]>(() => {
+    if (manifest.length === 0) return [];
+    const t0 = typeof performance !== 'undefined' ? performance.now() : 0;
+
+    // Fast path: <10ms Rust WASM inverted fuzzy search when query is non-empty
+    if (labQuery.trim().length > 0 && !labOfflineOnly) {
+      const wasmHit = queryLabsWasmSearchIndex(
+        labQuery.trim(),
+        {
+          subject: labSubject === 'all' ? undefined : labSubject,
+          grade: labGrade === 'all' ? undefined : String(labGrade),
+          engine_type: labEngine === 'all' ? undefined : labEngine,
+          difficulty: labDifficulty === 'all' ? undefined : labDifficulty,
+        },
+        600,
+      );
+      if (wasmHit) {
+        const mapped = wasmHit.ids
+          .map((id) => manifestById.get(id))
+          .filter((x): x is LabManifestEntry => Boolean(x));
+        if (mapped.length > 0 || labQuery.trim().length >= 2) {
+          setSearchElapsedMs(Number((wasmHit.elapsedUs / 1000).toFixed(2)));
+          return mapped;
+        }
+      }
+    }
+
+    const out = localFuzzyFilterLabs(manifest, labQuery, {
+      subject: labSubject,
+      grade: labGrade,
+      engine_type: labEngine,
+      difficulty: labDifficulty,
+      offlineOnly: labOfflineOnly,
+      savedIds: savedLabIds,
+    });
+    if (typeof performance !== 'undefined') {
+      setSearchElapsedMs(Number((performance.now() - t0).toFixed(2)));
+    }
+    return out;
+  }, [
+    manifest,
+    manifestById,
+    labQuery,
+    labSubject,
+    labGrade,
+    labEngine,
+    labDifficulty,
+    labOfflineOnly,
+    savedLabIds,
+  ]);
+
+  const labTotalPages = Math.max(1, Math.ceil(filteredLabs.length / LABS_PER_PAGE));
+  const pagedLabs = useMemo(() => {
+    const start = (labPage - 1) * LABS_PER_PAGE;
+    return filteredLabs.slice(start, start + LABS_PER_PAGE);
+  }, [filteredLabs, labPage]);
+
+  const openInteractiveLab = useCallback(
+    async (entry: LabManifestEntry) => {
+      setLoadingLabItem(true);
+      const loaded = await loadLabById(entry.id, entry.subject);
+      setLoadingLabItem(false);
+      if (loaded) {
+        setActiveLabItem(loaded);
+        setSearchParams(
+          (prev) => {
+            const next = new URLSearchParams(prev);
+            next.set('lab', loaded.id);
+            next.set('subject', loaded.subject);
+            return next;
+          },
+          { replace: true },
+        );
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      } else {
+        toast.error('Không thể mở mô phỏng lúc này.');
+      }
+    },
+    [setSearchParams, toast],
+  );
+
+  const closeInteractiveLab = useCallback(() => {
+    setActiveLabItem(null);
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.delete('lab');
+        return next;
+      },
+      { replace: true },
+    );
+  }, [setSearchParams]);
+
+  // ================================================================
+  // 2. Community Library (MongoDB /api/library) & Sandbox Studios
+  // ================================================================
   const [items, setItems] = useState<LibraryManifestItem[]>([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
   const limit = 12;
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [offlineIds, setOfflineIds] = useState<Set<string>>(new Set());
 
@@ -170,7 +422,6 @@ export function LibraryPage() {
     return '3d';
   });
 
-  // Deep Taxonomy Filters
   const [educationLevel, setEducationLevel] = useState<string>('');
   const [gradeLevel, setGradeLevel] = useState<string>('');
   const [subject, setSubject] = useState<string>('Tất cả');
@@ -180,15 +431,10 @@ export function LibraryPage() {
   const [onlyVerified, setOnlyVerified] = useState(false);
   const [includeHidden, setIncludeHidden] = useState(false);
 
-  // Viewer modal
   const [activeAsset, setActiveAsset] = useState<LibraryItem | null>(null);
   const [loadingAsset, setLoadingAsset] = useState(false);
-
-  // Flag modal
   const [flagTarget, setFlagTarget] = useState<LibraryManifestItem | null>(null);
   const [flagReason, setFlagReason] = useState('');
-
-  // Create / Edit modal (Teacher/Admin)
   const [showEditor, setShowEditor] = useState(false);
   const [editingItem, setEditingItem] = useState<LibraryItem | null>(null);
   const [editorPreview, setEditorPreview] = useState(false);
@@ -210,6 +456,7 @@ export function LibraryPage() {
   }, []);
 
   const loadLibrary = useCallback(async () => {
+    if (viewMode !== 'community') return;
     setLoading(true);
     setLoadError(null);
     try {
@@ -223,7 +470,11 @@ export function LibraryPage() {
         page,
         limit,
       });
-      const list = Array.isArray(res?.items) ? res.items : Array.isArray(res) ? (res as unknown as LibraryManifestItem[]) : [];
+      const list = Array.isArray(res?.items)
+        ? res.items
+        : Array.isArray(res)
+        ? (res as unknown as LibraryManifestItem[])
+        : [];
       const filteredList = list.filter((m) => {
         if (onlyVerified && !m.is_verified) return false;
         if (!includeHidden && m.is_hidden) return false;
@@ -238,24 +489,24 @@ export function LibraryPage() {
     } finally {
       setLoading(false);
     }
-  }, [educationLevel, gradeLevel, subject, chapter, contentType, query, page, limit, onlyVerified, includeHidden]);
+  }, [viewMode, educationLevel, gradeLevel, subject, chapter, contentType, query, page, limit, onlyVerified, includeHidden]);
 
   useEffect(() => {
+    if (viewMode !== 'community') return;
     const t = window.setTimeout(() => {
-      loadLibrary();
+      void loadLibrary();
     }, 180);
     return () => window.clearTimeout(t);
-  }, [loadLibrary]);
+  }, [viewMode, loadLibrary]);
 
   useEffect(() => {
-    refreshOfflineIds();
+    void refreshOfflineIds();
   }, [refreshOfflineIds]);
 
   useEffect(() => {
     setPage(1);
   }, [educationLevel, gradeLevel, subject, chapter, contentType, query, onlyVerified, includeHidden]);
 
-  // Escape closes modals
   useEffect(() => {
     if (!activeAsset && !loadingAsset && !flagTarget && !showEditor) return;
     const onKey = (e: KeyboardEvent) => {
@@ -272,14 +523,6 @@ export function LibraryPage() {
     return () => window.removeEventListener('keydown', onKey);
   }, [activeAsset, loadingAsset, flagTarget, showEditor]);
 
-  useEffect(() => {
-    const printingLessonModal = Boolean(activeAsset && activeAsset.asset_type === 'LESSON');
-    document.documentElement.classList.toggle('print-modal-active', printingLessonModal);
-    return () => {
-      document.documentElement.classList.remove('print-modal-active');
-    };
-  }, [activeAsset]);
-
   const openAsset = useCallback(
     async (idOrSlug: string) => {
       setLoadingAsset(true);
@@ -289,21 +532,22 @@ export function LibraryPage() {
         setLoadingAsset(false);
       }
       try {
-        const res = await api.get<LibraryItem & { item?: LibraryItem }>(`/api/library/${encodeURIComponent(idOrSlug)}`, {
-          skipAuth: !canModerate,
-        });
+        const res = await api.get<LibraryItem & { item?: LibraryItem }>(
+          `/api/library/${encodeURIComponent(idOrSlug)}`,
+          { skipAuth: !canModerate },
+        );
         const full = res.item || res;
         if (full && (full.html_content || full.lab_html_code || full.content_markdown || full.mindmap_tree)) {
           setActiveAsset(full);
           if (!full.is_hidden) {
             await saveCachedLibraryItem(full);
-            refreshOfflineIds();
+            void refreshOfflineIds();
           }
         }
       } catch (err) {
         if (err instanceof ApiError && err.status === 404) {
           await deleteCachedLibraryItem(idOrSlug);
-          refreshOfflineIds();
+          void refreshOfflineIds();
           setActiveAsset(null);
           toast.error('Học liệu đã bị ẩn hoặc xóa khỏi Thư viện.');
         } else if (!cached) {
@@ -313,7 +557,7 @@ export function LibraryPage() {
         setLoadingAsset(false);
       }
     },
-    [toast, refreshOfflineIds, canModerate]
+    [toast, refreshOfflineIds, canModerate],
   );
 
   useEffect(() => {
@@ -321,9 +565,11 @@ export function LibraryPage() {
     const studio = searchParams.get('studio');
     if (studio === '3d' || studio === 'algo' || studio === 'math' || studio === 'physics' || studio === 'chem' || studio === 'history') {
       setActiveStudio(studio);
+      setViewMode('sandbox_studios');
     }
     if (slug) {
-      openAsset(slug);
+      setViewMode('community');
+      void openAsset(slug);
       searchParams.delete('open');
       setSearchParams(searchParams, { replace: true });
     }
@@ -337,8 +583,8 @@ export function LibraryPage() {
       curr.map((m) =>
         m.id === item.id
           ? { ...m, upvoted: !prevUpvoted, upvotes: Math.max(0, prevCount + (prevUpvoted ? -1 : 1)) }
-          : m
-      )
+          : m,
+      ),
     );
     try {
       const res = await api.post<{ upvotes?: number; upvoted?: boolean }>(`/api/library/${item.id}/upvote`, {
@@ -348,8 +594,8 @@ export function LibraryPage() {
         curr.map((m) =>
           m.id === item.id
             ? { ...m, upvotes: res.upvotes ?? m.upvotes, upvoted: res.upvoted ?? m.upvoted }
-            : m
-        )
+            : m,
+        ),
       );
     } catch {
       setItems(prevList);
@@ -361,7 +607,6 @@ export function LibraryPage() {
     const prev = items;
     const nextVal = !item.is_verified;
     setItems((curr) => curr.map((m) => (m.id === item.id ? { ...m, is_verified: nextVal } : m)));
-    if (activeAsset?.id === item.id) setActiveAsset((a) => (a ? { ...a, is_verified: nextVal } : a));
     try {
       await api.post(`/api/library/${item.id}/verify`, { verified: nextVal });
       toast.success(nextVal ? 'Đã xác thực chuẩn kiến thức!' : 'Đã gỡ trạng thái xác thực.');
@@ -379,7 +624,7 @@ export function LibraryPage() {
       await api.post(`/api/library/${item.id}/hide`, { hidden: nextHidden });
       if (nextHidden) {
         await deleteCachedLibraryItem(item.id);
-        refreshOfflineIds();
+        void refreshOfflineIds();
       }
       toast.success(nextHidden ? 'Đã ẩn học liệu khỏi thư viện công khai.' : 'Đã hiển thị lại học liệu.');
     } catch {
@@ -388,16 +633,36 @@ export function LibraryPage() {
     }
   };
 
+  const openCreateModal = () => {
+    setEditingItem(null);
+    setEditorPreview(false);
+    setForm({
+      title: '',
+      asset_type: 'LESSON',
+      education_level: 'THPT',
+      subject: 'Vật lí',
+      grade_level: 'Lớp 11',
+      chapter: '',
+      description: '',
+      keywords: '',
+      content: '',
+    });
+    setShowEditor(true);
+  };
+
   const openEditModal = async (item: LibraryManifestItem) => {
     let full: LibraryItem = item as LibraryItem;
     try {
-      const res = await api.get<LibraryItem & { item?: LibraryItem }>(`/api/library/${item.id}?track_usage=false`);
+      const res = await api.get<LibraryItem & { item?: LibraryItem }>(
+        `/api/library/${item.id}?track_usage=false`,
+      );
       full = res.item || res;
     } catch {
       // keep manifest fallback
     }
     const atype: LibraryAssetType = full.asset_type || 'LESSON';
     setEditingItem(full);
+    setEditorPreview(false);
     setForm({
       title: full.title || '',
       asset_type: atype,
@@ -412,69 +677,44 @@ export function LibraryPage() {
           ? full.content_markdown || ''
           : full.lab_html_code || full.html_content || '',
     });
-    setEditorPreview(false);
-    setShowEditor(true);
-  };
-
-  const openCreateModal = () => {
-    setEditingItem(null);
-    setForm({
-      title: '',
-      asset_type: 'LESSON',
-      education_level: 'THPT',
-      subject: 'Vật lí',
-      grade_level: 'Lớp 11',
-      chapter: '',
-      description: '',
-      keywords: '',
-      content: '',
-    });
-    setEditorPreview(false);
     setShowEditor(true);
   };
 
   const handleSaveEditor = async (e: React.FormEvent) => {
     e.preventDefault();
-    const rawKeywords = form.keywords
+    const kwList = form.keywords
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
-    const norm = await normalizeVnKeywords(`${form.title} ${form.subject} ${rawKeywords.join(' ')}`);
-    const payload: Record<string, unknown> = {
+    const normalizedRes = await normalizeVnKeywords(`${form.title} ${form.subject} ${form.keywords}`);
+    const payload = {
       title: form.title.trim(),
       asset_type: form.asset_type,
       education_level: form.education_level,
       subject: form.subject,
-      grade: form.grade_level.trim(),
-      grade_level: form.grade_level.trim(),
+      grade: form.grade_level,
+      grade_level: form.grade_level,
       chapter: form.chapter.trim(),
       description: form.description.trim(),
-      keywords: rawKeywords.length > 0 ? rawKeywords : norm.keywords,
+      keywords: kwList.length > 0 ? kwList : (normalizedRes.keywords || []).slice(0, 12),
+      content_markdown: form.asset_type === 'LESSON' ? form.content : undefined,
+      html_content: form.asset_type === 'INTERACTIVE_LAB' ? form.content : '',
+      lab_html_code: form.asset_type === 'INTERACTIVE_LAB' ? form.content : undefined,
     };
-    if (form.asset_type === 'LESSON') {
-      payload.content_markdown = form.content;
-    } else {
-      payload.html_content = form.content;
-      payload.lab_html_code = form.content;
-    }
 
     try {
       if (editingItem) {
-        const updated = await api.patch<LibraryItem>(`/api/library/${editingItem.id}`, payload);
-        await deleteCachedLibraryItem(editingItem.id);
-        if (updated?.id && !updated.is_hidden) await saveCachedLibraryItem(updated);
-        if (activeAsset?.id === editingItem.id && updated?.id) setActiveAsset(updated);
-        toast.success('Đã cập nhật học liệu thành công!');
+        await api.patch(`/api/library/${editingItem.id}`, payload);
+        toast.success('Đã cập nhật học liệu!');
       } else {
         await api.post('/api/library', payload);
-        toast.success('Đã đăng học liệu mới lên Thư viện!');
+        toast.success('Đã đóng góp học liệu mới lên Thư viện!');
       }
       setShowEditor(false);
-      setEditingItem(null);
-      loadLibrary();
-      refreshOfflineIds();
+      setViewMode('community');
+      void loadLibrary();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Lỗi lưu học liệu');
+      toast.error(err instanceof Error ? err.message : 'Không thể lưu học liệu.');
     }
   };
 
@@ -486,8 +726,11 @@ export function LibraryPage() {
         reason: flagReason.trim() || 'Nội dung cần kiểm tra lại',
         guest_session_id: getGuestSessionId(),
       });
-      const nextCount = typeof res?.flag_count === 'number' ? res.flag_count : (flagTarget.flag_count ?? 0) + 1;
-      setItems((curr) => curr.map((m) => (m.id === flagTarget.id ? { ...m, flag_count: nextCount } : m)));
+      const nextCount =
+        typeof res?.flag_count === 'number' ? res.flag_count : (flagTarget.flag_count ?? 0) + 1;
+      setItems((curr) =>
+        curr.map((m) => (m.id === flagTarget.id ? { ...m, flag_count: nextCount } : m)),
+      );
       toast.success('Đã gửi báo cáo nội dung tới ban kiểm duyệt.');
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Không thể gửi báo cáo');
@@ -506,7 +749,7 @@ export function LibraryPage() {
       try {
         await api.delete(`/api/library/${item.id}`);
         await deleteCachedLibraryItem(item.id);
-        refreshOfflineIds();
+        void refreshOfflineIds();
       } catch {
         setItems(prev);
         toast.error('Xóa thất bại — đã khôi phục học liệu.');
@@ -538,16 +781,32 @@ export function LibraryPage() {
 
   const totalPages = Math.max(1, Math.ceil(total / limit));
   const activeHtml = activeAsset?.lab_html_code || activeAsset?.html_content || '';
-  const isActiveLesson = activeAsset?.asset_type === 'LESSON' || Boolean(activeAsset?.content_markdown && !activeHtml);
+  const isActiveLesson =
+    activeAsset?.asset_type === 'LESSON' || Boolean(activeAsset?.content_markdown && !activeHtml);
 
-  const hasActiveFilters = Boolean(
-    educationLevel || gradeLevel || subject !== 'Tất cả' || chapter.trim() || contentType || query.trim() || onlyVerified
+  const hasLabFilters = Boolean(
+    labSubject !== 'all' ||
+      labGrade !== 'all' ||
+      labEngine !== 'all' ||
+      labDifficulty !== 'all' ||
+      labQuery.trim() ||
+      labOfflineOnly,
+  );
+
+  const hasCommunityFilters = Boolean(
+    educationLevel ||
+      gradeLevel ||
+      subject !== 'Tất cả' ||
+      chapter.trim() ||
+      contentType ||
+      query.trim() ||
+      onlyVerified,
   );
 
   return (
     <Layout>
-      <div className="library-page-body space-y-6">
-        {/* Top Sub-tabs matching 5-item Sidebar */}
+      <div className="library-page-body space-y-5">
+        {/* Learning Navigation Bar */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line pb-3">
           <div className="flex flex-wrap gap-1.5 rounded-xl bg-surface-muted p-1 text-xs font-medium">
             <Link
@@ -573,244 +832,472 @@ export function LibraryPage() {
             </Link>
           </div>
 
-          {canModerate && (
-            <button type="button" onClick={openCreateModal} className="btn-accent text-xs">
-              <Plus className="h-3.5 w-3.5" /> Đóng góp học liệu
-            </button>
-          )}
-        </div>
-
-        {/* Page Title */}
-        <div>
-          <h1 className="text-2xl font-bold text-ink">Thư viện Tri thức 2D / 3D</h1>
-          <p className="mt-1 text-sm text-ink-muted">
-            Khám phá mô hình 3D xoay trực tiếp, thí nghiệm mô phỏng 2D và kho học liệu theo từng cấp học, khối lớp.
-          </p>
-        </div>
-
-        {/* Built-in 3D & 2D Interactive Studios */}
-        <section data-tour-id="library-3d-studio" className="card space-y-4 p-4 sm:p-5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h2 className="text-base font-semibold text-ink">Không gian Mô phỏng Trực quan 3D & 2D</h2>
-              <p className="text-xs text-ink-muted">
-                Chọn một phòng mô phỏng để xoay hình 3D, kéo thanh trượt tham số hoặc tra cứu bảng tuần hoàn 118 nguyên tố.
-              </p>
-            </div>
-            {activeStudio && (
-              <button
-                type="button"
-                onClick={() => setActiveStudio(null)}
-                className="btn-secondary min-h-[32px] px-2.5 py-1 text-xs"
-              >
-                <X className="h-3.5 w-3.5" /> Thu gọn
+          <div className="flex flex-wrap items-center gap-2">
+            {canModerate && (
+              <button type="button" onClick={openCreateModal} className="btn-accent text-xs">
+                <Plus className="h-3.5 w-3.5" /> Đóng góp học liệu
               </button>
             )}
           </div>
+        </div>
 
-          <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
-            {STUDIOS.map((s) => {
-              const Icon = s.icon;
-              const active = activeStudio === s.key;
-              return (
-                <button
-                  key={s.key}
-                  type="button"
-                  onClick={() => setActiveStudio(active ? null : s.key)}
-                  className={`rounded-xl border p-3.5 text-left transition-colors ${
-                    active
-                      ? 'border-accent-500 bg-accent-50/70 dark:border-accent-600 dark:bg-accent-950/40'
-                      : 'border-line bg-surface-muted/40 hover:border-line-strong hover:bg-surface-muted/70'
-                  }`}
-                >
-                  <div className="flex items-center justify-between">
-                    <Icon className={`h-5 w-5 ${s.tone}`} />
-                    <span className={s.badge === '3D' ? 'badge-accent' : 'badge-neutral'}>{s.badge}</span>
-                  </div>
-                  <p className="mt-2 text-sm font-semibold text-ink">{s.title}</p>
-                  <p className="mt-0.5 text-xs text-ink-muted">{s.desc}</p>
-                </button>
-              );
-            })}
+        {/* Page Title & Mode Switcher */}
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+          <div>
+            <h1 className="text-2xl font-bold text-ink">Thư viện Mô phỏng 2D / 3D</h1>
+            <p className="mt-1 text-sm text-ink-muted">
+              Thực hành thí nghiệm tương tác trực tiếp theo chương trình 9 môn học và kho học liệu cộng đồng.
+            </p>
           </div>
 
-          {activeStudio && (
-            <div className="border-t border-line pt-4">
-              <Suspense fallback={<StudioSkeleton />}>
-                {activeStudio === '3d' && <LazyThreeDLab />}
-                {activeStudio === 'math' && <LazyMathLab />}
-                {activeStudio === 'physics' && <LazyPhysicsLab />}
-                {activeStudio === 'chem' && <LazyChemLab />}
-                {activeStudio === 'algo' && <LazyAlgoLab />}
-                {activeStudio === 'history' && <LazyHistoryLab />}
-              </Suspense>
-            </div>
-          )}
-        </section>
-
-        {/* Deep Taxonomy Filter Tree */}
-        <section className="card space-y-4 p-4 sm:p-5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-sm font-semibold text-ink">Kho Học liệu Cộng đồng theo Phân loại</h2>
-            {hasActiveFilters && (
-              <button
-                type="button"
-                onClick={() => {
-                  setEducationLevel('');
-                  setGradeLevel('');
-                  setSubject('Tất cả');
-                  setChapter('');
-                  setContentType('');
-                  setQuery('');
-                  setOnlyVerified(false);
-                }}
-                className="text-xs font-medium text-accent-600 hover:underline"
-              >
-                Xóa bộ lọc
-              </button>
-            )}
-          </div>
-
-          {/* Step 1: Education Level Pills */}
-          <div className="flex flex-wrap gap-1.5">
+          <div className="inline-flex w-fit rounded-xl border border-line bg-surface-muted/60 p-1 text-xs font-semibold">
             <button
               type="button"
-              onClick={() => {
-                setEducationLevel('');
-                setGradeLevel('');
-              }}
-              className={`rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
-                educationLevel === ''
-                  ? 'border-accent-500 bg-accent-50 text-accent-700 dark:bg-accent-950/60 dark:text-accent-300'
-                  : 'border-line bg-surface-muted/50 text-ink-secondary hover:bg-surface-muted'
+              onClick={() => setViewMode('interactive_labs')}
+              className={`rounded-lg px-3 py-1.5 transition-colors ${
+                viewMode === 'interactive_labs'
+                  ? 'bg-accent-600 text-white shadow-sm'
+                  : 'text-ink-secondary hover:text-ink'
               }`}
             >
-              Mọi cấp học
+              Kho Mô phỏng ({manifest.length})
             </button>
-            {(Object.keys(EDUCATION_LEVEL_LABELS) as EducationLevel[]).map((lv) => (
+            <button
+              type="button"
+              onClick={() => setViewMode('sandbox_studios')}
+              className={`rounded-lg px-3 py-1.5 transition-colors ${
+                viewMode === 'sandbox_studios'
+                  ? 'bg-accent-600 text-white shadow-sm'
+                  : 'text-ink-secondary hover:text-ink'
+              }`}
+            >
+              Phòng Tự do
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('community')}
+              className={`rounded-lg px-3 py-1.5 transition-colors ${
+                viewMode === 'community'
+                  ? 'bg-accent-600 text-white shadow-sm'
+                  : 'text-ink-secondary hover:text-ink'
+              }`}
+            >
+              Cộng đồng
+            </button>
+          </div>
+        </div>
+
+        {/* ================================================================
+            ACTIVE PARAMETRIC LAB WORKSPACE
+           ================================================================ */}
+        {loadingLabItem && (
+          <div className="card flex h-72 items-center justify-center gap-2 text-sm text-ink-muted">
+            <div className="h-5 w-5 animate-spin rounded-full border-2 border-line-strong border-t-accent-600" />
+            <span>Đang nạp phòng thí nghiệm...</span>
+          </div>
+        )}
+
+        {activeLabItem && !loadingLabItem && (
+          <LabWorkspaceShell
+            item={activeLabItem}
+            isOfflineSaved={savedLabIds.has(activeLabItem.id)}
+            onOfflineChanged={(id, saved) => {
+              setSavedLabIds((prev) => {
+                const next = new Set(prev);
+                if (saved) next.add(id);
+                else next.delete(id);
+                return next;
+              });
+            }}
+            onCompletedChanged={(id) => {
+              setCompletedLabIds((prev) => new Set([...prev, id]));
+            }}
+            onClose={closeInteractiveLab}
+          />
+        )}
+
+        {/* ================================================================
+            VIEW MODE 1: INTERACTIVE 2D/3D LAB CATALOG (>=450 ITEMS / 9 SUBJECTS)
+           ================================================================ */}
+        {viewMode === 'interactive_labs' && (
+          <section className="space-y-4">
+            {/* Subject Filter Pills with live counts */}
+            <div
+              role="tablist"
+              aria-label="Chọn môn học mô phỏng"
+              className="flex items-center gap-2 overflow-x-auto pb-1 lg:flex-wrap lg:overflow-visible"
+            >
               <button
-                key={lv}
                 type="button"
-                onClick={() => {
-                  setEducationLevel(lv);
-                  setGradeLevel('');
-                }}
-                className={`rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
-                  educationLevel === lv
-                    ? 'border-accent-500 bg-accent-50 text-accent-700 dark:bg-accent-950/60 dark:text-accent-300'
-                    : 'border-line bg-surface-muted/50 text-ink-secondary hover:bg-surface-muted'
+                role="tab"
+                aria-selected={labSubject === 'all'}
+                onClick={() => setLabSubject('all')}
+                className={`inline-flex min-h-[40px] shrink-0 items-center gap-2 rounded-xl border px-3.5 py-1.5 text-xs font-semibold transition-all ${
+                  labSubject === 'all'
+                    ? 'border-accent-600 bg-accent-600 text-white shadow-sm'
+                    : 'border-line bg-surface text-ink-secondary hover:bg-surface-muted hover:text-ink'
                 }`}
               >
-                {EDUCATION_LEVEL_LABELS[lv]}
+                <span>Tất cả môn</span>
+                <span
+                  className={`rounded-full px-1.5 py-0.5 text-[10px] font-bold tabular-nums ${
+                    labSubject === 'all' ? 'bg-white/20 text-white' : 'bg-surface-muted text-ink-muted'
+                  }`}
+                >
+                  {manifest.length}
+                </span>
               </button>
-            ))}
-          </div>
 
-          {/* Step 2: Grade, Subject, Chapter, Content Type, Search */}
-          <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
-            <div className="relative sm:col-span-2">
-              <Search className="absolute left-3 top-2.5 h-4 w-4 text-ink-muted" />
-              <input
-                className="input pl-9 text-sm"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="Tìm bài giảng, chuyên đề, mô hình..."
-              />
+              {LAB_SUBJECTS.map((subj) => {
+                const active = labSubject === subj.id;
+                const count = subjectCounts[subj.id] || 0;
+                return (
+                  <button
+                    key={subj.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => setLabSubject(subj.id)}
+                    className={`inline-flex min-h-[40px] shrink-0 items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-semibold transition-all ${
+                      active
+                        ? 'border-transparent text-white shadow-sm'
+                        : 'border-line bg-surface text-ink-secondary hover:bg-surface-muted hover:text-ink'
+                    }`}
+                    style={active ? { backgroundColor: subj.color } : undefined}
+                  >
+                    <span
+                      className="h-2 w-2 shrink-0 rounded-full"
+                      style={{ backgroundColor: active ? '#FFFFFF' : subj.color }}
+                    />
+                    <span>{subj.label}</span>
+                    <span
+                      className={`rounded-full px-1.5 py-0.5 text-[10px] font-bold tabular-nums ${
+                        active ? 'bg-white/20 text-white' : 'bg-surface-muted text-ink-muted'
+                      }`}
+                    >
+                      {count}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
 
-            <select
-              className="input text-xs"
-              value={gradeLevel}
-              onChange={(e) => setGradeLevel(e.target.value)}
-            >
-              <option value="">Tất cả khối lớp</option>
-              {gradeOptions.map((g) => (
-                <option key={g} value={g}>
-                  {g}
-                </option>
-              ))}
-            </select>
+            {/* Instant Search & Facet Filter Bar */}
+            <div className="card space-y-3 p-3.5">
+              <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-6">
+                <div className="relative sm:col-span-2">
+                  <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-muted" />
+                  <input
+                    type="search"
+                    value={labQuery}
+                    onChange={(e) => setLabQuery(e.target.value)}
+                    placeholder="Tìm nhanh thí nghiệm, định luật, tác phẩm, IPA..."
+                    className="input pl-9 pr-8 text-xs"
+                  />
+                  {labQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setLabQuery('')}
+                      aria-label="Xóa từ khóa"
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-ink-muted hover:text-ink"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
 
-            <select
-              className="input text-xs"
-              value={subject}
-              onChange={(e) => setSubject(e.target.value)}
-            >
-              {SUBJECT_OPTIONS.map((s) => (
-                <option key={s} value={s}>
-                  {s === 'Tất cả' ? 'Tất cả môn học' : s}
-                </option>
-              ))}
-            </select>
+                <select
+                  value={labGrade}
+                  onChange={(e) =>
+                    setLabGrade(e.target.value === 'all' ? 'all' : Number(e.target.value))
+                  }
+                  aria-label="Lọc theo khối lớp"
+                  className="input text-xs"
+                >
+                  <option value="all">Tất cả khối lớp</option>
+                  {[12, 11, 10, 9, 8, 7, 6].map((g) => (
+                    <option key={g} value={g}>
+                      Lớp {g}
+                    </option>
+                  ))}
+                </select>
 
-            <select
-              className="input text-xs"
-              value={contentType}
-              onChange={(e) => setContentType(e.target.value)}
-            >
-              {CONTENT_TYPE_OPTIONS.map((ct) => (
-                <option key={ct.id} value={ct.id}>
-                  {ct.label}
-                </option>
-              ))}
-            </select>
-          </div>
+                <select
+                  value={labEngine}
+                  onChange={(e) => setLabEngine(e.target.value as LabEngineType | 'all')}
+                  aria-label="Lọc theo công cụ mô phỏng"
+                  className="input text-xs"
+                >
+                  <option value="all">Tất cả công cụ</option>
+                  {availableEnginesForSubject.map((eng) => (
+                    <option key={eng} value={eng}>
+                      {LAB_ENGINE_LABELS[eng]}
+                    </option>
+                  ))}
+                </select>
 
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-            <input
-              className="input max-w-xs py-1.5 text-xs"
-              placeholder="Lọc theo chuyên đề / chương..."
-              value={chapter}
-              onChange={(e) => setChapter(e.target.value)}
-            />
-            <div className="flex flex-wrap items-center gap-3">
-              <label className="flex cursor-pointer items-center gap-1.5 text-ink-secondary">
-                <input
-                  type="checkbox"
-                  checked={onlyVerified}
-                  onChange={(e) => setOnlyVerified(e.target.checked)}
-                />
-                Chỉ học liệu đã xác thực
-              </label>
-              {canModerate && (
-                <label className="flex cursor-pointer items-center gap-1.5 text-status-warning">
+                <select
+                  value={labDifficulty}
+                  onChange={(e) => setLabDifficulty(e.target.value as LabDifficulty | 'all')}
+                  aria-label="Lọc theo mức độ"
+                  className="input text-xs"
+                >
+                  <option value="all">Mọi mức độ</option>
+                  <option value="co_ban">Cơ bản</option>
+                  <option value="van_dung">Vận dụng</option>
+                  <option value="nang_cao">Nâng cao</option>
+                </select>
+
+                <label className="flex cursor-pointer items-center justify-center gap-2 rounded-xl border border-line bg-surface-muted/40 px-3 py-2 text-xs font-medium text-ink-secondary">
                   <input
                     type="checkbox"
-                    checked={includeHidden}
-                    onChange={(e) => setIncludeHidden(e.target.checked)}
+                    checked={labOfflineOnly}
+                    onChange={(e) => setLabOfflineOnly(e.target.checked)}
+                    className="accent-accent-600"
                   />
-                  Hiện cả bài đã ẩn
+                  <span>Đã lưu ngoại tuyến ({savedLabIds.size})</span>
                 </label>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-ink-muted">
+                <span>
+                  Hiển thị <strong className="text-ink">{filteredLabs.length}</strong> mô phỏng
+                  {completedLabIds.size > 0 && (
+                    <span className="ml-2 text-status-success">
+                      · Đã hoàn thành {completedLabIds.size}
+                    </span>
+                  )}
+                  {searchElapsedMs !== null && labQuery.trim() && (
+                    <span className="ml-2 font-mono text-[10px]">({searchElapsedMs} ms)</span>
+                  )}
+                </span>
+                {hasLabFilters && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLabSubject('all');
+                      setLabGrade('all');
+                      setLabEngine('all');
+                      setLabDifficulty('all');
+                      setLabQuery('');
+                      setLabOfflineOnly(false);
+                    }}
+                    className="inline-flex items-center gap-1 font-semibold text-accent-600 hover:underline"
+                  >
+                    <RotateCcw className="h-3 w-3" /> Đặt lại bộ lọc
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Catalog Grid */}
+            {loadingManifest ? (
+              <SkeletonCardGrid count={9} />
+            ) : pagedLabs.length === 0 ? (
+              <EmptyState
+                icon={FlaskConical}
+                title="Không tìm thấy mô phỏng phù hợp"
+                description="Thử đổi từ khóa không dấu, chọn môn học khác hoặc đặt lại bộ lọc."
+                action={
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLabSubject('all');
+                      setLabGrade('all');
+                      setLabEngine('all');
+                      setLabDifficulty('all');
+                      setLabQuery('');
+                      setLabOfflineOnly(false);
+                    }}
+                    className="btn-accent text-xs"
+                  >
+                    Xem toàn bộ mô phỏng
+                  </button>
+                }
+              />
+            ) : (
+              <>
+                <div className="grid gap-3.5 sm:grid-cols-2 lg:grid-cols-3">
+                  {pagedLabs.map((entry) => {
+                    const subj = getLabSubjectMeta(entry.subject);
+                    const isSaved = savedLabIds.has(entry.id);
+                    const isDone = completedLabIds.has(entry.id);
+                    const isActive = activeLabItem?.id === entry.id;
+                    return (
+                      <article
+                        key={entry.id}
+                        className={`card flex flex-col justify-between gap-3 p-4 transition-all hover:border-accent-400 ${
+                          isActive ? 'ring-2 ring-accent-500' : ''
+                        }`}
+                      >
+                        <div className="space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span
+                                className="rounded-full px-2 py-0.5 text-[10px] font-bold text-white"
+                                style={{ backgroundColor: subj.color }}
+                              >
+                                {subj.shortLabel} · L{entry.grade}
+                              </span>
+                              <span className="badge-neutral text-[10px]">
+                                {LAB_DIFFICULTY_LABELS[entry.difficulty]}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-1">
+                              {isSaved && (
+                                <span
+                                  className="text-status-success"
+                                  title="Đã lưu ngoại tuyến"
+                                >
+                                  <HardDriveDownload className="h-3.5 w-3.5" />
+                                </span>
+                              )}
+                              {isDone && (
+                                <span className="text-amber-500" title="Đã hoàn thành">
+                                  <Award className="h-3.5 w-3.5" />
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          <div>
+                            <h3 className="line-clamp-2 text-sm font-bold text-ink">
+                              {entry.title}
+                            </h3>
+                            <p className="mt-0.5 truncate text-[11px] font-medium text-accent-600">
+                              {entry.chapter}
+                            </p>
+                          </div>
+
+                          <p className="line-clamp-2 text-xs leading-relaxed text-ink-muted">
+                            {entry.summary}
+                          </p>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2 border-t border-line pt-3">
+                          <span className="truncate text-[11px] text-ink-muted">
+                            {LAB_ENGINE_LABELS[entry.engine_type]}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void openInteractiveLab(entry)}
+                            className="btn-accent shrink-0 min-h-[34px] px-3 py-1.5 text-xs font-semibold"
+                          >
+                            <Play className="h-3.5 w-3.5" />
+                            Thực hành
+                          </button>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+
+                {/* Pagination */}
+                {labTotalPages > 1 && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 text-xs text-ink-muted">
+                    <span>
+                      Trang <strong className="text-ink">{labPage}</strong> / {labTotalPages} ({filteredLabs.length} mô phỏng)
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={labPage <= 1}
+                        onClick={() => setLabPage((p) => Math.max(1, p - 1))}
+                        className="btn-secondary min-h-[34px] px-2.5 text-xs"
+                      >
+                        <ChevronLeft className="h-3.5 w-3.5" /> Trước
+                      </button>
+                      <button
+                        type="button"
+                        disabled={labPage >= labTotalPages}
+                        onClick={() => setLabPage((p) => Math.min(labTotalPages, p + 1))}
+                        className="btn-secondary min-h-[34px] px-2.5 text-xs"
+                      >
+                        Sau <ChevronRight className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+          </section>
+        )}
+
+        {/* ================================================================
+            VIEW MODE 2: FREEFORM SANDBOX STUDIOS
+           ================================================================ */}
+        {viewMode === 'sandbox_studios' && (
+          <section data-tour-id="library-3d-studio" className="card space-y-4 p-4 sm:p-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-base font-semibold text-ink">Phòng Thí nghiệm Tự do</h2>
+                <p className="text-xs text-ink-muted">
+                  Tự do xoay khối 3D, tra cứu bảng tuần hoàn hoặc chạy thuật toán theo ý muốn.
+                </p>
+              </div>
+              {activeStudio && (
+                <button
+                  type="button"
+                  onClick={() => setActiveStudio(null)}
+                  className="btn-secondary min-h-[32px] px-2.5 py-1 text-xs"
+                >
+                  <X className="h-3.5 w-3.5" /> Thu gọn
+                </button>
               )}
             </div>
-          </div>
-        </section>
 
-        {/* Results Grid */}
-        {loading ? (
-          <SkeletonCardGrid count={6} />
-        ) : loadError ? (
-          <EmptyState
-            icon={FlaskConical}
-            title="Không thể tải học liệu lúc này"
-            description={loadError}
-            action={
-              <button type="button" onClick={loadLibrary} className="btn-accent text-xs">
-                Thử tải lại
-              </button>
-            }
-          />
-        ) : items.length === 0 ? (
-          <EmptyState
-            icon={BookOpen}
-            title="Chưa có học liệu cộng đồng khớp bộ lọc"
-            description="Bạn có thể tạo lộ trình học AI mới để tự động đóng góp kiến thức chất lượng vào thư viện, hoặc trải nghiệm các mô hình 3D & 2D ở phía trên."
-            action={
-              <div className="flex flex-wrap justify-center gap-2">
-                <Link to="/learn" className="btn-accent text-xs">
-                  <Sparkles className="h-3.5 w-3.5" /> Tạo lộ trình học AI
-                </Link>
-                {hasActiveFilters && (
+            <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+              {STUDIOS.map((s) => {
+                const Icon = s.icon;
+                const active = activeStudio === s.key;
+                return (
+                  <button
+                    key={s.key}
+                    type="button"
+                    onClick={() => setActiveStudio(active ? null : s.key)}
+                    className={`rounded-xl border p-3.5 text-left transition-colors ${
+                      active
+                        ? 'border-accent-500 bg-accent-50/70 dark:border-accent-600 dark:bg-accent-950/40'
+                        : 'border-line bg-surface-muted/40 hover:border-line-strong hover:bg-surface-muted/70'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <Icon className={`h-5 w-5 ${s.tone}`} />
+                      <span className={s.badge === '3D' ? 'badge-accent' : 'badge-neutral'}>
+                        {s.badge}
+                      </span>
+                    </div>
+                    <p className="mt-2 text-sm font-semibold text-ink">{s.title}</p>
+                    <p className="mt-0.5 text-xs text-ink-muted">{s.desc}</p>
+                  </button>
+                );
+              })}
+            </div>
+
+            {activeStudio && (
+              <div className="border-t border-line pt-4">
+                <Suspense fallback={<StudioSkeleton />}>
+                  {activeStudio === '3d' && <LazyThreeDLab />}
+                  {activeStudio === 'math' && <LazyMathLab />}
+                  {activeStudio === 'physics' && <LazyPhysicsLab />}
+                  {activeStudio === 'chem' && <LazyChemLab />}
+                  {activeStudio === 'algo' && <LazyAlgoLab />}
+                  {activeStudio === 'history' && <LazyHistoryLab />}
+                </Suspense>
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* ================================================================
+            VIEW MODE 3: COMMUNITY LIBRARY (/api/library)
+           ================================================================ */}
+        {viewMode === 'community' && (
+          <>
+            <section className="card space-y-4 p-4 sm:p-5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold text-ink">Kho Học liệu Cộng đồng</h2>
+                {hasCommunityFilters && (
                   <button
                     type="button"
                     onClick={() => {
@@ -820,179 +1307,305 @@ export function LibraryPage() {
                       setChapter('');
                       setContentType('');
                       setQuery('');
+                      setOnlyVerified(false);
                     }}
-                    className="btn-secondary text-xs"
+                    className="text-xs font-medium text-accent-600 hover:underline"
                   >
-                    Xem toàn bộ thư viện
+                    Xóa bộ lọc
                   </button>
                 )}
               </div>
-            }
-          />
-        ) : (
-          <>
-            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-              {items.map((item) => {
-                const isOfflineReady = offlineIds.has(item.id) || offlineIds.has(item.slug);
-                const isLesson = item.asset_type === 'LESSON';
-                const gVal = item.grade_level || item.grade;
 
-                return (
-                  <div
-                    key={item.id}
-                    className={`card flex flex-col justify-between p-5 transition-colors hover:border-accent-400 ${
-                      item.is_hidden ? 'border-dashed border-amber-400 opacity-70' : ''
+              <div className="flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEducationLevel('');
+                    setGradeLevel('');
+                  }}
+                  className={`rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
+                    educationLevel === ''
+                      ? 'border-accent-500 bg-accent-50 text-accent-700 dark:bg-accent-950/60 dark:text-accent-300'
+                      : 'border-line bg-surface-muted/50 text-ink-secondary hover:bg-surface-muted'
+                  }`}
+                >
+                  Mọi cấp học
+                </button>
+                {(Object.keys(EDUCATION_LEVEL_LABELS) as EducationLevel[]).map((lv) => (
+                  <button
+                    key={lv}
+                    type="button"
+                    onClick={() => {
+                      setEducationLevel(lv);
+                      setGradeLevel('');
+                    }}
+                    className={`rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
+                      educationLevel === lv
+                        ? 'border-accent-500 bg-accent-50 text-accent-700 dark:bg-accent-950/60 dark:text-accent-300'
+                        : 'border-line bg-surface-muted/50 text-ink-secondary hover:bg-surface-muted'
                     }`}
                   >
-                    <div>
-                      <div className="flex flex-wrap items-center justify-between gap-1.5">
-                        <div className="flex flex-wrap gap-1.5">
-                          <span className={isLesson ? 'badge-accent' : 'badge-neutral'}>
-                            {isLesson ? 'Bài giảng' : item.dimension === '3D' ? 'Mô hình 3D' : 'Mô phỏng'}
-                          </span>
-                          <span className="badge-neutral">{item.subject}</span>
-                          {gVal && <span className="badge-neutral">{gVal}</span>}
-                        </div>
-                        {item.is_verified && (
-                          <span className="badge-success" title="Đã xác thực chuẩn kiến thức">
-                            <CheckCircle2 className="h-3 w-3" /> Đã xác thực
-                          </span>
-                        )}
-                      </div>
-
-                      <h3 className="mt-3 text-base font-semibold text-ink">
-                        {item.title}
-                        {item.is_hidden && (
-                          <span className="ml-2 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] text-amber-800 dark:bg-amber-950 dark:text-amber-300">
-                            Đã ẩn
-                          </span>
-                        )}
-                      </h3>
-                      {item.chapter && <p className="mt-0.5 text-xs font-medium text-accent-600">{item.chapter}</p>}
-                      {item.description && (
-                        <p className="mt-1.5 line-clamp-2 text-xs leading-relaxed text-ink-muted">
-                          {item.description}
-                        </p>
-                      )}
-
-                      <div className="mt-3 flex flex-wrap items-center gap-2 text-[11px] text-ink-muted">
-                        {isOfflineReady && (
-                          <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 font-medium text-emerald-700 dark:border-emerald-900/60 dark:bg-emerald-950/50 dark:text-emerald-300">
-                            <HardDriveDownload className="h-3 w-3" /> Đã lưu ngoại tuyến
-                          </span>
-                        )}
-                        {typeof item.usage_count === 'number' && <span>{item.usage_count} lượt học</span>}
-                      </div>
-                    </div>
-
-                    <div className="mt-4 space-y-2 border-t border-line pt-3">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => handleUpvote(item)}
-                            className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-xs font-medium transition-colors ${
-                              item.upvoted
-                                ? 'border-accent-500 bg-accent-50 text-accent-700 dark:bg-accent-950/50 dark:text-accent-300'
-                                : 'border-line text-ink-secondary hover:bg-surface-muted'
-                            }`}
-                          >
-                            <ThumbsUp className="h-3.5 w-3.5" />
-                            <span className="tabular-nums">{item.upvotes ?? 0}</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setFlagTarget(item)}
-                            className="rounded-lg p-1.5 text-ink-muted hover:bg-surface-muted hover:text-status-warning"
-                            title="Báo lỗi nội dung"
-                          >
-                            <Flag className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
-
-                        <button
-                          type="button"
-                          onClick={() => openAsset(item.slug || item.id)}
-                          className="btn-accent min-h-[34px] px-3 py-1.5 text-xs"
-                        >
-                          {isLesson ? <BookOpen className="h-3.5 w-3.5" /> : <FlaskConical className="h-3.5 w-3.5" />}
-                          {isLesson ? 'Đọc bài học' : 'Mở mô phỏng'}
-                        </button>
-                      </div>
-
-                      {canModerate && (
-                        <div className="flex flex-wrap items-center gap-1 border-t border-dashed border-line pt-2">
-                          <button
-                            type="button"
-                            onClick={() => handleVerifyToggle(item)}
-                            className="rounded-md bg-surface-muted px-2 py-1 text-[11px] font-medium text-ink-secondary hover:text-status-success"
-                          >
-                            <CheckCircle2 className="mr-1 inline h-3 w-3" />
-                            {item.is_verified ? 'Bỏ xác thực' : 'Xác thực'}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => openEditModal(item)}
-                            className="rounded-md bg-surface-muted px-2 py-1 text-[11px] font-medium text-ink-secondary hover:text-ink"
-                          >
-                            <Edit3 className="mr-1 inline h-3 w-3" /> Sửa
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleHideToggle(item)}
-                            className="rounded-md bg-surface-muted px-2 py-1 text-[11px] font-medium text-ink-secondary hover:text-status-warning"
-                          >
-                            {item.is_hidden ? <Eye className="mr-1 inline h-3 w-3" /> : <EyeOff className="mr-1 inline h-3 w-3" />}
-                            {item.is_hidden ? 'Hiện' : 'Ẩn'}
-                          </button>
-                          {(user?.role === 'ADMIN' || item.can_delete) && (
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteAsset(item)}
-                              className="ml-auto rounded-md p-1 text-ink-muted hover:text-status-danger"
-                              title="Xóa học liệu"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-
-            {totalPages > 1 && (
-              <div className="flex items-center justify-between pt-2 text-xs text-ink-muted">
-                <span>
-                  Trang {page}/{totalPages} ({total} học liệu)
-                </span>
-                <div className="flex gap-1.5">
-                  <button
-                    type="button"
-                    disabled={page <= 1}
-                    onClick={() => setPage((p) => Math.max(1, p - 1))}
-                    className="btn-secondary min-h-[34px] px-2.5 text-xs"
-                  >
-                    <ChevronLeft className="h-3.5 w-3.5" /> Trước
+                    {EDUCATION_LEVEL_LABELS[lv]}
                   </button>
-                  <button
-                    type="button"
-                    disabled={page >= totalPages}
-                    onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-                    className="btn-secondary min-h-[34px] px-2.5 text-xs"
-                  >
-                    Sau <ChevronRight className="h-3.5 w-3.5" />
-                  </button>
+                ))}
+              </div>
+
+              <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
+                <div className="relative sm:col-span-2">
+                  <Search className="absolute left-3 top-2.5 h-4 w-4 text-ink-muted" />
+                  <input
+                    className="input pl-9 text-sm"
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                    placeholder="Tìm bài giảng, chuyên đề, mô hình cộng đồng..."
+                  />
+                </div>
+                <select
+                  className="input text-xs"
+                  value={gradeLevel}
+                  onChange={(e) => setGradeLevel(e.target.value)}
+                >
+                  <option value="">Tất cả khối lớp</option>
+                  {gradeOptions.map((g) => (
+                    <option key={g} value={g}>
+                      {g}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  className="input text-xs"
+                  value={subject}
+                  onChange={(e) => setSubject(e.target.value)}
+                >
+                  {SUBJECT_OPTIONS.map((s) => (
+                    <option key={s} value={s}>
+                      {s === 'Tất cả' ? 'Tất cả môn học' : s}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  className="input text-xs"
+                  value={contentType}
+                  onChange={(e) => setContentType(e.target.value)}
+                >
+                  {CONTENT_TYPE_OPTIONS.map((ct) => (
+                    <option key={ct.id} value={ct.id}>
+                      {ct.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <input
+                  className="input max-w-xs py-1.5 text-xs"
+                  placeholder="Lọc theo chuyên đề / chương..."
+                  value={chapter}
+                  onChange={(e) => setChapter(e.target.value)}
+                />
+                <div className="flex flex-wrap items-center gap-3">
+                  <label className="flex cursor-pointer items-center gap-1.5 text-ink-secondary">
+                    <input
+                      type="checkbox"
+                      checked={onlyVerified}
+                      onChange={(e) => setOnlyVerified(e.target.checked)}
+                    />
+                    Chỉ học liệu đã xác thực
+                  </label>
+                  {canModerate && (
+                    <label className="flex cursor-pointer items-center gap-1.5 text-status-warning">
+                      <input
+                        type="checkbox"
+                        checked={includeHidden}
+                        onChange={(e) => setIncludeHidden(e.target.checked)}
+                      />
+                      Hiện cả bài đã ẩn
+                    </label>
+                  )}
                 </div>
               </div>
+            </section>
+
+            {loading ? (
+              <SkeletonCardGrid count={6} />
+            ) : loadError ? (
+              <EmptyState
+                icon={FlaskConical}
+                title="Không thể tải học liệu cộng đồng lúc này"
+                description={loadError}
+                action={
+                  <button type="button" onClick={() => void loadLibrary()} className="btn-accent text-xs">
+                    Thử tải lại
+                  </button>
+                }
+              />
+            ) : items.length === 0 ? (
+              <EmptyState
+                icon={BookOpen}
+                title="Chưa có học liệu cộng đồng khớp bộ lọc"
+                description="Bạn có thể đóng góp bài giảng mới hoặc chuyển sang Kho Mô phỏng tương tác 2D/3D."
+                action={
+                  <button
+                    type="button"
+                    onClick={() => setViewMode('interactive_labs')}
+                    className="btn-accent text-xs"
+                  >
+                    Mở Kho Mô phỏng 2D/3D
+                  </button>
+                }
+              />
+            ) : (
+              <>
+                <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                  {items.map((item) => {
+                    const isOfflineReady = offlineIds.has(item.id) || offlineIds.has(item.slug);
+                    const isLesson = item.asset_type === 'LESSON';
+                    const gVal = item.grade_level || item.grade;
+                    return (
+                      <div
+                        key={item.id}
+                        className={`card flex flex-col justify-between p-5 transition-colors hover:border-accent-400 ${
+                          item.is_hidden ? 'border-dashed border-amber-400 opacity-70' : ''
+                        }`}
+                      >
+                        <div>
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <div className="flex flex-wrap gap-1.5">
+                              <span className={isLesson ? 'badge-accent' : 'badge-neutral'}>
+                                {isLesson ? 'Bài giảng' : item.dimension === '3D' ? 'Mô hình 3D' : 'Mô phỏng'}
+                              </span>
+                              <span className="badge-neutral">{item.subject}</span>
+                              {gVal && <span className="badge-neutral">{gVal}</span>}
+                            </div>
+                            {item.is_verified && (
+                              <span className="badge-success">
+                                <CheckCircle2 className="h-3 w-3" /> Đã xác thực
+                              </span>
+                            )}
+                          </div>
+                          <h3 className="mt-3 text-base font-semibold text-ink">{item.title}</h3>
+                          {item.chapter && (
+                            <p className="mt-0.5 text-xs font-medium text-accent-600">{item.chapter}</p>
+                          )}
+                          {item.description && (
+                            <p className="mt-1.5 line-clamp-2 text-xs leading-relaxed text-ink-muted">
+                              {item.description}
+                            </p>
+                          )}
+                          {isOfflineReady && (
+                            <span className="mt-2 inline-flex items-center gap-1 rounded-full bg-status-success/10 px-2 py-0.5 text-[11px] font-medium text-status-success">
+                              <HardDriveDownload className="h-3 w-3" /> Ngoại tuyến
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="mt-4 space-y-2 border-t border-line pt-3">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => void handleUpvote(item)}
+                                className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-xs font-medium transition-colors ${
+                                  item.upvoted
+                                    ? 'border-accent-500 bg-accent-50 text-accent-700 dark:bg-accent-950/50 dark:text-accent-300'
+                                    : 'border-line text-ink-secondary hover:bg-surface-muted'
+                                }`}
+                              >
+                                <ThumbsUp className="h-3.5 w-3.5" />
+                                <span className="tabular-nums">{item.upvotes ?? 0}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setFlagTarget(item)}
+                                className="rounded-lg p-1.5 text-ink-muted hover:bg-surface-muted hover:text-status-warning"
+                                title="Báo lỗi nội dung"
+                              >
+                                <Flag className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => void openAsset(item.slug || item.id)}
+                              className="btn-accent min-h-[34px] px-3 py-1.5 text-xs"
+                            >
+                              {isLesson ? 'Đọc bài học' : 'Mở mô phỏng'}
+                            </button>
+                          </div>
+
+                          {canModerate && (
+                            <div className="flex flex-wrap items-center gap-1 border-t border-dashed border-line pt-2">
+                              <button
+                                type="button"
+                                onClick={() => void handleVerifyToggle(item)}
+                                className="rounded-md bg-surface-muted px-2 py-1 text-[11px] font-medium text-ink-secondary hover:text-status-success"
+                              >
+                                {item.is_verified ? 'Bỏ xác thực' : 'Xác thực'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void openEditModal(item)}
+                                className="rounded-md bg-surface-muted px-2 py-1 text-[11px] font-medium text-ink-secondary hover:text-ink"
+                              >
+                                <Edit3 className="mr-1 inline h-3 w-3" /> Sửa
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleHideToggle(item)}
+                                className="rounded-md bg-surface-muted px-2 py-1 text-[11px] font-medium text-ink-secondary hover:text-status-warning"
+                              >
+                                {item.is_hidden ? <Eye className="mr-1 inline h-3 w-3" /> : <EyeOff className="mr-1 inline h-3 w-3" />}
+                                {item.is_hidden ? 'Hiện' : 'Ẩn'}
+                              </button>
+                              {(user?.role === 'ADMIN' || item.can_delete) && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteAsset(item)}
+                                  className="ml-auto rounded-md p-1 text-ink-muted hover:text-status-danger"
+                                  title="Xóa học liệu"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {totalPages > 1 && (
+                  <div className="flex items-center justify-between pt-2 text-xs text-ink-muted">
+                    <span>
+                      Trang {page}/{totalPages} ({total} học liệu)
+                    </span>
+                    <div className="flex gap-1.5">
+                      <button
+                        type="button"
+                        disabled={page <= 1}
+                        onClick={() => setPage((p) => Math.max(1, p - 1))}
+                        className="btn-secondary min-h-[34px] px-2.5 text-xs"
+                      >
+                        <ChevronLeft className="h-3.5 w-3.5" /> Trước
+                      </button>
+                      <button
+                        type="button"
+                        disabled={page >= totalPages}
+                        onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                        className="btn-secondary min-h-[34px] px-2.5 text-xs"
+                      >
+                        Sau <ChevronRight className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </>
             )}
           </>
         )}
       </div>
 
-      {/* Viewer Modal */}
+      {/* Community Viewer Modal */}
       {(activeAsset || loadingAsset) && (
         <div
           className={`${isActiveLesson ? 'print-modal-overlay' : 'no-print'} fixed inset-0 z-[80] flex items-center justify-center bg-zinc-950/65 p-3 sm:p-6`}
@@ -1010,18 +1623,14 @@ export function LibraryPage() {
                 <h3 className="truncate text-base font-semibold text-ink">
                   {activeAsset?.title || 'Đang tải học liệu...'}
                 </h3>
-                {activeAsset && (
-                  <p className="text-xs text-ink-muted">
-                    {activeAsset.subject}
-                    {activeAsset.grade_level || activeAsset.grade
-                      ? ` • ${activeAsset.grade_level || activeAsset.grade}`
-                      : ''}
-                  </p>
-                )}
               </div>
               <div className="flex items-center gap-1.5">
                 {isActiveLesson && (
-                  <button type="button" onClick={() => window.print()} className="btn-secondary min-h-[34px] px-2.5 py-1 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => window.print()}
+                    className="btn-secondary min-h-[34px] px-2.5 py-1 text-xs"
+                  >
                     <Printer className="h-3.5 w-3.5" /> In / Lưu PDF
                   </button>
                 )}
@@ -1041,7 +1650,11 @@ export function LibraryPage() {
               {activeAsset ? (
                 <>
                   {activeAsset.mindmap_tree && (
-                    <InteractiveMindmap data={activeAsset.mindmap_tree} title={`Sơ đồ tư duy: ${activeAsset.title}`} height={360} />
+                    <InteractiveMindmap
+                      data={activeAsset.mindmap_tree}
+                      title={`Sơ đồ tư duy: ${activeAsset.title}`}
+                      height={360}
+                    />
                   )}
                   {isActiveLesson ? (
                     <MarkdownRichBlock markdown={activeAsset.content_markdown || ''} />
@@ -1064,11 +1677,17 @@ export function LibraryPage() {
 
       {/* Flag Modal */}
       {flagTarget && (
-        <div className="no-print fixed inset-0 z-[85] flex items-center justify-center bg-zinc-950/50 p-4" onClick={() => setFlagTarget(null)}>
-          <div className="w-full max-w-md rounded-2xl border border-line bg-surface p-6" onClick={(e) => e.stopPropagation()}>
+        <div
+          className="no-print fixed inset-0 z-[85] flex items-center justify-center bg-zinc-950/50 p-4"
+          onClick={() => setFlagTarget(null)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border border-line bg-surface p-6"
+            onClick={(e) => e.stopPropagation()}
+          >
             <h3 className="text-base font-semibold text-ink">Báo cáo nội dung cần kiểm tra</h3>
             <p className="mt-1 text-xs text-ink-muted">{flagTarget.title}</p>
-            <form onSubmit={handleFlagSubmit} className="mt-4 space-y-3">
+            <form onSubmit={(e) => void handleFlagSubmit(e)} className="mt-4 space-y-3">
               <textarea
                 className="input min-h-[84px]"
                 value={flagReason}
@@ -1091,7 +1710,10 @@ export function LibraryPage() {
 
       {/* Create / Edit Asset Modal */}
       {showEditor && (
-        <div className="no-print fixed inset-0 z-[85] flex items-center justify-center bg-zinc-950/55 p-4" onClick={() => setShowEditor(false)}>
+        <div
+          className="no-print fixed inset-0 z-[85] flex items-center justify-center bg-zinc-950/55 p-4"
+          onClick={() => setShowEditor(false)}
+        >
           <div
             className="max-h-[92vh] w-full max-w-3xl overflow-y-auto rounded-2xl border border-line bg-surface p-6"
             onClick={(e) => e.stopPropagation()}
@@ -1108,13 +1730,17 @@ export function LibraryPage() {
                 >
                   {editorPreview ? 'Sửa nội dung' : 'Xem trước'}
                 </button>
-                <button type="button" onClick={() => setShowEditor(false)} className="rounded p-1 text-ink-muted">
+                <button
+                  type="button"
+                  onClick={() => setShowEditor(false)}
+                  className="rounded p-1 text-ink-muted"
+                >
                   <X className="h-4 w-4" />
                 </button>
               </div>
             </div>
 
-            <form onSubmit={handleSaveEditor} className="space-y-3">
+            <form onSubmit={(e) => void handleSaveEditor(e)} className="space-y-3">
               <input
                 className="input"
                 placeholder="Tiêu đề học liệu"
@@ -1126,7 +1752,9 @@ export function LibraryPage() {
                 <select
                   className="input"
                   value={form.asset_type}
-                  onChange={(e) => setForm({ ...form, asset_type: e.target.value as LibraryAssetType })}
+                  onChange={(e) =>
+                    setForm({ ...form, asset_type: e.target.value as LibraryAssetType })
+                  }
                   disabled={Boolean(editingItem)}
                 >
                   <option value="LESSON">Bài giảng / Tài liệu tóm tắt</option>
@@ -1137,7 +1765,11 @@ export function LibraryPage() {
                   value={form.education_level}
                   onChange={(e) => {
                     const lv = e.target.value as EducationLevel;
-                    setForm({ ...form, education_level: lv, grade_level: GRADE_OPTIONS_BY_LEVEL[lv]?.[0] || '' });
+                    setForm({
+                      ...form,
+                      education_level: lv,
+                      grade_level: GRADE_OPTIONS_BY_LEVEL[lv]?.[0] || '',
+                    });
                   }}
                 >
                   {(Object.keys(EDUCATION_LEVEL_LABELS) as EducationLevel[]).map((lv) => (
@@ -1146,7 +1778,11 @@ export function LibraryPage() {
                     </option>
                   ))}
                 </select>
-                <select className="input" value={form.subject} onChange={(e) => setForm({ ...form, subject: e.target.value })}>
+                <select
+                  className="input"
+                  value={form.subject}
+                  onChange={(e) => setForm({ ...form, subject: e.target.value })}
+                >
                   {SUBJECT_OPTIONS.filter((s) => s !== 'Tất cả').map((s) => (
                     <option key={s}>{s}</option>
                   ))}
@@ -1185,7 +1821,11 @@ export function LibraryPage() {
                     <MarkdownRichBlock markdown={form.content} />
                   </div>
                 ) : (
-                  <VirtualLabSandbox html={form.content} title={form.title || 'Xem trước'} source="template_fallback" />
+                  <VirtualLabSandbox
+                    html={form.content}
+                    title={form.title || 'Xem trước'}
+                    source="template_fallback"
+                  />
                 )
               ) : (
                 <textarea

@@ -1,5 +1,6 @@
 use crate::analytics::LeaderboardEntry;
 use crate::models::{Exam, SharedLabItem, SharedLabManifestItem};
+use crate::models_v3::MailDoc;
 use crate::routes::exams::PublicExamMeta;
 use moka::future::Cache;
 use serde::Serialize;
@@ -26,6 +27,9 @@ pub struct AppCache {
     pub shared_library_all_items: Cache<String, Vec<SharedLabItem>>,
     pub ai_cache: Cache<String, (String, String)>,
     pub ai_diagnostic_cache: Cache<String, String>,
+    pub shop_catalog: Cache<String, serde_json::Value>,
+    pub active_global_mails: Cache<String, Vec<MailDoc>>,
+    pub system_config: Cache<String, serde_json::Value>,
     hits: AtomicU64,
     misses: AtomicU64,
 }
@@ -76,6 +80,18 @@ impl AppCache {
             ai_diagnostic_cache: Cache::builder()
                 .max_capacity(150)
                 .time_to_live(Duration::from_secs(1800))
+                .build(),
+            shop_catalog: Cache::builder()
+                .max_capacity(32)
+                .time_to_live(Duration::from_secs(600))
+                .build(),
+            active_global_mails: Cache::builder()
+                .max_capacity(4)
+                .time_to_live(Duration::from_secs(30))
+                .build(),
+            system_config: Cache::builder()
+                .max_capacity(16)
+                .time_to_live(Duration::from_secs(120))
                 .build(),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -130,6 +146,10 @@ impl AppCache {
         self.public_matrices.invalidate_all();
     }
 
+    pub async fn invalidate_global_mails(&self) {
+        self.active_global_mails.invalidate_all();
+    }
+
     pub async fn invalidate_library(&self) {
         self.shared_library_manifest.invalidate_all();
         self.shared_library_list.invalidate_all();
@@ -150,6 +170,9 @@ impl AppCache {
         self.shared_library_all_items.invalidate_all();
         self.ai_cache.invalidate_all();
         self.ai_diagnostic_cache.invalidate_all();
+        self.shop_catalog.invalidate_all();
+        self.active_global_mails.invalidate_all();
+        self.system_config.invalidate_all();
     }
 }
 

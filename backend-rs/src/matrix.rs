@@ -70,7 +70,7 @@ pub fn build_option_permutation(
     let free_positions: Vec<usize> = (0..n).filter(|i| !pinned.contains(i)).collect();
     let mut free_values: Vec<usize> = free_positions.clone();
     shuffle_slice(&mut free_values);
-    for (pos, val) in free_positions.into_iter().zip(free_values.into_iter()) {
+    for (pos, val) in free_positions.into_iter().zip(free_values) {
         order[pos] = val;
     }
     order
@@ -251,14 +251,19 @@ pub fn draw_fresh_sub_exam_questions(pool: &[Question], cfg: &SubExamConfig) -> 
         }
     }
 
-    let target_centi = (cfg.total_score * 100.0).round() as i64;
-    redistribute_points_exact(&mut drawn, target_centi);
+    if let Some(ref sc) = cfg.section_scoring {
+        crate::scoring::apply_section_scoring(&mut drawn, sc)?;
+    } else {
+        let target_centi = (cfg.total_score * 100.0).round() as i64;
+        redistribute_points_exact(&mut drawn, target_centi);
+    }
     Ok(drawn)
 }
 
 /// Resolves sub-exam questions for a student attempt:
 /// - If `fixed_questions` and `fixed_question_ids` contains valid pool entries, reuses those exact IDs.
 /// - Otherwise draws a fresh random subset without duplicates.
+///
 /// Returns `(drawn_questions, newly_fixed_ids_if_drawn)`.
 pub fn draw_sub_exam_questions(
     pool: &[Question],
@@ -280,8 +285,12 @@ pub fn draw_sub_exam_questions(
             }
         }
         if !fixed_list.is_empty() {
-            let target_centi = (cfg.total_score * 100.0).round() as i64;
-            redistribute_points_exact(&mut fixed_list, target_centi);
+            if let Some(ref sc) = cfg.section_scoring {
+                crate::scoring::apply_section_scoring(&mut fixed_list, sc)?;
+            } else {
+                let target_centi = (cfg.total_score * 100.0).round() as i64;
+                redistribute_points_exact(&mut fixed_list, target_centi);
+            }
             return Ok((fixed_list, None));
         }
     }
@@ -418,6 +427,10 @@ pub fn build_attempt_snapshot(
         review_policy: exam.review_policy,
         available_to_ms,
         scoring_rule: exam.scoring_rule.clone(),
+        section_scoring: exam
+            .section_scoring
+            .clone()
+            .or_else(|| sub_cfg.section_scoring.clone()),
         section_order: chosen_order,
         hide_group_titles: sub_cfg.hide_group_titles,
         restart_numbering_per_part: sub_cfg.restart_numbering_per_part,
@@ -440,7 +453,7 @@ pub fn sample_questions_by_matrix(pool: &[Question], rules: &[MatrixRule]) -> Ap
         let chapter_filter = rule
             .chapter
             .as_deref()
-            .map(|c| normalize_vn(c))
+            .map(normalize_vn)
             .filter(|c| !c.is_empty());
 
         let mut candidates: Vec<&Question> = pool
@@ -642,6 +655,7 @@ mod tests {
             anti_cheat_config: AntiCheatConfig::default(),
             shuffle_true_false_items: true,
             scoring_rule: ScoringRule::default(),
+            section_scoring: None,
             matrix_id: None,
             parent_exam_id: None,
             sub_exam_code: None,
@@ -822,6 +836,7 @@ mod tests {
             anti_cheat_config: AntiCheatConfig::default(),
             shuffle_true_false_items: false,
             scoring_rule: ScoringRule::default(),
+            section_scoring: None,
             matrix_id: None,
             parent_exam_id: None,
             sub_exam_code: None,

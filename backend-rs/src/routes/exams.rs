@@ -23,7 +23,8 @@ use crate::matrix::{
     parse_group_id, sample_questions_by_matrix, validate_sub_exam_config,
 };
 use crate::models::{
-    default_duration, default_max_attempts, default_true, now_iso, AnswerEntry, AntiCheatConfig,
+    default_duration, default_max_attempts, default_schema_v1, default_true, now_iso, AnswerEntry,
+    AntiCheatConfig,
     AttemptSnapshot, Exam, ExamAttempt, ExamMatrix, ExamMode, ExamSection, InteractiveGraphSpec,
     LeaderboardConfig, LeaderboardMode, LiveParticipant, ProctorEvent, PublicQuestion,
     PublicTrueFalseSubItem, Question, QuestionBankItem, QuestionTiming, QuestionType,
@@ -50,12 +51,182 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-#[derive(Serialize)]
-pub struct ExamSummary {
-    #[serde(flatten)]
-    pub exam: Exam,
-    pub submission_count: u64,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExamListItem {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub subject: String,
+    #[serde(default)]
+    pub grade: String,
+    #[serde(default)]
+    pub education_level: String,
+    #[serde(default)]
+    pub grade_level: String,
+    pub creator_id: String,
+    #[serde(default)]
+    pub creator_name: String,
+    #[serde(default)]
+    pub class_id: Option<String>,
+    pub share_code: String,
+    #[serde(default)]
+    pub share_code_normalized: Option<String>,
+    #[serde(default)]
+    pub custom_slug: Option<String>,
+    #[serde(default = "default_true")]
+    pub allow_clone: bool,
+    #[serde(default = "default_duration")]
+    pub duration_minutes: u32,
+    #[serde(default = "default_true")]
+    pub shuffle_questions: bool,
+    #[serde(default = "default_true")]
+    pub shuffle_options: bool,
+    #[serde(default)]
+    pub require_login: bool,
+    #[serde(default = "default_true")]
+    pub show_result_immediately: bool,
+    #[serde(default = "default_true")]
+    pub ask_class_name: bool,
+    #[serde(default = "default_max_attempts")]
+    pub max_attempts: u32,
+    #[serde(default = "default_true")]
+    pub is_published: bool,
+    #[serde(default = "default_schema_v1")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub visibility: Visibility,
+    #[serde(default)]
+    pub exam_mode: ExamMode,
+    #[serde(default)]
+    pub review_policy: ReviewPolicy,
+    #[serde(default)]
+    pub leaderboard_mode: LeaderboardMode,
+    #[serde(default = "default_true")]
+    pub leaderboard_public: bool,
+    #[serde(default)]
+    pub leaderboard_config: Option<LeaderboardConfig>,
+    #[serde(default)]
+    pub sub_exam_config: Option<SubExamConfig>,
+    #[serde(default)]
+    pub available_from: Option<String>,
+    #[serde(default)]
+    pub available_to: Option<String>,
+    #[serde(default)]
+    pub anti_cheat_config: AntiCheatConfig,
+    #[serde(default)]
+    pub shuffle_true_false_items: bool,
+    #[serde(default)]
+    pub scoring_rule: ScoringRule,
+    #[serde(default)]
+    pub section_scoring: Option<crate::models::SectionScoringConfig>,
+    #[serde(default)]
+    pub matrix_id: Option<String>,
+    #[serde(default)]
+    pub parent_exam_id: Option<String>,
+    #[serde(default)]
+    pub sub_exam_code: Option<String>,
+    #[serde(default)]
+    pub dynamic_matrix_enabled: bool,
+    #[serde(default)]
+    pub has_password: bool,
+    #[serde(default)]
     pub question_count: usize,
+    #[serde(default)]
+    pub submission_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub questions: Option<Vec<Question>>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Deserialize, Default)]
+pub struct ListExamsQuery {
+    pub cursor: Option<String>,
+    pub limit: Option<u64>,
+    pub search: Option<String>,
+    pub include_questions: Option<bool>,
+    pub paginated: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct MySubmissionsQuery {
+    pub summary: Option<bool>,
+    pub limit: Option<i64>,
+}
+
+pub fn encode_exam_cursor(created_at: &str, id: &str) -> String {
+    format!("{created_at}|{id}")
+}
+
+pub fn decode_exam_cursor(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    let (ts, id) = trimmed.split_once('|')?;
+    if ts.trim().is_empty() || id.trim().is_empty() {
+        return None;
+    }
+    Some((ts.trim().to_string(), id.trim().to_string()))
+}
+
+#[allow(dead_code)]
+pub fn exam_to_list_item(exam: &Exam, submission_count: u64, include_questions: bool) -> ExamListItem {
+    ExamListItem {
+        id: exam.id.clone(),
+        title: exam.title.clone(),
+        description: exam.description.clone(),
+        subject: exam.subject.clone(),
+        grade: exam.grade.clone(),
+        education_level: exam.education_level.clone(),
+        grade_level: exam.grade_level.clone(),
+        creator_id: exam.creator_id.clone(),
+        creator_name: exam.creator_name.clone(),
+        class_id: exam.class_id.clone(),
+        share_code: exam.share_code.clone(),
+        share_code_normalized: exam.share_code_normalized.clone(),
+        custom_slug: exam.custom_slug.clone(),
+        allow_clone: exam.allow_clone,
+        duration_minutes: exam.duration_minutes,
+        shuffle_questions: exam.shuffle_questions,
+        shuffle_options: exam.shuffle_options,
+        require_login: exam.require_login,
+        show_result_immediately: exam.show_result_immediately,
+        ask_class_name: exam.ask_class_name,
+        max_attempts: exam.max_attempts,
+        is_published: exam.is_published,
+        schema_version: exam.schema_version,
+        visibility: exam.visibility,
+        exam_mode: exam.exam_mode,
+        review_policy: exam.review_policy,
+        leaderboard_mode: exam.leaderboard_mode,
+        leaderboard_public: exam.leaderboard_public,
+        leaderboard_config: exam.leaderboard_config.clone(),
+        sub_exam_config: exam.sub_exam_config.clone(),
+        available_from: exam.available_from.clone(),
+        available_to: exam.available_to.clone(),
+        anti_cheat_config: exam.anti_cheat_config.clone(),
+        shuffle_true_false_items: exam.shuffle_true_false_items,
+        scoring_rule: exam.scoring_rule.clone(),
+        section_scoring: exam.section_scoring.clone(),
+        matrix_id: exam.matrix_id.clone(),
+        parent_exam_id: exam.parent_exam_id.clone(),
+        sub_exam_code: exam.sub_exam_code.clone(),
+        dynamic_matrix_enabled: exam.dynamic_matrix_enabled,
+        has_password: exam
+            .access_password_hash
+            .as_deref()
+            .map(|s| !s.is_empty())
+            .unwrap_or(false),
+        question_count: exam.questions.len(),
+        submission_count,
+        questions: if include_questions {
+            Some(exam.questions.clone())
+        } else {
+            None
+        },
+        created_at: exam.created_at.clone(),
+        updated_at: exam.updated_at.clone(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -126,6 +297,8 @@ pub struct CreateExamRequest {
     #[serde(default)]
     pub scoring_rule: Option<ScoringRule>,
     #[serde(default)]
+    pub section_scoring: Option<crate::models::SectionScoringConfig>,
+    #[serde(default)]
     pub matrix_id: Option<String>,
     #[serde(default)]
     pub dynamic_matrix_enabled: Option<bool>,
@@ -166,6 +339,7 @@ pub struct UpdateExamRequest {
     pub anti_cheat_config: Option<AntiCheatConfig>,
     pub shuffle_true_false_items: Option<bool>,
     pub scoring_rule: Option<ScoringRule>,
+    pub section_scoring: Option<crate::models::SectionScoringConfig>,
     pub matrix_id: Option<String>,
     pub dynamic_matrix_enabled: Option<bool>,
 }
@@ -400,34 +574,158 @@ pub struct ExplainQuestionRequest {
 pub async fn list_exams(
     State(state): State<AppState>,
     auth: AuthUser,
-) -> AppResult<Json<Vec<ExamSummary>>> {
+    Query(q): Query<ListExamsQuery>,
+) -> AppResult<Response> {
     // Both TEACHER & STUDENT can list exams they created; ADMIN sees all.
+    // Projected aggregation omits `questions[]` by default and batches submission counts in 1 query!
     let db = state.db.get().await?;
-    let filter = if auth.user.role == Role::Admin {
+    let mut base_filter = if auth.user.role == Role::Admin {
         doc! {}
     } else {
         doc! { "creator_id": &auth.user.id }
     };
-    let exams = db
-        .collection::<Exam>("exams")
-        .find(filter)
-        .sort(doc! { "created_at": -1 })
+
+    if let Some(search) = q.search.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let escaped = regex::escape(search);
+        base_filter.insert(
+            "$or",
+            vec![
+                doc! { "title": { "$regex": &escaped, "$options": "i" } },
+                doc! { "subject": { "$regex": &escaped, "$options": "i" } },
+                doc! { "share_code": { "$regex": &escaped, "$options": "i" } },
+            ],
+        );
+    }
+
+    let exams_col = db.collection::<mongodb::bson::Document>("exams");
+    let total = exams_col.count_documents(base_filter.clone()).await.unwrap_or(0);
+
+    let mut page_filter = base_filter;
+    if let Some((cursor_ts, cursor_id)) = q.cursor.as_deref().and_then(decode_exam_cursor) {
+        let cursor_cond = doc! {
+            "$or": [
+                { "created_at": { "$lt": &cursor_ts } },
+                { "created_at": &cursor_ts, "id": { "$lt": &cursor_id } },
+            ]
+        };
+        if page_filter.is_empty() {
+            page_filter = cursor_cond;
+        } else {
+            page_filter = doc! { "$and": [page_filter, cursor_cond] };
+        }
+    }
+
+    let include_questions = q.include_questions.unwrap_or(false);
+    let paginated = q.paginated.unwrap_or(false) || q.cursor.is_some();
+    let limit = q.limit.unwrap_or(if paginated { 24 } else { 100 }).clamp(1, 200);
+
+    let mut pipeline = vec![
+        doc! { "$match": page_filter },
+        doc! { "$sort": { "created_at": -1, "id": -1 } },
+        doc! { "$limit": (limit + 1) as i64 },
+        doc! {
+            "$addFields": {
+                "question_count": { "$size": { "$ifNull": ["$questions", []] } },
+                "has_password": {
+                    "$gt": [
+                        { "$strLenCP": { "$ifNull": ["$access_password_hash", ""] } },
+                        0
+                    ]
+                }
+            }
+        },
+    ];
+    if include_questions {
+        pipeline.push(doc! { "$project": { "access_password_hash": 0 } });
+    } else {
+        pipeline.push(doc! { "$project": { "questions": 0, "access_password_hash": 0 } });
+    }
+
+    let raw_docs = exams_col
+        .aggregate(pipeline)
         .await?
-        .try_collect::<Vec<_>>()
+        .try_collect::<Vec<mongodb::bson::Document>>()
         .await?;
 
-    let subs_col = db.collection::<mongodb::bson::Document>("submissions");
-    let mut out = Vec::with_capacity(exams.len());
-    for exam in exams {
-        let count = subs_col.count_documents(doc! { "exam_id": &exam.id }).await.unwrap_or(0);
-        let qcount = exam.questions.len();
-        out.push(ExamSummary {
-            exam,
-            submission_count: count,
-            question_count: qcount,
-        });
+    let has_more = raw_docs.len() > limit as usize;
+    let mut items: Vec<ExamListItem> = Vec::with_capacity(raw_docs.len().min(limit as usize));
+    for doc_item in raw_docs.into_iter().take(limit as usize) {
+        match mongodb::bson::from_document::<ExamListItem>(doc_item) {
+            Ok(mut item) => {
+                if !include_questions {
+                    item.questions = None;
+                }
+                items.push(item);
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "Skipped malformed exam doc in list_exams");
+            }
+        }
     }
-    Ok(Json(out))
+
+    // Batch all submission counts in ONE single aggregation (eliminates N+1!)
+    if !items.is_empty() {
+        let exam_ids: Vec<String> = items.iter().map(|it| it.id.clone()).collect();
+        let count_pipeline = vec![
+            doc! { "$match": { "exam_id": { "$in": &exam_ids } } },
+            doc! { "$group": { "_id": "$exam_id", "count": { "$sum": 1_i64 } } },
+        ];
+        if let Ok(cursor) = db
+            .collection::<mongodb::bson::Document>("submissions")
+            .aggregate(count_pipeline)
+            .await
+        {
+            if let Ok(rows) = cursor.try_collect::<Vec<mongodb::bson::Document>>().await {
+                let mut counts: HashMap<String, u64> = HashMap::with_capacity(rows.len());
+                for row in rows {
+                    if let Ok(eid) = row.get_str("_id") {
+                        let cnt = row
+                            .get_i64("count")
+                            .map(|c| c.max(0) as u64)
+                            .or_else(|_| row.get_i32("count").map(|c| c.max(0) as u64))
+                            .unwrap_or(0);
+                        counts.insert(eid.to_string(), cnt);
+                    }
+                }
+                for item in &mut items {
+                    item.submission_count = counts.get(&item.id).copied().unwrap_or(0);
+                }
+            }
+        }
+    }
+
+    let next_cursor = if has_more {
+        items
+            .last()
+            .map(|last| encode_exam_cursor(&last.created_at, &last.id))
+    } else {
+        None
+    };
+
+    let mut resp = if paginated {
+        Json(json!({
+            "items": items,
+            "exams": items,
+            "next_cursor": next_cursor,
+            "has_more": has_more,
+            "total": total,
+        }))
+        .into_response()
+    } else {
+        Json(items).into_response()
+    };
+
+    if let Ok(hv) = header::HeaderValue::from_str(&total.to_string()) {
+        resp.headers_mut()
+            .insert(header::HeaderName::from_static("x-total-count"), hv);
+    }
+    if let Some(ref cur) = next_cursor {
+        if let Ok(hv) = header::HeaderValue::from_str(cur) {
+            resp.headers_mut()
+                .insert(header::HeaderName::from_static("x-next-cursor"), hv);
+        }
+    }
+    Ok(resp)
 }
 
 pub async fn create_exam(
@@ -440,7 +738,10 @@ pub async fn create_exam(
     if title.is_empty() {
         return Err(AppError::bad_request("Vui lòng nhập tiêu đề đề thi."));
     }
-    let questions = sanitize_questions(req.questions)?;
+    let mut questions = sanitize_questions(req.questions)?;
+    if let Some(ref sec_scoring) = req.section_scoring {
+        crate::scoring::apply_section_scoring(&mut questions, sec_scoring)?;
+    }
 
     // Resolve leaderboard_config cleanly (supports both legacy fields & v2.6 priority order)
     let lb_cfg = match req.leaderboard_config {
@@ -551,6 +852,7 @@ pub async fn create_exam(
         anti_cheat_config: req.anti_cheat_config.unwrap_or_default(),
         shuffle_true_false_items: req.shuffle_true_false_items.unwrap_or(false),
         scoring_rule: req.scoring_rule.unwrap_or_default(),
+        section_scoring: req.section_scoring,
         matrix_id: req.matrix_id.filter(|s| !s.trim().is_empty()),
         parent_exam_id: None,
         sub_exam_code: None,
@@ -934,6 +1236,15 @@ pub async fn update_exam(
             set_doc.insert("scoring_rule", b);
         }
     }
+    let effective_section_scoring = req
+        .section_scoring
+        .clone()
+        .or_else(|| existing.section_scoring.clone());
+    if let Some(ref sc) = req.section_scoring {
+        if let Ok(b) = mongodb::bson::to_bson(sc) {
+            set_doc.insert("section_scoring", b);
+        }
+    }
     if let Some(v) = req.matrix_id {
         if v.trim().is_empty() {
             set_doc.insert("matrix_id", mongodb::bson::Bson::Null);
@@ -945,7 +1256,15 @@ pub async fn update_exam(
         set_doc.insert("dynamic_matrix_enabled", v);
     }
     let sanitized_questions_opt = if let Some(qs) = req.questions {
-        Some(sanitize_questions(qs)?)
+        let mut clean = sanitize_questions(qs)?;
+        if let Some(ref sc) = effective_section_scoring {
+            crate::scoring::apply_section_scoring(&mut clean, sc)?;
+        }
+        Some(clean)
+    } else if let Some(ref sc) = req.section_scoring {
+        let mut clean = existing.questions.clone();
+        crate::scoring::apply_section_scoring(&mut clean, sc)?;
+        Some(clean)
     } else {
         None
     };
@@ -1109,20 +1428,106 @@ pub async fn duplicate_exam(
 
 pub async fn featured_exams(State(state): State<AppState>) -> AppResult<Json<Vec<PublicExamMeta>>> {
     let db = state.db.get().await?;
-    let col = db.collection::<Exam>("exams");
-    // Return real published public exams only — zero hardcoded seed codes (empty [] if none).
-    let exams = col
-        .find(doc! {
-            "is_published": true,
-            "visibility": { "$in": ["PUBLIC_COMMUNITY", "LINK_ONLY"] }
-        })
-        .sort(doc! { "created_at": -1 })
-        .limit(12)
+    let col = db.collection::<mongodb::bson::Document>("exams");
+    // Return lightweight projected public exam cards (omits full `questions[]` array!).
+    let pipeline = vec![
+        doc! {
+            "$match": {
+                "is_published": true,
+                "visibility": { "$in": ["PUBLIC_COMMUNITY", "LINK_ONLY"] }
+            }
+        },
+        doc! { "$sort": { "created_at": -1 } },
+        doc! { "$limit": 12_i64 },
+        doc! {
+            "$addFields": {
+                "question_count": { "$size": { "$ifNull": ["$questions", []] } },
+                "has_password": {
+                    "$gt": [
+                        { "$strLenCP": { "$ifNull": ["$access_password_hash", ""] } },
+                        0
+                    ]
+                }
+            }
+        },
+        doc! { "$project": { "questions": 0, "access_password_hash": 0 } },
+    ];
+
+    let raw_docs = col
+        .aggregate(pipeline)
         .await?
-        .try_collect::<Vec<_>>()
+        .try_collect::<Vec<mongodb::bson::Document>>()
         .await?;
 
-    let metas = exams.into_iter().map(exam_to_public_meta).collect();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let mut metas = Vec::with_capacity(raw_docs.len());
+    for raw in raw_docs {
+        if let Ok(item) = mongodb::bson::from_document::<ExamListItem>(raw) {
+            let lb_cfg = item
+                .leaderboard_config
+                .clone()
+                .map(|c| c.normalized())
+                .unwrap_or_else(|| {
+                    LeaderboardConfig::from_legacy(item.leaderboard_mode, item.leaderboard_public)
+                });
+            let sub_cfg = item.sub_exam_config.clone().unwrap_or_default();
+            let effective_q_count = if sub_cfg.enabled {
+                match sub_cfg.mode {
+                    SubExamMode::Total => sub_cfg.question_count.min(item.question_count),
+                    SubExamMode::ByGroup => sub_cfg
+                        .group_counts
+                        .iter()
+                        .filter(|g| parse_group_id(&g.group_id).is_some())
+                        .map(|g| g.count)
+                        .sum::<usize>()
+                        .min(item.question_count),
+                }
+            } else {
+                item.question_count
+            };
+            metas.push(PublicExamMeta {
+                id: item.id,
+                title: item.title,
+                description: item.description,
+                subject: item.subject,
+                grade: item.grade,
+                share_code: item.share_code,
+                duration_minutes: item.duration_minutes,
+                shuffle_questions: item.shuffle_questions,
+                shuffle_options: item.shuffle_options,
+                shuffle_true_false_items: item.shuffle_true_false_items,
+                require_login: item.require_login,
+                show_result_immediately: item.show_result_immediately,
+                ask_class_name: item.ask_class_name,
+                max_attempts: item.max_attempts,
+                is_published: item.is_published,
+                question_count: effective_q_count,
+                questions: Vec::new(),
+                schema_version: item.schema_version,
+                visibility: item.visibility,
+                exam_mode: item.exam_mode,
+                review_policy: item.review_policy,
+                leaderboard_mode: lb_cfg.primary_as_legacy_mode(),
+                leaderboard_public: lb_cfg.enabled,
+                leaderboard_config: lb_cfg,
+                sub_exam_enabled: sub_cfg.enabled,
+                sub_exam_question_count: effective_q_count,
+                sub_exam_total_score: if sub_cfg.enabled {
+                    Some(sub_cfg.total_score)
+                } else {
+                    None
+                },
+                has_password: item.has_password,
+                available_from: item.available_from,
+                available_to: item.available_to,
+                server_time_ms: now_ms,
+                anti_cheat_config: item.anti_cheat_config,
+                scoring_rule: item.scoring_rule,
+                dynamic_matrix_enabled: item.dynamic_matrix_enabled,
+                creator_name: item.creator_name,
+            });
+        }
+    }
     Ok(Json(metas))
 }
 
@@ -1787,11 +2192,19 @@ pub async fn submit_public_exam(
         }
     }
 
-    if student_id.is_some() {
+    if let Some(ref sid) = student_id {
         state.worker.try_send(BgJob::RecordMistakes {
             submission_id: submission_id.clone(),
             attempt_id: attempt.attempt_id.clone(),
         });
+        let _ = crate::routes::quests::record_quest_action(
+            &db,
+            &state.realtime,
+            sid,
+            "exam_submit",
+            1,
+        )
+        .await;
     }
 
     state.worker.try_send(BgJob::InvalidateLeaderboard {
@@ -2050,16 +2463,24 @@ pub async fn export_csv(
 pub async fn my_submissions(
     State(state): State<AppState>,
     auth: AuthUser,
+    Query(q): Query<MySubmissionsQuery>,
 ) -> AppResult<Json<Vec<Submission>>> {
     let db = state.db.get().await?;
-    let subs = db
-        .collection::<Submission>("submissions")
+    let limit = q.limit.unwrap_or(200).clamp(1, 200);
+    let col = db.collection::<Submission>("submissions");
+    let mut find = col
         .find(doc! { "student_id": &auth.user.id })
         .sort(doc! { "submitted_at": -1 })
-        .limit(200)
-        .await?
-        .try_collect::<Vec<_>>()
-        .await?;
+        .limit(limit);
+    if q.summary.unwrap_or(false) {
+        find = find.projection(doc! {
+            "question_results": 0,
+            "answers": 0,
+            "question_timings": 0,
+            "cheat_logs": 0
+        });
+    }
+    let subs = find.await?.try_collect::<Vec<_>>().await?;
     Ok(Json(subs))
 }
 
@@ -2172,7 +2593,7 @@ fn build_explain_prompt_and_cache_key(req: &ExplainQuestionRequest) -> (String, 
                     .to_string()
             };
             let body = format!(
-                "Dạng câu hỏi: Phần III — Trả lời ngắn (chuẩn A50)\nHọc sinh trả lời: {user_ans}\nĐáp án đúng: {cor_ans}\nNội dung:\n{}\nHãy trình bày các bước tính ngắn gọn ra đúng kết quả và lưu ý quy tắc làm tròn / ghi đáp số A50.",
+                "Dạng câu hỏi: Phần III — Trả lời ngắn\nHọc sinh trả lời: {user_ans}\nĐáp án đúng: {cor_ans}\nNội dung:\n{}\nHãy trình bày các bước tính ngắn gọn ra đúng kết quả và lưu ý quy tắc làm tròn / ghi đáp số đúng định dạng trả lời ngắn (tối đa 4 ký tự).",
                 req.question_content
             );
             let fb = format!(
@@ -2214,11 +2635,15 @@ fn build_explain_prompt_and_cache_key(req: &ExplainQuestionRequest) -> (String, 
         },
         wrap_untrusted_input(&body_block)
     );
-    let cache_key = format!(
-        "explain_v2|{}|{ans_tag}|{}",
-        req.subject.to_ascii_lowercase(),
-        req.question_content.trim()
-    );
+    let norm_content = crate::matching::normalize_vn(&req.question_content);
+    let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
+    sha2::Digest::update(&mut hasher, b"explain_v3|");
+    sha2::Digest::update(&mut hasher, req.subject.trim().to_ascii_lowercase().as_bytes());
+    sha2::Digest::update(&mut hasher, b"|");
+    sha2::Digest::update(&mut hasher, ans_tag.as_bytes());
+    sha2::Digest::update(&mut hasher, b"|");
+    sha2::Digest::update(&mut hasher, norm_content.as_bytes());
+    let cache_key = format!("explain_v3:{}", hex::encode(sha2::Digest::finalize(hasher)));
     (prompt, cache_key, fallback_hint)
 }
 
@@ -2241,10 +2666,39 @@ pub async fn explain_question(
     }
     state.cache.record_miss();
 
+    // L2 Persistent MongoDB `ai_content_cache` (14-day TTL) lookup by normalized question hash
+    if let Ok(db) = state.db.get().await {
+        if let Ok(Some(hit_doc)) = db
+            .collection::<crate::models::AiContentCacheEntry>("ai_content_cache")
+            .find_one(doc! { "cache_key": &cache_key })
+            .await
+        {
+            let _ = db
+                .collection::<crate::models::AiContentCacheEntry>("ai_content_cache")
+                .update_one(
+                    doc! { "cache_key": &cache_key },
+                    doc! { "$inc": { "hit_count": 1_i64 } },
+                )
+                .await;
+            state
+                .cache
+                .ai_cache
+                .insert(cache_key.clone(), (hit_doc.payload_json.clone(), "ai_db_cache".to_string()))
+                .await;
+            return Ok(Json(json!({
+                "explanation": hit_doc.payload_json,
+                "explanation_markdown": hit_doc.payload_json,
+                "source": "ai_db_cache"
+            })));
+        }
+    }
+
     let gemini = state.gemini.clone();
     let cache = state.cache.clone();
+    let db_mgr = state.db.clone();
     let prompt_c = prompt.clone();
     let key_c = cache_key.clone();
+    let subj_c = req.subject.clone();
     let sf_res = state
         .singleflight_text
         .run(cache_key, move || async move {
@@ -2254,8 +2708,26 @@ pub async fn explain_question(
             let clean = text.trim().to_string();
             cache
                 .ai_cache
-                .insert(key_c, (clean.clone(), "ai".to_string()))
+                .insert(key_c.clone(), (clean.clone(), "ai".to_string()))
                 .await;
+            if let Ok(db) = db_mgr.get().await {
+                let entry = crate::models::AiContentCacheEntry {
+                    cache_key: key_c,
+                    normalized_topic: subj_c,
+                    level: "explain".to_string(),
+                    goal: "mistake".to_string(),
+                    version: "v3".to_string(),
+                    payload_json: clean.clone(),
+                    source: "ai".to_string(),
+                    hit_count: 1,
+                    created_at: BsonDateTime::now(),
+                };
+                let _ = db
+                    .collection::<crate::models::AiContentCacheEntry>("ai_content_cache")
+                    .replace_one(doc! { "cache_key": &entry.cache_key }, &entry)
+                    .upsert(true)
+                    .await;
+            }
             Ok(clean)
         })
         .await;
@@ -2394,7 +2866,7 @@ pub async fn check_exam_code(
     let mut suggestions = Vec::new();
     if !available {
         for suffix in [
-            format!("2026"),
+            "2026".to_string(),
             generate_short_code(4).to_ascii_lowercase(),
             generate_short_code(5).to_ascii_lowercase(),
         ] {
@@ -3132,7 +3604,7 @@ fn parse_questions_from_json(arr: &[serde_json::Value]) -> Vec<Question> {
 
 fn fallback_exam_questions(topic: &str, subject: &str, count: usize) -> Vec<Question> {
     let t = if topic.trim().is_empty() { "chủ đề bài học" } else { topic.trim() };
-    let templates = vec![
+    let templates = [
         (
             format!("Phát biểu nào mô tả đúng nhất bản chất của {t}?"),
             vec![
@@ -3373,6 +3845,7 @@ mod tests {
             anti_cheat_config: AntiCheatConfig::default(),
             shuffle_true_false_items: false,
             scoring_rule: ScoringRule::default(),
+            section_scoring: None,
             matrix_id: None,
             parent_exam_id: None,
             sub_exam_code: None,
@@ -3494,7 +3967,7 @@ mod tests {
         exam.questions[0].correct_index = 3;
         exam.questions[2].accepted_answers = vec!["999".into()];
 
-        let ans = vec![
+        let ans = [
             AnswerEntry::mcq("q1".into(), Some(1)),
             AnswerEntry {
                 question_id: "q3".into(),
@@ -3530,5 +4003,94 @@ mod tests {
         assert_eq!(evaluate_review_access(ReviewPolicy::AfterDeadline, future, 1_000), ReviewAccessLevel::ScoreOnly);
         assert_eq!(evaluate_review_access(ReviewPolicy::AfterDeadline, future, 2_000_000), ReviewAccessLevel::Full);
         assert_eq!(evaluate_review_access(ReviewPolicy::Disabled, future, 9_999_999), ReviewAccessLevel::Disabled);
+    }
+
+    #[test]
+    fn projected_exam_list_item_omits_questions_and_supports_cursor_roundtrip() {
+        let mut exam = rich_exam_with_secrets();
+        // Inflate question content to simulate real 40-question exam payload (>40KB)
+        for i in 0..40 {
+            let mut q = exam.questions[0].clone();
+            q.id = format!("bulk-q-{i}");
+            q.content = format!("Câu hỏi {i}: {}", "Nội dung đề thi chi tiết dài ".repeat(30));
+            exam.questions.push(q);
+        }
+        let full_bytes = serde_json::to_vec(&exam).expect("full exam json").len();
+        let projected = exam_to_list_item(&exam, 17, false);
+        let projected_json = serde_json::to_string(&projected).expect("projected json");
+
+        assert!(full_bytes > 30_000, "full exam should be heavy: {full_bytes}");
+        assert!(
+            projected_json.len() < 2_000,
+            "projected item must stay lightweight (<2KB), got {}",
+            projected_json.len()
+        );
+        assert!(!projected_json.contains("\"questions\""));
+        assert!(!projected_json.contains("SECRET_MCQ_EXPLANATION"));
+        assert!(!projected_json.contains("SUPER_SECRET_HASH"));
+        assert_eq!(projected.question_count, 44);
+        assert_eq!(projected.submission_count, 17);
+        assert!(projected.has_password);
+
+        let cur = encode_exam_cursor(&exam.created_at, &exam.id);
+        assert_eq!(
+            decode_exam_cursor(&cur),
+            Some((exam.created_at.clone(), exam.id.clone()))
+        );
+        assert_eq!(decode_exam_cursor("invalid-cursor"), None);
+    }
+
+    #[test]
+    fn section_scoring_mode1_and_mode2_are_exact_without_float_drift() {
+        use crate::models::{SectionScoringConfig, SectionScoringMode};
+        let mut exam = rich_exam_with_secrets();
+        // Add 2 more Part I MCQs -> 3 Part I, 1 Part II, 1 Part III, 1 Part IV
+        for i in 0..2 {
+            let mut q = exam.questions[0].clone();
+            q.id = format!("p1-extra-{i}");
+            exam.questions.push(q);
+        }
+
+        // Mode 1: per_section_total (3.0 + 4.0 + 1.5 + 1.5 = 10.000 pts = 10_000 milli)
+        let mut totals = HashMap::new();
+        totals.insert(ExamSection::PartI, 3_000);
+        totals.insert(ExamSection::PartIi, 4_000);
+        totals.insert(ExamSection::PartIii, 1_500);
+        totals.insert(ExamSection::PartIv, 1_500);
+        let cfg1 = SectionScoringConfig {
+            mode: SectionScoringMode::PerSectionTotal,
+            section_totals_milli: totals,
+            per_question_milli: HashMap::new(),
+            tf_tiers_milli: [0, 100, 250, 500, 1000],
+        };
+        let total_milli = crate::scoring::apply_section_scoring(&mut exam.questions, &cfg1)
+            .expect("apply mode 1");
+        assert_eq!(total_milli, 10_000);
+        let sum_centi: i64 = exam.questions.iter().map(|q| q.effective_points_centi()).sum();
+        assert_eq!(sum_centi, 1_000);
+
+        // Mode 2: per_question_by_part + custom Part II tiers
+        let mut per_q = HashMap::new();
+        per_q.insert(ExamSection::PartI, 250); // 3 * 0.25 = 0.75
+        per_q.insert(ExamSection::PartIi, 1_000); // 1 * 1.00 = 1.00
+        per_q.insert(ExamSection::PartIii, 500); // 1 * 0.50 = 0.50
+        per_q.insert(ExamSection::PartIv, 2_000); // 1 * 2.00 = 2.00
+        let cfg2 = SectionScoringConfig {
+            mode: SectionScoringMode::PerQuestionByPart,
+            section_totals_milli: HashMap::new(),
+            per_question_milli: per_q,
+            tf_tiers_milli: [0, 200, 400, 700, 1000],
+        };
+        let total_milli2 = crate::scoring::apply_section_scoring(&mut exam.questions, &cfg2)
+            .expect("apply mode 2");
+        assert_eq!(total_milli2, 4_250);
+        assert_eq!(
+            crate::scoring::score_true_false_group_milli(3, &cfg2.tf_tiers_milli, 1_000),
+            700
+        );
+        assert_eq!(
+            crate::scoring::milli_to_decimal(total_milli2).to_string(),
+            "4.250"
+        );
     }
 }

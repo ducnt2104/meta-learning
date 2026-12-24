@@ -74,7 +74,7 @@ pub async fn create_feedback(
 ) -> AppResult<Json<FeedbackItem>> {
     let message = req.message.trim().to_string();
     let msg_chars = message.chars().count();
-    if msg_chars < 5 || msg_chars > 2000 {
+    if !(5..=2000).contains(&msg_chars) {
         return Err(AppError::validation(
             "INVALID_MESSAGE",
             "Nội dung góp ý / báo lỗi phải từ 5 đến 2000 ký tự.",

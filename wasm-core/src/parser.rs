@@ -190,7 +190,7 @@ fn parse_answer_key_section(lines: &[&str]) -> HashMap<usize, usize> {
         }
 
         let cells: Vec<&str> = line
-            .split(|c: char| c == '|' || c == '\t' || c == ';' || c == ',')
+            .split(['|', '\t', ';', ','])
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .collect();
@@ -219,7 +219,7 @@ fn parse_answer_key_section(lines: &[&str]) -> HashMap<usize, usize> {
             if next_idx < lines.len() {
                 let nline = lines[next_idx].trim();
                 let ncells: Vec<&str> = nline
-                    .split(|c: char| c == '|' || c == '\t' || c == ';' || c == ',')
+                    .split(['|', '\t', ';', ','])
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .collect();

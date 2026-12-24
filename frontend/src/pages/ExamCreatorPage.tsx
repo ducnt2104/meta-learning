@@ -28,6 +28,7 @@ import {
 } from 'lucide-react';
 import { Layout } from '@/components/Layout';
 import { ExamQuestionEditor } from '@/components/ExamQuestionEditor';
+import { SectionScoringPanel } from '@/components/SectionScoringPanel';
 import { ImportPreviewModal, type UnifiedImportPreview } from '@/components/ImportPreviewModal';
 import { LoadingSpinner } from '@/components/EmptyState';
 import { useAuth } from '@/contexts/AuthContext';
@@ -61,6 +62,7 @@ import type {
   QuestionBank,
   ReviewPolicy,
   ScoringRule,
+  SectionScoringConfig,
   ShuffleGroupsMode,
   SubExamConfig,
   Visibility,
@@ -70,6 +72,7 @@ import {
   DEFAULT_ANTI_CHEAT,
   DEFAULT_LEADERBOARD_CONFIG,
   DEFAULT_SCORING_RULE,
+  DEFAULT_SECTION_SCORING_CONFIG,
   DEFAULT_SUB_EXAM_CONFIG,
   LEADERBOARD_CRITERION_LABELS,
   LEADERBOARD_TIE_BREAKER_LABELS,
@@ -143,6 +146,9 @@ export function ExamCreatorPage() {
   const [availableTo, setAvailableTo] = useState('');
   const [antiCheat, setAntiCheat] = useState<AntiCheatConfig>(DEFAULT_ANTI_CHEAT);
   const [scoringRule, setScoringRule] = useState<ScoringRule>(DEFAULT_SCORING_RULE);
+  const [sectionScoring, setSectionScoring] = useState<SectionScoringConfig>(
+    DEFAULT_SECTION_SCORING_CONFIG
+  );
   const [questions, setQuestions] = useState<Question[]>([]);
   const [banks, setBanks] = useState<QuestionBank[]>([]);
 
@@ -223,6 +229,17 @@ export function ExamCreatorPage() {
         setAvailableTo(res.available_to ? res.available_to.slice(0, 16) : '');
         if (res.anti_cheat_config) setAntiCheat(res.anti_cheat_config);
         if (res.scoring_rule) setScoringRule(res.scoring_rule);
+        if (res.section_scoring) {
+          setSectionScoring(res.section_scoring);
+        } else if (res.scoring_rule?.true_false_points_centi?.length === 5) {
+          const tiersMilli = res.scoring_rule.true_false_points_centi.map(
+            (c) => Math.round(c * 10)
+          ) as [number, number, number, number, number];
+          setSectionScoring((prev) => ({
+            ...prev,
+            tf_tiers_milli: tiersMilli,
+          }));
+        }
         setQuestions(Array.isArray(res.questions) ? res.questions : []);
       } catch (err) {
         toast.error(err instanceof Error ? err.message : 'Không tải được đề thi.');
@@ -542,6 +559,64 @@ export function ExamCreatorPage() {
     });
   };
 
+  const subExamSectionCounts: Record<ExamSection, number> = (() => {
+    if (!subExamConfig.enabled) return sectionCounts;
+    if (subExamConfig.mode === 'by_group') {
+      return {
+        PART_I: getGroupCount('PART_I'),
+        PART_II: getGroupCount('PART_II'),
+        PART_III: getGroupCount('PART_III'),
+        PART_IV: getGroupCount('PART_IV'),
+      };
+    }
+    const totalAvail = questions.length;
+    const req = Math.min(totalAvail, Math.max(0, subExamConfig.question_count || 0));
+    if (totalAvail <= 0 || req <= 0) {
+      return { PART_I: 0, PART_II: 0, PART_III: 0, PART_IV: 0 };
+    }
+    const out: Record<ExamSection, number> = { PART_I: 0, PART_II: 0, PART_III: 0, PART_IV: 0 };
+    let assigned = 0;
+    const activeSecs = (['PART_I', 'PART_II', 'PART_III', 'PART_IV'] as ExamSection[]).filter(
+      (s) => sectionCounts[s] > 0
+    );
+    activeSecs.forEach((sec, idx) => {
+      if (idx === activeSecs.length - 1) {
+        out[sec] = Math.max(0, req - assigned);
+      } else {
+        const share = Math.min(sectionCounts[sec], Math.round((req * sectionCounts[sec]) / totalAvail));
+        out[sec] = share;
+        assigned += share;
+      }
+    });
+    return out;
+  })();
+
+  const handleMainSectionScoringChange = (next: SectionScoringConfig) => {
+    setSectionScoring(next);
+    if (Array.isArray(next.tf_tiers_milli) && next.tf_tiers_milli.length === 5) {
+      setScoringRule({
+        true_false_points_centi: next.tf_tiers_milli.map((m) =>
+          Math.round(m / 10)
+        ) as [number, number, number, number, number],
+      });
+    }
+  };
+
+  const applySectionScoringToQuestions = (perQuestionPointsMilli: Record<string, number>) => {
+    let changed = 0;
+    setQuestions((prev) =>
+      prev.map((q) => {
+        const milli = perQuestionPointsMilli[q.id];
+        if (typeof milli === 'number' && Number.isFinite(milli)) {
+          changed += 1;
+          return { ...q, points_centi: Math.round(milli / 10) };
+        }
+        return q;
+      })
+    );
+    toast.success(`Đã đồng bộ điểm theo phần cho ${changed} câu hỏi.`);
+  };
+
   const handleRedrawFixed = async () => {
     if (!isEditing || !id) {
       setSubExamConfig((prev) => ({ ...prev, fixed_questions: true, fixed_question_ids: [] }));
@@ -640,6 +715,7 @@ export function ExamCreatorPage() {
         available_to: availableTo ? new Date(availableTo).toISOString() : '',
         anti_cheat_config: antiCheat,
         scoring_rule: scoringRule,
+        section_scoring: sectionScoring,
         questions,
         is_published: true,
       };
@@ -662,7 +738,7 @@ export function ExamCreatorPage() {
           idempotencyKey: `create_exam_${created?.id || Date.now()}`,
           label: 'Tạo đề thi mới (+35 MLC)',
         });
-        toast.success('Đã xuất bản đề thi mới chuẩn A50!');
+        toast.success('Đã xuất bản đề thi mới thành công!');
       }
       navigate(user?.role === 'STUDENT' ? '/dashboard' : '/teacher');
     } catch (err) {
@@ -693,7 +769,7 @@ export function ExamCreatorPage() {
               <ArrowLeft className="h-3.5 w-3.5" /> Quay lại
             </Link>
             <h1 className="text-2xl font-semibold text-ink">
-              {isEditing ? 'Chỉnh sửa đề thi (A50)' : 'Tạo đề thi chuẩn THPT 2025+ (A50)'}
+              {isEditing ? 'Chỉnh sửa đề thi' : 'Tạo đề thi mới'}
             </h1>
           </div>
 
@@ -738,7 +814,7 @@ export function ExamCreatorPage() {
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 className="text-sm font-semibold text-ink">
-                Tải bộ tệp mẫu nhập đề chính thức chuẩn A50
+                Tải bộ tệp mẫu nhập đề chính thức
               </h2>
               <p className="text-xs text-ink-muted">
                 Điền sẵn cấu trúc Phần I / II / III, điểm câu hỏi và siêu dữ liệu để tải lên 1 chạm.
@@ -752,7 +828,7 @@ export function ExamCreatorPage() {
                 className="btn-secondary px-3 py-1.5 text-xs"
               >
                 <FileText className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
-                {downloadingTemplate === 'docx' ? 'Đang tải...' : 'Word (.docx) chuẩn A50 có ảnh mẫu'}
+                {downloadingTemplate === 'docx' ? 'Đang tải...' : 'Word (.docx) có ảnh mẫu'}
                 <Download className="h-3 w-3 opacity-60" />
               </button>
               <button
@@ -788,7 +864,7 @@ export function ExamCreatorPage() {
                 className="input"
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
-                placeholder="Đề thi thử THPT 2025 — Toán học (Mẫu A50)"
+                placeholder="Đề thi thử THPT — Toán học"
               />
             </div>
             <div>
@@ -833,7 +909,7 @@ export function ExamCreatorPage() {
                 onClick={() => setCustomSlug(generateAutoExamCode(10))}
                 className="btn-secondary px-2.5 py-1 text-xs"
               >
-                <Wand2 className="h-3.5 w-3.5" /> Sinh mã tự động (8–12 ký tự)
+                <Wand2 className="h-3.5 w-3.5" /> Sinh mã tự động
               </button>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -1204,58 +1280,55 @@ export function ExamCreatorPage() {
                   </div>
                 )}
 
-                <div className="grid gap-4 md:grid-cols-2">
-                  <div className="space-y-1">
-                    <label className="label">Tổng điểm đề con (có thể nhập 0 cho khảo sát)</label>
-                    <input
-                      type="number"
-                      step="0.5"
-                      min="0"
-                      max="1000"
-                      className="input max-w-xs font-mono text-xs"
-                      value={subExamConfig.total_score}
-                      onChange={(e) => {
-                        const v = Number(e.target.value);
-                        setSubExamConfig((p) => ({
-                          ...p,
-                          total_score: Number.isFinite(v) ? Math.max(0, v) : 0,
-                        }));
-                      }}
-                    />
-                  </div>
+                <SectionScoringPanel
+                  compact
+                  title="Cấu hình tính điểm cho Đề con (theo Phần)"
+                  subtitle="Thiết lập tổng điểm từng phần hoặc điểm mỗi câu cho đề con rút ngẫu nhiên."
+                  value={subExamConfig.section_scoring || sectionScoring}
+                  sectionCounts={subExamSectionCounts}
+                  onChange={(next, val) => {
+                    setSubExamConfig((prev) => ({
+                      ...prev,
+                      section_scoring: next,
+                      total_score:
+                        typeof val?.total_max_points === 'number'
+                          ? val.total_max_points
+                          : prev.total_score,
+                    }));
+                  }}
+                />
 
-                  <div className="space-y-2 rounded-lg border border-line bg-surface p-3">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <label className="inline-flex cursor-pointer items-center gap-2 font-semibold">
-                        <input
-                          type="checkbox"
-                          checked={subExamConfig.fixed_questions}
-                          onChange={(e) =>
-                            setSubExamConfig((p) => ({ ...p, fixed_questions: e.target.checked }))
-                          }
-                        />
-                        <span>Cố định tập câu hỏi đề con</span>
-                      </label>
-                      {subExamConfig.fixed_questions && (
-                        <button
-                          type="button"
-                          onClick={handleRedrawFixed}
-                          disabled={redrawingFixed}
-                          className="btn-secondary px-2.5 py-1 text-[11px]"
-                        >
-                          <RefreshCw className={`h-3 w-3 ${redrawingFixed ? 'animate-spin' : ''}`} />
-                          Rút lại bộ câu cố định
-                        </button>
-                      )}
-                    </div>
-                    <p className="text-[11px] text-ink-muted">
-                      {subExamConfig.fixed_questions
-                        ? subExamConfig.fixed_question_ids.length > 0
-                          ? `Đang cố định ${subExamConfig.fixed_question_ids.length} câu — mọi thí sinh làm chung tập này.`
-                          : 'Tập câu cố định sẽ được rút tự động khi lưu đề.'
-                        : 'Mỗi thí sinh nhận một tập câu hỏi ngẫu nhiên khác nhau.'}
-                    </p>
+                <div className="space-y-2 rounded-lg border border-line bg-surface p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="inline-flex cursor-pointer items-center gap-2 font-semibold">
+                      <input
+                        type="checkbox"
+                        checked={subExamConfig.fixed_questions}
+                        onChange={(e) =>
+                          setSubExamConfig((p) => ({ ...p, fixed_questions: e.target.checked }))
+                        }
+                      />
+                      <span>Cố định tập câu hỏi đề con</span>
+                    </label>
+                    {subExamConfig.fixed_questions && (
+                      <button
+                        type="button"
+                        onClick={handleRedrawFixed}
+                        disabled={redrawingFixed}
+                        className="btn-secondary px-2.5 py-1 text-[11px]"
+                      >
+                        <RefreshCw className={`h-3 w-3 ${redrawingFixed ? 'animate-spin' : ''}`} />
+                        Rút lại bộ câu cố định
+                      </button>
+                    )}
                   </div>
+                  <p className="text-[11px] text-ink-muted">
+                    {subExamConfig.fixed_questions
+                      ? subExamConfig.fixed_question_ids.length > 0
+                        ? `Đang cố định ${subExamConfig.fixed_question_ids.length} câu — mọi thí sinh làm chung tập này.`
+                        : 'Tập câu cố định sẽ được rút tự động khi lưu đề.'
+                      : 'Mỗi thí sinh nhận một tập câu hỏi ngẫu nhiên khác nhau.'}
+                  </p>
                 </div>
               </div>
             )}
@@ -1305,122 +1378,98 @@ export function ExamCreatorPage() {
             </div>
           </div>
 
-          <details className="rounded-xl border border-line px-4 py-3 text-xs">
-            <summary className="flex cursor-pointer items-center gap-2 font-semibold text-ink-secondary">
-              <ShieldAlert className="h-4 w-4 text-amber-500" />
-              Cấu hình Giám sát thi & Bảng điểm Phần II Đúng/Sai
-            </summary>
-            <div className="mt-3 grid gap-4 md:grid-cols-2">
-              <div className="space-y-2">
-                <p className="font-semibold text-ink">Giám sát thi</p>
-                <div className="flex flex-wrap gap-2">
-                  <label className="inline-flex items-center gap-1.5">
-                    <input
-                      type="checkbox"
-                      checked={antiCheat.enabled}
-                      onChange={(e) => setAntiCheat({ ...antiCheat, enabled: e.target.checked })}
-                    />
-                    Bật giám sát
-                  </label>
-                  <label className="inline-flex items-center gap-1.5">
-                    <input
-                      type="checkbox"
-                      checked={antiCheat.track_tab_switch}
-                      onChange={(e) =>
-                        setAntiCheat({ ...antiCheat, track_tab_switch: e.target.checked })
-                      }
-                    />
-                    Chuyển tab
-                  </label>
-                  <label className="inline-flex items-center gap-1.5">
-                    <input
-                      type="checkbox"
-                      checked={antiCheat.track_blur}
-                      onChange={(e) => setAntiCheat({ ...antiCheat, track_blur: e.target.checked })}
-                    />
-                    Rời cửa sổ
-                  </label>
-                  <label className="inline-flex items-center gap-1.5">
-                    <input
-                      type="checkbox"
-                      checked={antiCheat.require_fullscreen}
-                      onChange={(e) =>
-                        setAntiCheat({ ...antiCheat, require_fullscreen: e.target.checked })
-                      }
-                    />
-                    Toàn màn hình
-                  </label>
-                  <label className="inline-flex items-center gap-1.5">
-                    <input
-                      type="checkbox"
-                      checked={antiCheat.block_copy_context}
-                      onChange={(e) =>
-                        setAntiCheat({ ...antiCheat, block_copy_context: e.target.checked })
-                      }
-                    />
-                    Chặn sao chép
-                  </label>
-                </div>
-                <div className="flex flex-wrap items-center gap-3 pt-1">
-                  <label className="inline-flex items-center gap-1.5">
-                    Giới hạn cảnh báo:
-                    <input
-                      type="number"
-                      min={0}
-                      max={50}
-                      className="input w-16 py-1 font-mono text-xs"
-                      value={antiCheat.max_violations ?? 0}
-                      onChange={(e) => {
-                        const v = Number(e.target.value) || 0;
-                        setAntiCheat({ ...antiCheat, max_violations: v > 0 ? v : null });
-                      }}
-                    />
-                  </label>
-                  <label className="inline-flex items-center gap-1.5">
-                    <input
-                      type="checkbox"
-                      checked={antiCheat.auto_submit_on_max}
-                      onChange={(e) =>
-                        setAntiCheat({ ...antiCheat, auto_submit_on_max: e.target.checked })
-                      }
-                    />
-                    Tự nộp bài khi vượt ngưỡng
-                  </label>
-                </div>
-              </div>
+          {/* Main Exam Section-Based Scoring Engine (2 Modes + Visible Part II Tiers) */}
+          <SectionScoringPanel
+            value={sectionScoring}
+            sectionCounts={sectionCounts}
+            questions={questions}
+            onChange={handleMainSectionScoringChange}
+            onApplyToQuestions={applySectionScoringToQuestions}
+          />
 
-              <div className="space-y-2">
-                <p className="font-semibold text-ink">
-                  Thang điểm lũy tiến Phần II Đúng/Sai (chuẩn Bộ GD&ĐT: 0 / 0.1 / 0.25 / 0.5 / 1.0)
-                </p>
-                <div className="grid grid-cols-5 gap-1.5">
-                  {[0, 1, 2, 3, 4].map((cnt) => (
-                    <label key={cnt} className="space-y-1 text-center">
-                      <span className="text-[10px] text-ink-muted">Đúng {cnt}/4</span>
-                      <input
-                        type="number"
-                        step="0.05"
-                        min="0"
-                        className="input px-1 py-1 text-center font-mono text-xs"
-                        value={scoringRule.true_false_points_centi[cnt] / 100}
-                        onChange={(e) => {
-                          const next = [...scoringRule.true_false_points_centi] as [
-                            number,
-                            number,
-                            number,
-                            number,
-                            number,
-                          ];
-                          next[cnt] = Math.max(0, Math.round((Number(e.target.value) || 0) * 100));
-                          setScoringRule({ true_false_points_centi: next });
-                        }}
-                      />
-                    </label>
-                  ))}
-                </div>
+          {/* Anti-Cheat Configuration */}
+          <div className="rounded-xl border border-line bg-surface-muted/35 p-4 text-xs">
+            <div className="mb-2.5 flex items-center gap-2 font-semibold text-ink">
+              <ShieldAlert className="h-4 w-4 text-amber-500" />
+              <span>Cấu hình Giám sát phòng thi</span>
+            </div>
+            <div className="space-y-2.5">
+              <div className="flex flex-wrap gap-3">
+                <label className="inline-flex cursor-pointer items-center gap-1.5">
+                  <input
+                    type="checkbox"
+                    checked={antiCheat.enabled}
+                    onChange={(e) => setAntiCheat({ ...antiCheat, enabled: e.target.checked })}
+                  />
+                  Bật giám sát
+                </label>
+                <label className="inline-flex cursor-pointer items-center gap-1.5">
+                  <input
+                    type="checkbox"
+                    checked={antiCheat.track_tab_switch}
+                    onChange={(e) =>
+                      setAntiCheat({ ...antiCheat, track_tab_switch: e.target.checked })
+                    }
+                  />
+                  Chuyển tab
+                </label>
+                <label className="inline-flex cursor-pointer items-center gap-1.5">
+                  <input
+                    type="checkbox"
+                    checked={antiCheat.track_blur}
+                    onChange={(e) => setAntiCheat({ ...antiCheat, track_blur: e.target.checked })}
+                  />
+                  Rời cửa sổ
+                </label>
+                <label className="inline-flex cursor-pointer items-center gap-1.5">
+                  <input
+                    type="checkbox"
+                    checked={antiCheat.require_fullscreen}
+                    onChange={(e) =>
+                      setAntiCheat({ ...antiCheat, require_fullscreen: e.target.checked })
+                    }
+                  />
+                  Toàn màn hình
+                </label>
+                <label className="inline-flex cursor-pointer items-center gap-1.5">
+                  <input
+                    type="checkbox"
+                    checked={antiCheat.block_copy_context}
+                    onChange={(e) =>
+                      setAntiCheat({ ...antiCheat, block_copy_context: e.target.checked })
+                    }
+                  />
+                  Chặn sao chép
+                </label>
+              </div>
+              <div className="flex flex-wrap items-center gap-4 pt-1">
+                <label className="inline-flex items-center gap-1.5">
+                  Giới hạn cảnh báo:
+                  <input
+                    type="number"
+                    min={0}
+                    max={50}
+                    className="input w-16 py-1 font-mono text-xs"
+                    value={antiCheat.max_violations ?? 0}
+                    onChange={(e) => {
+                      const v = Number(e.target.value) || 0;
+                      setAntiCheat({ ...antiCheat, max_violations: v > 0 ? v : null });
+                    }}
+                  />
+                </label>
+                <label className="inline-flex cursor-pointer items-center gap-1.5">
+                  <input
+                    type="checkbox"
+                    checked={antiCheat.auto_submit_on_max}
+                    onChange={(e) =>
+                      setAntiCheat({ ...antiCheat, auto_submit_on_max: e.target.checked })
+                    }
+                  />
+                  Tự nộp bài khi vượt ngưỡng
+                </label>
               </div>
             </div>
-          </details>
+          </div>
         </div>
 
         {/* 3-Way Creator Tabs */}
@@ -1584,7 +1633,7 @@ export function ExamCreatorPage() {
                 onClick={() => addQuestionByType('SHORT_ANSWER')}
                 className="btn-secondary text-xs"
               >
-                <Plus className="h-3.5 w-3.5" /> Phần III (A50)
+                <Plus className="h-3.5 w-3.5" /> Phần III (Trả lời ngắn)
               </button>
               <button
                 type="button"

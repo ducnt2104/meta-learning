@@ -68,7 +68,7 @@ export function A50AnswerSheet({
     <div className="space-y-4">
       <div className="flex items-center justify-between">
         <p className="text-xs font-bold uppercase tracking-wide text-ink-secondary">
-          Phiếu trả lời A50
+          Phiếu trả lời
         </p>
         <span className="font-mono text-xs font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
           {answeredCount}/{questions.length}

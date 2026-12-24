@@ -64,7 +64,7 @@ function buildOnboardingSteps(role: TourRole, alreadyCompleted: boolean): Spotli
       description: isTeacher
         ? 'Theo dõi nhanh tất cả đề thi đã tạo, số lượt nộp bài mới, phổ điểm lớp học và lối tắt công việc hằng ngày tại đây.'
         : 'Xem nhanh tiến độ học tập, chuỗi điểm danh mỗi ngày, các lộ trình đang học dở và kết quả kiểm tra gần nhất.',
-      tip: 'Thanh điều hướng chỉ có đúng 5 mục gọn gàng để bạn tìm mọi tính năng trong 1 chạm.',
+      tip: 'Mọi tính năng học, thi và cá nhân hóa đều nằm gọn trong thanh điều hướng chính.',
     },
     {
       id: 'onboarding-learn',
@@ -72,31 +72,31 @@ function buildOnboardingSteps(role: TourRole, alreadyCompleted: boolean): Spotli
       badge: 'Học tập',
       title: 'Thư viện 2D/3D, Học thích ứng AI & Sổ tay câu sai',
       description: isTeacher
-        ? 'Mở 6 Studio mô phỏng 2D/3D trực quan để trình chiếu ngay trên lớp, tra cứu học liệu chuẩn theo khối lớp và bài giảng tương tác.'
-        : 'Chẩn đoán năng lực 5 phút, chụp ảnh bài khó để AI giải chi tiết, xoay mô hình 2D/3D trực quan và ôn lại câu sai bằng thẻ Flashcard.',
+        ? 'Mở kho mô phỏng 2D/3D trực quan để trình chiếu ngay trên lớp, tra cứu học liệu theo khối lớp và bài giảng tương tác.'
+        : 'Chẩn đoán năng lực nhanh, chụp ảnh bài khó để AI giải chi tiết, xoay mô hình 2D/3D trực quan và ôn câu sai bằng thẻ ghi nhớ.',
       tip: 'Bạn có thể lưu ngoại tuyến các mô phỏng 2D/3D để mở mượt mà ngay cả khi không có Wi-Fi.',
     },
     {
       id: 'onboarding-exam',
       tourId: 'nav-exam',
-      badge: 'Chuẩn A50',
+      badge: 'Phòng thi',
       title: isTeacher
         ? 'Tạo đề kéo-thả & Ngân hàng câu hỏi'
-        : 'Phòng thi chuẩn A50 & Đáp án tức thì',
+        : 'Phòng thi trực tuyến & Đáp án tức thì',
       description: isTeacher
-        ? 'Kéo-thả tệp Word, Excel, PDF hoặc Ảnh để tạo đề trong 1 phút, tự đặt mã phòng thi không giới hạn độ dài và xuất bản in chuẩn A50.'
-        : 'Nhập mã phòng thi làm đủ 4 phần (Trắc nghiệm, Đúng/Sai, Trả lời ngắn 4 ô, Tự luận), tự lưu nháp chống mất bài và hỏi AI giải thích riêng từng câu.',
+        ? 'Kéo-thả tệp Word, Excel, PDF hoặc Ảnh để tạo đề nhanh, tự đặt mã phòng thi và xuất bản in khi cần thi giấy.'
+        : 'Nhập mã phòng thi làm đủ 4 phần (Trắc nghiệm, Đúng/Sai, Trả lời ngắn, Tự luận), tự lưu nháp và hỏi AI giải thích từng câu.',
       tip: 'Hệ thống tự động lưu ngoại tuyến từng đáp án — rớt mạng hay tải lại trang vẫn an toàn tuyệt đối.',
     },
     {
       id: 'onboarding-classes',
       tourId: 'nav-classes',
-      badge: 'Lớp học 2.0',
+      badge: 'Lớp học',
       title: isTeacher
-        ? 'Quản lý Lớp học & Bài giảng 5 khối'
+        ? 'Quản lý Lớp học & Bài giảng tương tác'
         : 'Lớp học & Bài tập từ Giáo viên',
       description: isTeacher
-        ? 'Mời học sinh bằng mã lớp, QR hoặc tệp Excel/CSV; soạn Bài giảng tương tác 5 khối có sơ đồ tư duy, biểu đồ và mô hình nhúng.'
+        ? 'Mời học sinh bằng mã lớp, QR hoặc tệp Excel/CSV; soạn Bài giảng tương tác có sơ đồ tư duy, biểu đồ và mô hình nhúng.'
         : 'Tham gia lớp học bằng mã mời để nhận thông báo, bài giảng trực quan, làm bài tập đúng hạn và xem bảng điểm minh bạch.',
       tip: 'Mọi bài kiểm tra được giao trong lớp đều tự đồng bộ hạn nộp và nhắc nhở kịp thời.',
     },
@@ -113,9 +113,9 @@ function buildOnboardingSteps(role: TourRole, alreadyCompleted: boolean): Spotli
       id: 'onboarding-coin-wallet',
       tourId: 'header-coin-wallet',
       badge: 'MetaLearn Coin',
-      title: 'Ví MetaLearn Coin & Cửa hàng 520+ Hiệu ứng',
+      title: 'Ví MetaLearn Coin & Cửa hàng',
       description:
-        'Học chăm, điểm danh mỗi ngày (nhân chuỗi tới x2.5) và hoàn thành nhiệm vụ để nhận MetaLearn Coin miễn phí, mở khóa 20 giao diện và 520+ hiệu ứng thật!',
+        'Học chăm, điểm danh mỗi ngày và hoàn thành nhiệm vụ để nhận MetaLearn Coin miễn phí, mở khóa giao diện và hiệu ứng yêu thích.',
       tip: 'Mỗi danh mục trong Cửa hàng đều có sẵn vật phẩm miễn phí 0 MLC và chế độ Xem trước trực tiếp.',
     },
     {

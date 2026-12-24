@@ -62,6 +62,10 @@ pub struct User {
     #[serde(default)]
     pub school_name: Option<String>,
     #[serde(default)]
+    pub muted_until_ms: Option<i64>,
+    #[serde(default)]
+    pub dashboard_layout: Vec<String>,
+    #[serde(default)]
     pub token_version: u32,
     pub created_at: String,
     pub updated_at: String,
@@ -83,6 +87,10 @@ pub struct UserPublic {
     pub grade_level: String,
     #[serde(default)]
     pub school_name: Option<String>,
+    #[serde(default)]
+    pub muted_until_ms: Option<i64>,
+    #[serde(default)]
+    pub dashboard_layout: Vec<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -100,6 +108,8 @@ impl From<User> for UserPublic {
             education_level: u.education_level,
             grade_level: u.grade_level,
             school_name: u.school_name,
+            muted_until_ms: u.muted_until_ms,
+            dashboard_layout: u.dashboard_layout,
             created_at: u.created_at,
             updated_at: u.updated_at,
         }
@@ -119,6 +129,8 @@ impl From<&User> for UserPublic {
             education_level: u.education_level.clone(),
             grade_level: u.grade_level.clone(),
             school_name: u.school_name.clone(),
+            muted_until_ms: u.muted_until_ms,
+            dashboard_layout: u.dashboard_layout.clone(),
             created_at: u.created_at.clone(),
             updated_at: u.updated_at.clone(),
         }
@@ -273,6 +285,7 @@ impl Question {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn mcq_simple(
         id: String,
         content: String,
@@ -494,6 +507,8 @@ pub struct Exam {
     pub shuffle_true_false_items: bool,
     #[serde(default)]
     pub scoring_rule: ScoringRule,
+    #[serde(default)]
+    pub section_scoring: Option<SectionScoringConfig>,
     #[serde(default)]
     pub matrix_id: Option<String>,
     #[serde(default)]

@@ -26,6 +26,7 @@ const MAX_BATCH_SIZE = 50;
 const MAX_RETRY_ATTEMPTS = 12;
 
 const NON_RETRYABLE_ERROR_CODES = new Set([
+  'ITEM_NOT_OWNED',
   'INSUFFICIENT_COINS',
   'ALREADY_OWNED',
   'UNKNOWN_REASON',
@@ -76,11 +77,21 @@ export interface EnqueueResult {
   flushPromise: Promise<SyncOutboxResponse | null> | null;
 }
 
+export interface OutboxErrorEvent {
+  id: string;
+  kind?: string;
+  code?: string;
+  item_id?: string;
+  message: string;
+}
+
 type StatusListener = (snapshot: OutboxSyncSnapshot) => void;
 type WalletListener = (wallet: UserWallet) => void;
+type ErrorListener = (event: OutboxErrorEvent) => void;
 
 const statusListeners = new Set<StatusListener>();
 const walletListeners = new Set<WalletListener>();
+const errorListeners = new Set<ErrorListener>();
 
 let isFlushing = false;
 let activeFlushPromise: Promise<SyncOutboxResponse | null> | null = null;
@@ -139,6 +150,16 @@ function notifyWalletReconciled(wallet: UserWallet): void {
   }
 }
 
+function notifyOutboxError(event: OutboxErrorEvent): void {
+  for (const listener of errorListeners) {
+    try {
+      listener(event);
+    } catch {
+      // isolate subscriber errors
+    }
+  }
+}
+
 function clearRetryTimer(): void {
   if (retryTimer !== null) {
     clearTimeout(retryTimer);
@@ -181,6 +202,13 @@ export function onOutboxWalletReconciled(listener: WalletListener): () => void {
   walletListeners.add(listener);
   return () => {
     walletListeners.delete(listener);
+  };
+}
+
+export function onOutboxError(listener: ErrorListener): () => void {
+  errorListeners.add(listener);
+  return () => {
+    errorListeners.delete(listener);
   };
 }
 
@@ -339,12 +367,24 @@ export function flushOutbox(options?: { force?: boolean }): Promise<SyncOutboxRe
     try {
       const res = await syncEconomyOutbox({ mutations });
       const completedIds = new Set<string>([...(res.applied_ids || []), ...(res.skipped_ids || [])]);
-      const errorMap = new Map<string, { error: string; code?: string }>();
+      const errorMap = new Map<string, { error: string; code?: string; item_id?: string; kind?: string }>();
       for (const err of res.errors || []) {
+        const msg = err.message || err.error || 'Đồng bộ mục này không thành công';
         errorMap.set(err.id, {
-          error: err.message || err.error || 'Đồng bộ mục này không thành công',
+          error: msg,
           code: err.code,
+          item_id: err.item_id,
+          kind: err.kind,
         });
+        if (err.code === 'ITEM_NOT_OWNED') {
+          notifyOutboxError({
+            id: err.id,
+            kind: err.kind,
+            code: err.code,
+            item_id: err.item_id,
+            message: msg,
+          });
+        }
       }
 
       const toRemove: string[] = [];
@@ -413,7 +453,22 @@ export function flushOutbox(options?: { force?: boolean }): Promise<SyncOutboxRe
     } catch (err) {
       isFlushing = false;
       const errMessage = err instanceof Error ? err.message : 'Đồng bộ tạm gián đoạn';
+      const isForbiddenOwnership =
+        err instanceof ApiError && (err.code === 'ITEM_NOT_OWNED' || err.status === 403);
       const isAuthFailure = err instanceof ApiError && (err.status === 401 || err.status === 403);
+
+      if (isForbiddenOwnership) {
+        const errCode = err instanceof ApiError ? err.code : 'ITEM_NOT_OWNED';
+        if (errCode === 'ITEM_NOT_OWNED') {
+          await removeSyncOutboxMutations(batch.filter((r) => r.kind === 'equip').map((r) => r.id));
+          notifyOutboxError({
+            id: batch[0]?.id || 'equip',
+            kind: 'equip',
+            code: 'ITEM_NOT_OWNED',
+            message: errMessage,
+          });
+        }
+      }
 
       let minDelay = Number.POSITIVE_INFINITY;
       if (!isAuthFailure) {
@@ -509,6 +564,7 @@ export async function resetOutboxForTests(): Promise<void> {
   activeFlushPromise = null;
   statusListeners.clear();
   walletListeners.clear();
+  errorListeners.clear();
   await clearSyncOutbox();
   snapshot = {
     status: readNavigatorOnline() ? 'synced' : 'offline',

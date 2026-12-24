@@ -44,7 +44,7 @@ export function AboutPage() {
             <h2 className="text-lg font-semibold text-ink">Phù hợp mọi cấp học</h2>
           </div>
           <p className="reading-prose text-ink-secondary">
-            Từ học sinh Tiểu học (Lớp 1–5), THCS (Lớp 6–9), THPT (Lớp 10–12) đến sinh viên Đại học và người tự học, MetaLearn AI đều hỗ trợ 6 chủ đề dịu mắt, 4 cấp cỡ chữ rõ dấu tiếng Việt và chế độ tối ưu cho máy cấu hình thấp.
+            Từ học sinh Tiểu học (Lớp 1–5), THCS (Lớp 6–9), THPT (Lớp 10–12) đến sinh viên Đại học và người tự học, MetaLearn AI hỗ trợ đa dạng giao diện dịu mắt, tùy chỉnh cỡ chữ rõ dấu tiếng Việt và chế độ tối ưu cho máy cấu hình thấp.
           </p>
           <div className="flex flex-wrap gap-2 pt-1">
             <Link to="/guide" className="btn-accent text-xs">

@@ -709,7 +709,7 @@ pub async fn generate_virtual_lab(
             .as_ref()
             .map(|u| infer_education_level(&path.grade, &u.education_level))
             .unwrap_or_else(|| infer_education_level(&path.grade, ""));
-        state.worker.try_send(BgJob::ArchiveLibraryAsset(ArchiveAssetPayload {
+        state.worker.try_send(BgJob::ArchiveLibraryAsset(Box::new(ArchiveAssetPayload {
             title: topic_hint.clone(),
             asset_type: "INTERACTIVE_LAB".to_string(),
             subject: if path.subject.trim().is_empty() { "Tổng hợp".to_string() } else { path.subject.clone() },
@@ -730,7 +730,7 @@ pub async fn generate_virtual_lab(
                 .as_ref()
                 .map(|u| u.full_name.clone())
                 .unwrap_or_else(|| "MetaLearn AI".to_string()),
-        }));
+        })));
     }
 
     path.modules[module_idx].virtual_lab_html = Some(html.clone());
@@ -858,7 +858,7 @@ pub async fn regenerate_lesson_module(
             .as_ref()
             .map(|u| infer_education_level(&path.grade, &u.education_level))
             .unwrap_or_else(|| infer_education_level(&path.grade, ""));
-        state.worker.try_send(BgJob::ArchiveLibraryAsset(ArchiveAssetPayload {
+        state.worker.try_send(BgJob::ArchiveLibraryAsset(Box::new(ArchiveAssetPayload {
             title: format!("{} - {}", path.topic, mod_title),
             asset_type: "LESSON".to_string(),
             subject: if path.subject.trim().is_empty() { "Tổng hợp".to_string() } else { path.subject.clone() },
@@ -879,7 +879,7 @@ pub async fn regenerate_lesson_module(
                 .as_ref()
                 .map(|u| u.full_name.clone())
                 .unwrap_or_else(|| "MetaLearn AI".to_string()),
-        }));
+        })));
     }
 
     Ok(Json(path))
@@ -1827,9 +1827,7 @@ const MINDMAP_PALETTE: &[&str] = &["blue", "emerald", "amber", "violet", "rose",
 
 fn clean_mindmap_label(raw: &str, max_chars: usize) -> String {
     let stripped: String = raw
-        .replace('\r', " ")
-        .replace('\n', " ")
-        .replace('\t', " ")
+        .replace(['\r', '\n', '\t'], " ")
         .replace("**", "")
         .replace("__", "")
         .replace('`', "")
@@ -2103,7 +2101,7 @@ fn enqueue_modules_auto_publish(
         } else {
             format!("{} — {}", path.topic, m.title)
         };
-        state.worker.try_send(BgJob::ArchiveLibraryAsset(ArchiveAssetPayload {
+        state.worker.try_send(BgJob::ArchiveLibraryAsset(Box::new(ArchiveAssetPayload {
             title,
             asset_type: "LESSON".to_string(),
             subject: subject.clone(),
@@ -2120,7 +2118,7 @@ fn enqueue_modules_auto_publish(
             anonymous_author,
             creator_id: creator_id.clone(),
             creator_name: creator_name.clone(),
-        }));
+        })));
     }
 }
 

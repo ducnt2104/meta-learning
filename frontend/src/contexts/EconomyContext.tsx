@@ -41,6 +41,7 @@ import {
   setSoundMuted as applyEngineSoundMuted,
 } from '@/effects/soundEngine';
 import { getAuthToken, getEconomyLedger, getEconomyWallet } from '@/lib/api';
+import { realtimeWs } from '@/lib/ws';
 import {
   getLocalCoinLedger,
   getLocalWalletState,
@@ -56,6 +57,7 @@ import {
   flushOutbox,
   getOutboxSnapshot,
   initOutboxAutoSync,
+  onOutboxError,
   onOutboxWalletReconciled,
   subscribeOutboxStatus,
 } from '@/lib/outboxSync';
@@ -195,8 +197,14 @@ export interface EconomyContextValue {
   streakMultiplier: number;
   nextCheckinReward: number;
   isOwned: (itemId: string) => boolean;
+  isItemOwned: (itemId: string) => boolean;
   isThemeOwned: (themeId: CanonicalThemeId | ThemeId) => boolean;
   isEquipped: (category: ShopCategoryId, itemId: string) => boolean;
+  equipV3Slot: (
+    slot: 'banner' | 'chat_bubble' | 'pet_id' | 'bgm_pack',
+    itemId: string | null
+  ) => boolean;
+  setEquippedStickers: (stickerIds: string[]) => boolean;
   earnCoins: (reason: CoinRewardReason, opts?: EarnCoinsOptions) => EarnActionResult;
   dailyCheckin: (origin?: { x?: number; y?: number }) => CheckinActionResult;
   purchaseItem: (
@@ -299,6 +307,11 @@ function createDefaultWallet(): UserWallet {
       avatar_frame: DEFAULT_EQUIPPED_IDS.avatar_frame,
       theme: 'light',
       custom_avatar_url: null,
+      banner: null,
+      chat_bubble: null,
+      stickers: [],
+      pet_id: null,
+      bgm_pack: null,
     },
     presets: [],
     onboarding_completed_v1: false,
@@ -346,6 +359,13 @@ function normalizeWallet(raw: Partial<UserWallet> | null | undefined): UserWalle
     theme: equippedRaw.theme !== undefined ? equippedRaw.theme : base.equipped.theme,
     custom_avatar_url:
       equippedRaw.custom_avatar_url !== undefined ? equippedRaw.custom_avatar_url : null,
+    banner: equippedRaw.banner !== undefined ? equippedRaw.banner : null,
+    chat_bubble: equippedRaw.chat_bubble !== undefined ? equippedRaw.chat_bubble : null,
+    stickers: Array.isArray(equippedRaw.stickers)
+      ? equippedRaw.stickers.filter((s): s is string => typeof s === 'string' && Boolean(s.trim()))
+      : [],
+    pet_id: equippedRaw.pet_id !== undefined ? equippedRaw.pet_id : null,
+    bgm_pack: equippedRaw.bgm_pack !== undefined ? equippedRaw.bgm_pack : null,
   };
 
   return {
@@ -588,7 +608,7 @@ const EconomyContext = createContext<EconomyContextValue | null>(null);
 
 export function EconomyProvider({ children }: { children: React.ReactNode }) {
   const { user, isAuthenticated } = useAuth();
-  const { setThemeId } = useTheme();
+  const { setThemeId, stopThemePreview, registerOwnershipChecker, reconcileThemeOwnership } = useTheme();
   const toast = useToast();
 
   const [wallet, setWallet] = useState<UserWallet>(() => createDefaultWallet());
@@ -679,12 +699,34 @@ export function EconomyProvider({ children }: { children: React.ReactNode }) {
       walletRef.current = normalized;
       setWallet(normalized);
     });
+    const unsubError = onOutboxError((ev) => {
+      if (ev.code === 'ITEM_NOT_OWNED') {
+        playSound('error');
+        stopThemePreview();
+        toast.warning(
+          ev.message || 'Vật phẩm chưa được mở khóa — đã khôi phục trang bị hợp lệ.'
+        );
+        if (getAuthToken()) {
+          void getEconomyWallet()
+            .then(async (remote) => {
+              const normalized = normalizeWallet(remote);
+              walletRef.current = normalized;
+              setWallet(normalized);
+              await saveLocalWalletState(normalized, 'current');
+            })
+            .catch(() => {
+              // keep local fallback
+            });
+        }
+      }
+    });
     return () => {
       unsubStatus();
       unsubWallet();
+      unsubError();
       detachAutoSync();
     };
-  }, []);
+  }, [stopThemePreview, toast]);
 
   const refreshWallet = useCallback(async () => {
     if (!getAuthToken()) return;
@@ -713,7 +755,7 @@ export function EconomyProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  // Reconcile wallet when user logs in or switches account
+  // Reconcile wallet when user logs in or switches account + listen to realtime WS wallet pushes
   useEffect(() => {
     const nextUserId = user?.id ?? null;
     if (isAuthenticated && nextUserId) {
@@ -725,6 +767,20 @@ export function EconomyProvider({ children }: { children: React.ReactNode }) {
     } else if (!isAuthenticated && prevUserIdRef.current) {
       prevUserIdRef.current = null;
     }
+
+    const unsubWalletWs = realtimeWs.on<Partial<UserWallet>>('wallet:updated', (payload) => {
+      if (payload && typeof payload.balance === 'number') {
+        const normalized = normalizeWallet(payload);
+        walletRef.current = normalized;
+        setWallet(normalized);
+        void saveLocalWalletState(normalized, 'current');
+      } else {
+        void refreshWallet();
+      }
+    });
+    return () => {
+      unsubWalletWs();
+    };
   }, [isAuthenticated, user?.id, refreshWallet]);
 
   const syncNow = useCallback(async () => {
@@ -757,6 +813,17 @@ export function EconomyProvider({ children }: { children: React.ReactNode }) {
     },
     [ownedSet]
   );
+
+  // Register ownership guard in ThemeContext and auto-revert any unowned persisted theme
+  useEffect(() => {
+    registerOwnershipChecker(isThemeOwned);
+    if (!loading) {
+      reconcileThemeOwnership(isThemeOwned);
+    }
+    return () => {
+      registerOwnershipChecker(null);
+    };
+  }, [isThemeOwned, loading, registerOwnershipChecker, reconcileThemeOwnership]);
 
   const isOwned = useCallback(
     (itemId: string): boolean => {
@@ -1258,6 +1325,7 @@ export function EconomyProvider({ children }: { children: React.ReactNode }) {
           ...walletRef.current.equipped,
           theme: bare,
         };
+        stopThemePreview();
         setThemeId(bare);
         persistEquipChange(nextEquipped);
         playSound('click');
@@ -1289,6 +1357,48 @@ export function EconomyProvider({ children }: { children: React.ReactNode }) {
       return true;
     },
     [isOwned, isThemeOwned, persistEquipChange, setThemeId, toast]
+  );
+
+  const equipV3Slot = useCallback(
+    (
+      slot: 'banner' | 'chat_bubble' | 'pet_id' | 'bgm_pack',
+      itemId: string | null
+    ): boolean => {
+      if (itemId && !isOwned(itemId)) {
+        playSound('error');
+        toast.warning('Bạn cần mở khóa vật phẩm này trước khi trang bị.');
+        return false;
+      }
+      const nextEquipped: EquippedLoadout = {
+        ...walletRef.current.equipped,
+        [slot]: itemId,
+      };
+      persistEquipChange(nextEquipped);
+      playSound('click');
+      return true;
+    },
+    [isOwned, persistEquipChange, toast]
+  );
+
+  const setEquippedStickers = useCallback(
+    (stickerIds: string[]): boolean => {
+      const unique = Array.from(new Set(stickerIds.filter(Boolean)));
+      for (const id of unique) {
+        if (!isOwned(id)) {
+          playSound('error');
+          toast.warning('Có nhãn dán chưa được mở khóa.');
+          return false;
+        }
+      }
+      const nextEquipped: EquippedLoadout = {
+        ...walletRef.current.equipped,
+        stickers: unique,
+      };
+      persistEquipChange(nextEquipped);
+      playSound('click');
+      return true;
+    },
+    [isOwned, persistEquipChange, toast]
   );
 
   const unequipCategory = useCallback(
@@ -1599,8 +1709,11 @@ export function EconomyProvider({ children }: { children: React.ReactNode }) {
       streakMultiplier,
       nextCheckinReward,
       isOwned,
+      isItemOwned: isOwned,
       isThemeOwned,
       isEquipped,
+      equipV3Slot,
+      setEquippedStickers,
       earnCoins,
       dailyCheckin,
       purchaseItem,
@@ -1641,6 +1754,8 @@ export function EconomyProvider({ children }: { children: React.ReactNode }) {
       isOwned,
       isThemeOwned,
       isEquipped,
+      equipV3Slot,
+      setEquippedStickers,
       earnCoins,
       dailyCheckin,
       purchaseItem,

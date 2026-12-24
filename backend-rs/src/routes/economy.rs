@@ -1,4 +1,5 @@
 use crate::auth::AuthUser;
+use crate::catalog_registry;
 use crate::error::{AppError, AppResult};
 use crate::models::now_iso;
 use crate::models_v3::{
@@ -7,6 +8,8 @@ use crate::models_v3::{
 use crate::state::AppState;
 use axum::body::Bytes;
 use axum::extract::{Query, State};
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use dashmap::DashMap;
 use futures_util::TryStreamExt;
@@ -28,20 +31,12 @@ pub const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
 pub const MAX_ITEM_ID_LEN: usize = 128;
 pub const MAX_PURCHASE_PRICE: i64 = 10_000;
 pub const MAX_PRESETS: usize = 12;
+pub const MAX_STICKERS: usize = 16;
 pub const MAX_HANDBOOK_CHAPTERS: usize = 64;
 pub const MAX_CUSTOM_AVATAR_BYTES: usize = 256 * 1024; // 256 KB
 pub const MAX_METADATA_BYTES: usize = 4_096;
 pub const MAX_OUTBOX_BATCH: usize = 50;
 pub const DAILY_CHECKIN_BASE_MLC: f64 = 20.0;
-
-const FREE_STARTER_THEMES: &[&str] = &[
-    "theme:light",
-    "theme:dark",
-    "theme:paper",
-    "theme:high-contrast",
-    "theme:cattien",
-    "theme:ocean",
-];
 
 const VALID_SHOP_CATEGORIES: &[&str] = &[
     "titles",
@@ -56,6 +51,12 @@ const VALID_SHOP_CATEGORIES: &[&str] = &[
     "avatar_frames",
     "theme",
     "themes",
+    "animated_themes",
+    "banners",
+    "chat_bubbles",
+    "stickers",
+    "pets",
+    "bgm_packs",
 ];
 
 const ALLOWED_AVATAR_DATA_PREFIXES: &[&str] = &[
@@ -278,7 +279,7 @@ pub fn reset_daily_caps_if_new_day(wallet: &mut UserWalletDoc, today: &str) -> b
 }
 
 pub fn starter_owned_items() -> Vec<String> {
-    FREE_STARTER_THEMES.iter().map(|s| (*s).to_string()).collect()
+    catalog_registry::starter_free_item_ids()
 }
 
 pub fn validate_idempotency_key(raw: &str) -> AppResult<String> {
@@ -310,17 +311,24 @@ pub fn validate_metadata(metadata: &serde_json::Value) -> AppResult<()> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PurchaseValidation {
-    Proceed { item_keys: Vec<String> },
+    Proceed {
+        item_keys: Vec<String>,
+        authoritative_price: i64,
+    },
     AlreadyOwned,
-    InsufficientCoins { balance: i64, price: i64 },
+    InsufficientCoins {
+        balance: i64,
+        price: i64,
+    },
 }
 
-/// Validates purchase category, item ID, price bounds (`0..=10000`), duplicate ownership, and balance.
+/// Validates purchase against the authoritative server-side shop catalog.
+/// Always uses server-side catalog price (prevents client-side price spoofing).
 pub fn validate_purchase(
     wallet: &UserWalletDoc,
     item_id: &str,
     category: &str,
-    price: i64,
+    client_price: i64,
 ) -> AppResult<PurchaseValidation> {
     let clean_item = item_id.trim();
     if clean_item.is_empty()
@@ -341,41 +349,93 @@ pub fn validate_purchase(
         ));
     }
 
-    if !(0..=MAX_PURCHASE_PRICE).contains(&price) {
+    if !(0..=MAX_PURCHASE_PRICE).contains(&client_price) {
         return Err(AppError::validation(
             "INVALID_PRICE",
             "Giá vật phẩm không hợp lệ (chỉ chấp nhận 0–10.000 MLC).",
         ));
     }
 
-    let is_theme = clean_cat == "theme" || clean_cat == "themes";
-    let mut item_keys = Vec::with_capacity(2);
-    item_keys.push(clean_item.to_string());
-    if is_theme {
-        if let Some(bare) = clean_item.strip_prefix("theme:") {
-            if !bare.is_empty() && !item_keys.iter().any(|k| k == bare) {
-                item_keys.push(bare.to_string());
-            }
-        } else {
-            item_keys.push(format!("theme:{clean_item}"));
-        }
+    let catalog_item = catalog_registry::lookup_item(clean_item).ok_or_else(|| {
+        AppError::validation(
+            "UNKNOWN_ITEM",
+            format!("Vật phẩm '{clean_item}' không tồn tại trong danh mục cửa hàng."),
+        )
+    })?;
+
+    if !catalog_registry::category_matches(catalog_item, &clean_cat) {
+        return Err(AppError::validation(
+            "INVALID_CATEGORY",
+            "Danh mục vật phẩm không khớp với danh mục trên máy chủ.",
+        ));
     }
 
-    let already_owned = item_keys
-        .iter()
-        .any(|k| wallet.owned_items.iter().any(|owned| owned == k));
-    if already_owned {
+    let authoritative_price = catalog_item.price;
+    let item_keys = catalog_registry::canonical_ownership_keys(catalog_item);
+
+    if catalog_item.free || catalog_registry::is_item_owned(&wallet.owned_items, catalog_item.id) {
         return Ok(PurchaseValidation::AlreadyOwned);
     }
 
-    if wallet.balance < price {
+    if wallet.balance < authoritative_price {
         return Ok(PurchaseValidation::InsufficientCoins {
             balance: wallet.balance,
-            price,
+            price: authoritative_price,
         });
     }
 
-    Ok(PurchaseValidation::Proceed { item_keys })
+    Ok(PurchaseValidation::Proceed {
+        item_keys,
+        authoritative_price,
+    })
+}
+
+/// Verifies that EVERY non-empty equipped slot (including stickers) is either a free starter
+/// or present in `wallet.owned_items`. Returns HTTP 403 `ITEM_NOT_OWNED` with `item_id` on violation.
+pub fn validate_loadout_ownership(
+    wallet: &UserWalletDoc,
+    loadout: &EquippedLoadout,
+) -> AppResult<()> {
+    let single_slots: [&str; 16] = [
+        &loadout.theme,
+        &loadout.animated_theme,
+        &loadout.title,
+        &loadout.badge,
+        &loadout.ui_effect,
+        &loadout.sound_pack,
+        &loadout.background,
+        &loadout.task_effect,
+        &loadout.cursor_trail,
+        &loadout.click_effect,
+        &loadout.avatar,
+        &loadout.avatar_frame,
+        &loadout.banner,
+        &loadout.chat_bubble,
+        &loadout.pet_id,
+        &loadout.bgm_pack,
+    ];
+
+    for slot_id in single_slots {
+        let trimmed = slot_id.trim();
+        if !trimmed.is_empty() && !catalog_registry::is_item_owned(&wallet.owned_items, trimmed) {
+            return Err(AppError::item_not_owned(
+                trimmed.to_string(),
+                format!("Bạn chưa sở hữu vật phẩm '{trimmed}' nên không thể trang bị."),
+            ));
+        }
+    }
+
+    for sticker_id in &loadout.stickers {
+        let trimmed = sticker_id.trim();
+        if !trimmed.is_empty() && !catalog_registry::is_item_owned(&wallet.owned_items, trimmed) {
+            return Err(AppError::item_not_owned(
+                trimmed.to_string(),
+                format!("Bạn chưa sở hữu bộ nhãn dán '{trimmed}' nên không thể trang bị."),
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 /// Conflict-safe Last-Write-Wins check for `PUT /api/economy/equip` and outbox `equip` mutations.
@@ -462,6 +522,17 @@ pub fn sanitize_equipped_loadout(input: &EquippedLoadout) -> AppResult<EquippedL
         Some(url) => validate_custom_avatar_url(url)?,
         None => None,
     };
+    let mut stickers = Vec::with_capacity(input.stickers.len().min(MAX_STICKERS));
+    let mut seen_stickers = HashSet::new();
+    for raw in &input.stickers {
+        if stickers.len() >= MAX_STICKERS {
+            break;
+        }
+        let cleaned = clean_id_field(raw);
+        if !cleaned.is_empty() && seen_stickers.insert(cleaned.clone()) {
+            stickers.push(cleaned);
+        }
+    }
     Ok(EquippedLoadout {
         title: clean_id_field(&input.title),
         badge: clean_id_field(&input.badge),
@@ -474,6 +545,12 @@ pub fn sanitize_equipped_loadout(input: &EquippedLoadout) -> AppResult<EquippedL
         avatar: clean_id_field(&input.avatar),
         avatar_frame: clean_id_field(&input.avatar_frame),
         theme: clean_id_field(&input.theme),
+        animated_theme: clean_id_field(&input.animated_theme),
+        banner: clean_id_field(&input.banner),
+        chat_bubble: clean_id_field(&input.chat_bubble),
+        stickers,
+        pet_id: clean_id_field(&input.pet_id),
+        bgm_pack: clean_id_field(&input.bgm_pack),
         custom_avatar_url,
     })
 }
@@ -540,7 +617,7 @@ fn is_duplicate_key_error(err: &mongodb::error::Error) -> bool {
     msg.contains("E11000") || msg.contains("duplicate key")
 }
 
-fn app_error_parts(err: &AppError) -> (&'static str, String) {
+fn app_error_parts(err: &AppError) -> (&'static str, String, Option<String>) {
     match err {
         AppError::BadRequest { code, message }
         | AppError::Unauthorized { code, message }
@@ -549,7 +626,10 @@ fn app_error_parts(err: &AppError) -> (&'static str, String) {
         | AppError::Conflict { code, message }
         | AppError::TooManyRequests { code, message }
         | AppError::ServiceUnavailable { code, message }
-        | AppError::Internal { code, message } => (*code, message.clone()),
+        | AppError::Internal { code, message } => (*code, message.clone(), None),
+        AppError::ItemNotOwned { item_id, message } => {
+            ("ITEM_NOT_OWNED", message.clone(), Some(item_id.clone()))
+        }
     }
 }
 
@@ -601,6 +681,7 @@ pub struct PurchaseRequest {
     pub idempotency_key: String,
     pub item_id: String,
     pub category: String,
+    #[serde(default)]
     pub price: i64,
 }
 
@@ -665,12 +746,19 @@ pub struct SyncOutboxRequest {
     pub mutations: Vec<SyncOutboxMutation>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct CatalogQuery {
+    pub category: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct OutboxMutationError {
     pub id: String,
     pub kind: String,
     pub code: String,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -685,7 +773,7 @@ pub struct SyncOutboxResponse {
 // WALLET INITIALIZATION & DAILY CAP ROLLOVER
 // =========================================================================
 
-async fn get_or_init_wallet(db: &Database, user_id: &str) -> AppResult<UserWalletDoc> {
+pub async fn get_or_init_wallet(db: &Database, user_id: &str) -> AppResult<UserWalletDoc> {
     let col = db.collection::<UserWalletDoc>("user_wallets");
     let today = today_utc7();
     let now = now_iso();
@@ -699,6 +787,7 @@ async fn get_or_init_wallet(db: &Database, user_id: &str) -> AppResult<UserWalle
             user_id: user_id.to_string(),
             balance: 0,
             total_earned: 0,
+            exp: 0,
             daily_streak: 0,
             last_checkin_date: None,
             owned_items: starter_owned_items(),
@@ -709,6 +798,15 @@ async fn get_or_init_wallet(db: &Database, user_id: &str) -> AppResult<UserWalle
             claimed_milestones: Vec::new(),
             daily_caps_date: today.clone(),
             daily_caps_used: HashMap::new(),
+            mystery_pity: HashMap::new(),
+            streak_freezes: 0,
+            double_mlc_until_ms: None,
+            ai_pro_credits: 0,
+            extra_playlist_slots: 0,
+            daily_gift_sent_date: String::new(),
+            daily_gift_sent_mlc: 0,
+            pet_state: None,
+            audio_prefs: None,
             version: 1,
             updated_at_ms: now_ms,
             created_at: now.clone(),
@@ -1226,44 +1324,50 @@ async fn process_purchase(
         });
     }
 
-    // 2. Validate item, category, price, ownership, and balance
-    let item_keys = match validate_purchase(&wallet, &req.item_id, &req.category, req.price)? {
-        PurchaseValidation::AlreadyOwned => {
-            return Ok(PurchaseResponse {
-                purchased: false,
-                balance: wallet.balance,
-                owned_items: wallet.owned_items,
-                duplicate: true,
-                already_owned: true,
-                ledger_entry: None,
-            });
-        }
-        PurchaseValidation::InsufficientCoins { balance, price } => {
-            return Err(AppError::validation(
-                "INSUFFICIENT_COINS",
-                format!("Số dư MetaLearn Coin không đủ (cần {price} MLC, hiện có {balance} MLC)."),
-            ));
-        }
-        PurchaseValidation::Proceed { item_keys } => item_keys,
-    };
+    // 2. Validate item, category, authoritative catalog price, ownership, and balance
+    let (item_keys, authoritative_price) =
+        match validate_purchase(&wallet, &req.item_id, &req.category, req.price)? {
+            PurchaseValidation::AlreadyOwned => {
+                return Ok(PurchaseResponse {
+                    purchased: false,
+                    balance: wallet.balance,
+                    owned_items: wallet.owned_items,
+                    duplicate: true,
+                    already_owned: true,
+                    ledger_entry: None,
+                });
+            }
+            PurchaseValidation::InsufficientCoins { balance, price } => {
+                return Err(AppError::validation(
+                    "INSUFFICIENT_COINS",
+                    format!(
+                        "Số dư MetaLearn Coin không đủ (cần {price} MLC, hiện có {balance} MLC)."
+                    ),
+                ));
+            }
+            PurchaseValidation::Proceed {
+                item_keys,
+                authoritative_price,
+            } => (item_keys, authoritative_price),
+        };
 
     let now = now_iso();
     let now_ms = chrono::Utc::now().timestamp_millis();
     let clean_item = req.item_id.trim().to_string();
     let clean_cat = req.category.trim().to_ascii_lowercase();
 
-    // 3. Reserve idempotency_key in ledger first
+    // 3. Reserve idempotency_key in ledger first (always using server-side authoritative_price!)
     let mut entry = CoinLedgerEntry {
         id: Uuid::new_v4().to_string(),
         user_id: user_id.to_string(),
         idempotency_key: idempotency_key.clone(),
         reason: "shop_purchase".to_string(),
-        amount: -req.price,
-        balance_after: wallet.balance.saturating_sub(req.price),
+        amount: -authoritative_price,
+        balance_after: wallet.balance.saturating_sub(authoritative_price),
         metadata: json!({
             "item_id": &clean_item,
             "category": &clean_cat,
-            "price": req.price,
+            "price": authoritative_price,
             "item_keys": &item_keys,
         }),
         created_at: now.clone(),
@@ -1296,12 +1400,12 @@ async fn process_purchase(
         .find_one_and_update(
             doc! {
                 "user_id": user_id,
-                "balance": { "$gte": req.price },
+                "balance": { "$gte": authoritative_price },
                 "owned_items": { "$nin": &item_keys },
             },
             doc! {
                 "$inc": {
-                    "balance": -req.price,
+                    "balance": -authoritative_price,
                     "version": 1_i64,
                 },
                 "$addToSet": {
@@ -1339,7 +1443,7 @@ async fn process_purchase(
                 "INSUFFICIENT_COINS",
                 format!(
                     "Số dư MetaLearn Coin không đủ (cần {} MLC, hiện có {} MLC).",
-                    req.price, current.balance
+                    authoritative_price, current.balance
                 ),
             ));
         }
@@ -1390,6 +1494,7 @@ async fn process_equip(
             if let Some(ref avatar_opt) = custom_avatar_override {
                 clean.custom_avatar_url = avatar_opt.clone();
             }
+            validate_loadout_ownership(&wallet, &clean)?;
             Some(clean)
         }
         None => custom_avatar_override.map(|avatar_opt| {
@@ -1400,7 +1505,13 @@ async fn process_equip(
     };
 
     let sanitized_presets = match req.presets {
-        Some(presets) => Some(sanitize_presets(presets)?),
+        Some(presets) => {
+            let clean_presets = sanitize_presets(presets)?;
+            for preset in &clean_presets {
+                validate_loadout_ownership(&wallet, &preset.equipped)?;
+            }
+            Some(clean_presets)
+        }
         None => None,
     };
 
@@ -1485,8 +1596,42 @@ async fn process_equip(
 }
 
 // =========================================================================
-// HTTP ROUTE HANDLERS (7 CANONICAL /api/economy/* ENDPOINTS)
+// HTTP ROUTE HANDLERS (8 CANONICAL /api/economy/* ENDPOINTS)
 // =========================================================================
+
+/// `GET /api/economy/catalog` — Authoritative server-side shop & theme catalog (Moka cached).
+pub async fn get_catalog(
+    State(state): State<AppState>,
+    Query(q): Query<CatalogQuery>,
+) -> Response {
+    let key = q
+        .category
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "all".to_string());
+    let (payload, hit) = if let Some(cached) = state.cache.shop_catalog.get(&key).await {
+        state.cache.record_hit();
+        (cached, true)
+    } else {
+        state.cache.record_miss();
+        let built = catalog_registry::build_catalog_payload(q.category.as_deref());
+        state.cache.shop_catalog.insert(key, built.clone()).await;
+        (built, false)
+    };
+    (
+        StatusCode::OK,
+        [
+            (header::CACHE_CONTROL, "public, max-age=300"),
+            (
+                header::HeaderName::from_static("x-cache"),
+                if hit { "HIT" } else { "MISS" },
+            ),
+        ],
+        Json(payload),
+    )
+        .into_response()
+}
 
 /// `GET /api/economy/wallet`
 pub async fn get_wallet(
@@ -1522,6 +1667,16 @@ pub async fn daily_checkin(
     }
     let db = state.db.get().await?;
     let resp = process_checkin(&db, &auth.user.id).await?;
+    if !resp.already_checked_in {
+        let _ = crate::routes::quests::record_quest_action(
+            &db,
+            &state.realtime,
+            &auth.user.id,
+            "checkin",
+            1,
+        )
+        .await;
+    }
     Ok(Json(resp))
 }
 
@@ -1601,6 +1756,7 @@ pub async fn sync_outbox(
                 kind,
                 code: "INVALID_MUTATION_ID".to_string(),
                 message: "Mã đồng bộ outbox không hợp lệ.".to_string(),
+                item_id: None,
             });
             continue;
         }
@@ -1621,7 +1777,7 @@ pub async fn sync_outbox(
                             }
                         }
                         Err(err) => {
-                            let (code, message) = app_error_parts(&err);
+                            let (code, message, item_id) = app_error_parts(&err);
                             if matches!(code, "CAP_REACHED" | "DAILY_CAP_REACHED") {
                                 skipped_ids.push(mut_id);
                             } else {
@@ -1630,6 +1786,7 @@ pub async fn sync_outbox(
                                     kind,
                                     code: code.to_string(),
                                     message,
+                                    item_id,
                                 });
                             }
                         }
@@ -1641,6 +1798,7 @@ pub async fn sync_outbox(
                         kind,
                         code: "INVALID_PAYLOAD".to_string(),
                         message: "Payload earn trong outbox không đúng định dạng.".to_string(),
+                        item_id: None,
                     });
                 }
             },
@@ -1649,16 +1807,25 @@ pub async fn sync_outbox(
                     if res.already_checked_in {
                         skipped_ids.push(mut_id);
                     } else {
+                        let _ = crate::routes::quests::record_quest_action(
+                            &db,
+                            &state.realtime,
+                            user_id,
+                            "checkin",
+                            1,
+                        )
+                        .await;
                         applied_ids.push(mut_id);
                     }
                 }
                 Err(err) => {
-                    let (code, message) = app_error_parts(&err);
+                    let (code, message, item_id) = app_error_parts(&err);
                     errors.push(OutboxMutationError {
                         id: mut_id,
                         kind,
                         code: code.to_string(),
                         message,
+                        item_id,
                     });
                 }
             },
@@ -1676,12 +1843,13 @@ pub async fn sync_outbox(
                             }
                         }
                         Err(err) => {
-                            let (code, message) = app_error_parts(&err);
+                            let (code, message, item_id) = app_error_parts(&err);
                             errors.push(OutboxMutationError {
                                 id: mut_id,
                                 kind,
                                 code: code.to_string(),
                                 message,
+                                item_id,
                             });
                         }
                     }
@@ -1692,6 +1860,7 @@ pub async fn sync_outbox(
                         kind,
                         code: "INVALID_PAYLOAD".to_string(),
                         message: "Payload purchase trong outbox không đúng định dạng.".to_string(),
+                        item_id: None,
                     });
                 }
             },
@@ -1709,12 +1878,13 @@ pub async fn sync_outbox(
                             }
                         }
                         Err(err) => {
-                            let (code, message) = app_error_parts(&err);
+                            let (code, message, item_id) = app_error_parts(&err);
                             errors.push(OutboxMutationError {
                                 id: mut_id,
                                 kind,
                                 code: code.to_string(),
                                 message,
+                                item_id,
                             });
                         }
                     }
@@ -1725,6 +1895,7 @@ pub async fn sync_outbox(
                         kind,
                         code: "INVALID_PAYLOAD".to_string(),
                         message: "Payload equip trong outbox không đúng định dạng.".to_string(),
+                        item_id: None,
                     });
                 }
             },
@@ -1734,6 +1905,7 @@ pub async fn sync_outbox(
                     kind,
                     code: "UNKNOWN_MUTATION_KIND".to_string(),
                     message: "Loại thao tác outbox không được hỗ trợ.".to_string(),
+                    item_id: None,
                 });
             }
         }
@@ -1763,6 +1935,7 @@ mod tests {
             user_id: "u-1".to_string(),
             balance,
             total_earned: balance,
+            exp: 0,
             daily_streak: 2,
             last_checkin_date: Some("2026-12-23".to_string()),
             owned_items: owned.into_iter().map(str::to_string).collect(),
@@ -1773,6 +1946,15 @@ mod tests {
             claimed_milestones: Vec::new(),
             daily_caps_date: "2026-12-23".to_string(),
             daily_caps_used: HashMap::new(),
+            mystery_pity: HashMap::new(),
+            streak_freezes: 0,
+            double_mlc_until_ms: None,
+            ai_pro_credits: 0,
+            extra_playlist_slots: 0,
+            daily_gift_sent_date: String::new(),
+            daily_gift_sent_mlc: 0,
+            pet_state: None,
+            audio_prefs: None,
             version: 3,
             updated_at_ms: 1_700_000_000_000,
             created_at: "2026-12-20T00:00:00Z".to_string(),
@@ -1943,41 +2125,125 @@ mod tests {
 
     #[test]
     fn purchase_validation_insufficient_coins_duplicate_and_theme_keys() {
-        let wallet = sample_wallet(120, vec!["theme:light", "title_hoc_gia"]);
+        let wallet = sample_wallet(500, vec!["theme:light", "title_ban_doc_cham"]);
 
-        // Insufficient coins
+        // Insufficient coins against authoritative catalog price (title_huyen_thoai_meta = 1250 MLC)
+        // Even if client tries to spoof price = 0, server uses authoritative 1250 MLC!
         assert_eq!(
-            validate_purchase(&wallet, "title_huyen_thoai", "titles", 500).unwrap(),
+            validate_purchase(&wallet, "title_huyen_thoai_meta", "titles", 0).unwrap(),
             PurchaseValidation::InsufficientCoins {
-                balance: 120,
-                price: 500
+                balance: 500,
+                price: 1250
             }
         );
 
         // Duplicate item purchase
         assert_eq!(
-            validate_purchase(&wallet, "title_hoc_gia", "titles", 100).unwrap(),
+            validate_purchase(&wallet, "title_ban_doc_cham", "titles", 60).unwrap(),
             PurchaseValidation::AlreadyOwned
         );
 
-        // Duplicate theme detected whether passed as "light" or "theme:light"
+        // Free starter item is already owned
         assert_eq!(
             validate_purchase(&wallet, "light", "theme", 0).unwrap(),
             PurchaseValidation::AlreadyOwned
         );
 
-        // Valid theme purchase adds both item_id and theme:<id>
+        // Valid theme purchase adds both bare and theme:<id> AND uses server price 450 (ignores spoofed 10)
         assert_eq!(
-            validate_purchase(&wallet, "cyberpunk", "theme", 120).unwrap(),
+            validate_purchase(&wallet, "cyberpunk", "theme", 10).unwrap(),
             PurchaseValidation::Proceed {
-                item_keys: vec!["cyberpunk".to_string(), "theme:cyberpunk".to_string()]
+                item_keys: vec!["cyberpunk".to_string(), "theme:cyberpunk".to_string()],
+                authoritative_price: 450,
             }
         );
 
-        // Invalid price bounds & category rejected
-        assert!(validate_purchase(&wallet, "badge_1", "badges", -5).is_err());
-        assert!(validate_purchase(&wallet, "badge_1", "badges", 10_001).is_err());
+        // New v3.0 shop categories (pets, banners, animated_themes)
+        assert_eq!(
+            validate_purchase(&wallet, "pet_cao_bac_cuc", "pets", 380).unwrap(),
+            PurchaseValidation::Proceed {
+                item_keys: vec!["pet_cao_bac_cuc".to_string()],
+                authoritative_price: 380,
+            }
+        );
+        assert_eq!(
+            validate_purchase(&wallet, "anim_theme_cuc_quang_song", "animated_themes", 0)
+                .unwrap(),
+            PurchaseValidation::Proceed {
+                item_keys: vec![
+                    "anim_theme_cuc_quang_song".to_string(),
+                    "theme:anim_theme_cuc_quang_song".to_string()
+                ],
+                authoritative_price: 360,
+            }
+        );
+
+        // Unknown item, invalid price bounds, mismatched category & unknown category rejected
+        assert!(validate_purchase(&wallet, "fake_hacked_item", "titles", 0).is_err());
+        assert!(validate_purchase(&wallet, "badge_la_ban_so", "titles", 60).is_err());
+        assert!(validate_purchase(&wallet, "badge_la_ban_so", "badges", -5).is_err());
+        assert!(validate_purchase(&wallet, "badge_la_ban_so", "badges", 10_001).is_err());
         assert!(validate_purchase(&wallet, "x", "nonexistent_cat", 50).is_err());
+    }
+
+    #[test]
+    fn equip_ownership_lock_rejects_unowned_with_403_item_not_owned() {
+        let wallet = sample_wallet(
+            0,
+            vec!["theme:light", "theme:nord", "title_ban_doc_cham", "pet_cao_bac_cuc"],
+        );
+
+        // Free starters + owned items are allowed
+        let allowed = EquippedLoadout {
+            theme: "nord".to_string(),
+            animated_theme: "anim_theme_sao_dem_tinh_lang".to_string(),
+            title: "title_ban_doc_cham".to_string(),
+            badge: "badge_khoi_hanh".to_string(),
+            banner: "banner_binh_minh_hoc_thuat".to_string(),
+            chat_bubble: "bubble_tinh_gian_xanh".to_string(),
+            stickers: vec!["sticker_hoc_tap_co_ban".to_string()],
+            pet_id: "pet_cao_bac_cuc".to_string(),
+            bgm_pack: "bgm_lofi_hoc_tap".to_string(),
+            ..Default::default()
+        };
+        assert!(validate_loadout_ownership(&wallet, &allowed).is_ok());
+
+        // Unowned paid theme MUST return 403 ITEM_NOT_OWNED with exact item_id
+        let unowned_theme = EquippedLoadout {
+            theme: "cyberpunk".to_string(),
+            ..Default::default()
+        };
+        let err = validate_loadout_ownership(&wallet, &unowned_theme).unwrap_err();
+        let resp = err.into_response();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let (code, _, item_id) = app_error_parts(
+            &validate_loadout_ownership(&wallet, &unowned_theme).unwrap_err(),
+        );
+        assert_eq!(code, "ITEM_NOT_OWNED");
+        assert_eq!(item_id.as_deref(), Some("cyberpunk"));
+
+        // Unowned Mythic pet MUST be rejected
+        let unowned_pet = EquippedLoadout {
+            pet_id: "pet_linh_thu_thien_ha".to_string(),
+            ..Default::default()
+        };
+        let (code_pet, _, item_pet) =
+            app_error_parts(&validate_loadout_ownership(&wallet, &unowned_pet).unwrap_err());
+        assert_eq!(code_pet, "ITEM_NOT_OWNED");
+        assert_eq!(item_pet.as_deref(), Some("pet_linh_thu_thien_ha"));
+
+        // Unowned sticker MUST be rejected
+        let unowned_sticker = EquippedLoadout {
+            stickers: vec![
+                "sticker_hoc_tap_co_ban".to_string(),
+                "sticker_vu_tru_sieu_viet".to_string(),
+            ],
+            ..Default::default()
+        };
+        let (code_st, _, item_st) =
+            app_error_parts(&validate_loadout_ownership(&wallet, &unowned_sticker).unwrap_err());
+        assert_eq!(code_st, "ITEM_NOT_OWNED");
+        assert_eq!(item_st.as_deref(), Some("sticker_vu_tru_sieu_viet"));
     }
 
     #[test]

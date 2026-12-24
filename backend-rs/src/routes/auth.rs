@@ -479,6 +479,8 @@ pub async fn register(
         education_level,
         grade_level,
         school_name,
+        muted_until_ms: None,
+        dashboard_layout: Vec::new(),
         token_version: 0,
         created_at: now.clone(),
         updated_at: now,

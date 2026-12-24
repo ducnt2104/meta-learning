@@ -18,12 +18,34 @@ interface RawWasmModule {
   analyze_timing_local?: (timingsJson: string, totalQuestions: number) => string;
   normalize_vn_keywords?: (text: string) => string;
   score_library_match?: (query: string, candidateJson: string) => string;
+  // Phase 1 v3.0 exports
+  validate_exam_scoring?: (configJson: string) => string;
+  score_exam_sections?: (snapshotJson: string, answersJson: string) => string;
+  search_index_build?: (namespace: string, docsJson: string) => string;
+  search_index_query?: (
+    namespace: string,
+    query: string,
+    filtersJson: string,
+    limit: number
+  ) => string;
+  search_index_clear?: (namespace: string) => string;
+  fsrs_schedule?: (
+    cardJson: string,
+    rating: number,
+    nowMs: number,
+    paramsJson: string
+  ) => string;
+  fsrs_batch_prioritize?: (cardsJson: string, nowMs: number, limit: number) => string;
+  // Phase 5 Simulation kernel exports
+  sim_compute?: (engineId: string, paramsJson: string) => string;
+  sim_eval_f32?: (engineId: string, paramsJson: string) => Float32Array;
 }
 
 interface WorkerRequest {
   id: number;
   fn: string;
   args: unknown[];
+  binary?: boolean;
 }
 
 const wasmModules = import.meta.glob<RawWasmModule>('../wasm-pkg/wasm_core.js');
@@ -252,12 +274,19 @@ function jsAnalyzeTiming(timingsJson: string, totalQuestions: number) {
 }
 
 self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
-  const { id, fn, args } = event.data;
+  const { id, fn, args, binary } = event.data;
   try {
     const mode = await ensureInit();
     if (mode === 'wasm' && cachedWasm) {
       const wasmFn = cachedWasm[fn as keyof RawWasmModule];
       if (typeof wasmFn === 'function') {
+        if (binary) {
+          const rawOut = (wasmFn as (...a: unknown[]) => Float32Array | ArrayLike<number>)(...args);
+          const f32 =
+            rawOut instanceof Float32Array ? new Float32Array(rawOut) : Float32Array.from(rawOut || []);
+          self.postMessage({ id, ok: true, mode: 'wasm', data: f32 }, [f32.buffer]);
+          return;
+        }
         const resultStr = (wasmFn as (...a: unknown[]) => string)(...args);
         self.postMessage({ id, ok: true, mode: 'wasm', data: JSON.parse(resultStr) });
         return;

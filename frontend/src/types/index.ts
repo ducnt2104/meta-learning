@@ -19,6 +19,7 @@ import type {
   RubricCriterion,
   ScoringRule,
   SectionScoreSummary,
+  SectionScoringConfig,
   SubExamConfig,
   TrueFalseSubItem,
   Visibility,
@@ -221,6 +222,7 @@ export interface Exam {
   available_to?: string | null;
   anti_cheat_config?: AntiCheatConfig;
   scoring_rule?: ScoringRule;
+  section_scoring?: SectionScoringConfig | null;
   matrix_id?: string | null;
   parent_exam_id?: string | null;
   sub_exam_code?: string | null;

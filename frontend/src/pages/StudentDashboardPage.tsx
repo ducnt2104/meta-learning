@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
+  ArrowDown,
   ArrowRight,
+  ArrowUp,
   BarChart3,
   BookMarked,
   BookOpen,
@@ -9,16 +11,22 @@ import {
   CalendarCheck2,
   Coins,
   Edit3,
+  Eye,
+  EyeOff,
   FileCheck2,
   FilePlus2,
   Flame,
   FlaskConical,
   KeyRound,
+  LayoutGrid,
+  MessageCircle,
   Plus,
   QrCode,
   ShoppingBag,
   Sparkles,
+  Target,
   Trash2,
+  User as UserIcon,
   Users,
 } from 'lucide-react';
 import {
@@ -36,14 +44,67 @@ import { EmptyState } from '@/components/EmptyState';
 import { QrModal } from '@/components/QrModal';
 import { ConfirmModal } from '@/components/ConfirmModal';
 import { openHandbook } from '@/components/HandbookCornerWidget';
+import { KnowledgeRadarCard } from '@/components/KnowledgeRadarCard';
+import { StudyPetWidget } from '@/components/shop/StudyPetWidget';
+import { MiniAudioController } from '@/components/audio/MiniAudioController';
 import { useAuth } from '@/contexts/AuthContext';
 import { useEconomy, useRollingNumber } from '@/contexts/EconomyContext';
 import { useTheme } from '@/contexts/ThemeContext';
 import { useToast } from '@/contexts/ToastContext';
 import { AvatarRenderer, BadgeRenderer, TitleRenderer } from '@/effects/AvatarRenderer';
-import { api } from '@/lib/api';
+import { api, getExamsSummary, getQuests, saveDashboardLayout } from '@/lib/api';
 import { formatDateShort, formatDateTime, formatDurationSeconds, formatScore } from '@/lib/format';
-import type { ClassItem, Exam, LearningPath, SubmissionResult } from '@/types';
+import type {
+  ClassItem,
+  DashboardLayoutConfig,
+  DashboardWidgetId,
+  Exam,
+  LearningPath,
+  QuestItem,
+  SubmissionResult,
+} from '@/types';
+
+const DASHBOARD_LAYOUT_KEY = 'metalearn_dashboard_layout_v3';
+
+const DEFAULT_WIDGET_ORDER: DashboardWidgetId[] = [
+  'daily_pet',
+  'knowledge_radar',
+  'daily_quests',
+  'fsrs_due',
+  'mini_audio',
+  'class_progress',
+];
+
+const WIDGET_LABELS: Record<DashboardWidgetId, string> = {
+  daily_pet: 'Mục tiêu ngày & Thú cưng học tập',
+  knowledge_radar: 'Bản đồ năng lực (Knowledge Radar)',
+  daily_quests: 'Nhiệm vụ hằng ngày',
+  fsrs_due: 'Lịch ôn FSRS & Hạn nộp',
+  mini_audio: 'Trình phát âm thanh & Nhạc nền',
+  class_progress: 'Tiến bộ điểm số & Lớp học',
+};
+
+function loadSavedDashboardLayout(): DashboardLayoutConfig {
+  try {
+    const raw = localStorage.getItem(DASHBOARD_LAYOUT_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<DashboardLayoutConfig>;
+      const validOrder = (parsed.order || []).filter((id): id is DashboardWidgetId =>
+        DEFAULT_WIDGET_ORDER.includes(id)
+      );
+      for (const id of DEFAULT_WIDGET_ORDER) {
+        if (!validOrder.includes(id)) validOrder.push(id);
+      }
+      const hidden = (parsed.hidden || []).filter((id): id is DashboardWidgetId =>
+        DEFAULT_WIDGET_ORDER.includes(id)
+      );
+      return { order: validOrder, hidden };
+    }
+  } catch {
+    // ignore storage error
+  }
+  return { order: [...DEFAULT_WIDGET_ORDER], hidden: [] };
+}
 
 interface OverviewResponse {
   focus?: {
@@ -84,21 +145,54 @@ export function StudentDashboardPage() {
   const [paths, setPaths] = useState<LearningPath[]>([]);
   const [classes, setClasses] = useState<ClassItem[]>([]);
   const [myExams, setMyExams] = useState<Exam[]>([]);
+  const [dailyQuests, setDailyQuests] = useState<QuestItem[]>([]);
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [qrExam, setQrExam] = useState<Exam | null>(null);
   const [deleteExamTarget, setDeleteExamTarget] = useState<Exam | null>(null);
   const [joinCode, setJoinCode] = useState('');
   const [joining, setJoining] = useState(false);
+  const [customizing, setCustomizing] = useState(false);
+  const [layoutCfg, setLayoutCfg] = useState<DashboardLayoutConfig>(() =>
+    loadSavedDashboardLayout()
+  );
+
+  const persistLayout = (next: DashboardLayoutConfig) => {
+    setLayoutCfg(next);
+    try {
+      localStorage.setItem(DASHBOARD_LAYOUT_KEY, JSON.stringify(next));
+    } catch {
+      // ignore
+    }
+    void saveDashboardLayout(next).catch(() => {});
+  };
+
+  const toggleWidgetVisibility = (id: DashboardWidgetId) => {
+    const isHidden = layoutCfg.hidden.includes(id);
+    const hidden = isHidden
+      ? layoutCfg.hidden.filter((x) => x !== id)
+      : [...layoutCfg.hidden, id];
+    persistLayout({ ...layoutCfg, hidden });
+  };
+
+  const moveWidget = (id: DashboardWidgetId, delta: -1 | 1) => {
+    const idx = layoutCfg.order.indexOf(id);
+    const target = idx + delta;
+    if (idx < 0 || target < 0 || target >= layoutCfg.order.length) return;
+    const order = [...layoutCfg.order];
+    [order[idx], order[target]] = [order[target], order[idx]];
+    persistLayout({ ...layoutCfg, order });
+  };
 
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
-      const [subRes, pathRes, clsRes, exRes, ovRes] = await Promise.allSettled([
-        api.get<SubmissionResult[] | { submissions?: SubmissionResult[] }>('/api/submissions/mine'),
+      const [subRes, pathRes, clsRes, exRes, ovRes, qRes] = await Promise.allSettled([
+        api.get<SubmissionResult[] | { submissions?: SubmissionResult[] }>('/api/submissions/mine?summary=true'),
         api.get<LearningPath[] | { paths?: LearningPath[] }>('/api/learning/paths'),
         api.get<ClassItem[] | { classes?: ClassItem[] }>('/api/classes'),
-        api.get<Exam[] | { exams?: Exam[] }>('/api/exams'),
+        getExamsSummary({ limit: 40, include_questions: false }),
         api.get<OverviewResponse>('/api/analytics/overview'),
+        getQuests(),
       ]);
       if (subRes.status === 'fulfilled') {
         const val = subRes.value;
@@ -113,11 +207,13 @@ export function StudentDashboardPage() {
         setClasses(Array.isArray(val) ? val : val?.classes || []);
       }
       if (exRes.status === 'fulfilled') {
-        const val = exRes.value;
-        setMyExams(Array.isArray(val) ? val : val?.exams || []);
+        setMyExams(exRes.value.items);
       }
       if (ovRes.status === 'fulfilled' && ovRes.value) {
         setOverview(ovRes.value);
+      }
+      if (qRes.status === 'fulfilled' && Array.isArray(qRes.value?.daily)) {
+        setDailyQuests(qRes.value.daily);
       }
     } finally {
       setLoading(false);
@@ -245,7 +341,7 @@ export function StudentDashboardPage() {
             </div>
 
             <Link to="/shop" className="btn-accent min-h-[38px] text-xs">
-              <ShoppingBag className="h-3.5 w-3.5" /> Cửa hàng 520+
+              <ShoppingBag className="h-3.5 w-3.5" /> Cửa hàng
             </Link>
             <button
               type="button"
@@ -257,237 +353,383 @@ export function StudentDashboardPage() {
           </div>
         </div>
 
-        <div className="flex flex-wrap gap-2">
-          <Link to="/library" className="btn-secondary min-h-[38px] text-xs">
-            <FlaskConical className="h-3.5 w-3.5" /> Thư viện 2D/3D
-          </Link>
-          <Link to="/mistakes" className="btn-secondary min-h-[38px] text-xs">
-            <BookX className="h-3.5 w-3.5" /> Sổ tay câu sai
-          </Link>
-          <Link to="/join" className="btn-secondary min-h-[38px] text-xs">
-            <KeyRound className="h-3.5 w-3.5" /> Vào phòng thi
-          </Link>
-          <Link to="/learn" className="btn-accent min-h-[38px] text-xs">
-            <Sparkles className="h-3.5 w-3.5" /> Học chủ đề mới
-          </Link>
-        </div>
-
-        {/* Real KPI Cards */}
-        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-          <div className="card p-5">
-            <p className="flex items-center gap-1.5 text-xs text-ink-muted">
-              <Flame className="h-3.5 w-3.5 text-secondary-500" /> Chuỗi ngày học
-            </p>
-            <p className="mt-1 font-mono text-2xl font-bold tabular-nums text-ink">
-              {overview?.focus?.streak_days ?? 0} ngày
-            </p>
-            <p className="text-[11px] text-ink-muted">
-              Tập trung {overview?.focus ? `${(overview.focus.total_effective_seconds / 3600).toFixed(1)} giờ` : '0.0 giờ'}
-            </p>
-          </div>
-
-          <div className="card p-5">
-            <p className="text-xs text-ink-muted">Cần ôn hôm nay</p>
-            <p className="mt-1 font-mono text-2xl font-bold tabular-nums text-accent-600">
-              {dueReviewItems.length}
-            </p>
-            <Link to="/mistakes" className="text-[11px] font-medium text-accent-600 hover:underline">
-              Mở sổ tay ôn tập →
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap gap-2">
+            <Link to="/library" className="btn-secondary min-h-[38px] text-xs">
+              <FlaskConical className="h-3.5 w-3.5" /> Mô phỏng 2D/3D
+            </Link>
+            <Link to="/mistakes" className="btn-secondary min-h-[38px] text-xs">
+              <BookX className="h-3.5 w-3.5" /> Sổ tay câu sai
+            </Link>
+            <Link to="/quests" className="btn-secondary min-h-[38px] text-xs">
+              <Target className="h-3.5 w-3.5 text-amber-500" /> Nhiệm vụ
+            </Link>
+            <Link to="/chat" className="btn-secondary min-h-[38px] text-xs">
+              <MessageCircle className="h-3.5 w-3.5 text-accent-600" /> Trò chuyện
+            </Link>
+            <Link to="/profile" className="btn-secondary min-h-[38px] text-xs">
+              <UserIcon className="h-3.5 w-3.5" /> Hồ sơ công khai
+            </Link>
+            <Link to="/join" className="btn-secondary min-h-[38px] text-xs">
+              <KeyRound className="h-3.5 w-3.5" /> Vào phòng thi
+            </Link>
+            <Link to="/learn" className="btn-accent min-h-[38px] text-xs">
+              <Sparkles className="h-3.5 w-3.5" /> Học chủ đề mới
             </Link>
           </div>
-
-          <div className="card p-5">
-            <p className="text-xs text-ink-muted">Điểm trung bình</p>
-            <p className="mt-1 font-mono text-2xl font-bold tabular-nums text-status-success">
-              {avgScore !== null ? formatScore(avgScore) : '—'}
-            </p>
-            <p className="text-[11px] text-ink-muted">{submissions.length} bài thi đã nộp</p>
-          </div>
-
-          <div className="card p-5">
-            <p className="text-xs text-ink-muted">Lớp học đang tham gia</p>
-            <p className="mt-1 font-mono text-2xl font-bold tabular-nums text-ink">{classes.length}</p>
-            <Link to="/classes" className="text-[11px] font-medium text-accent-600 hover:underline">
-              Xem danh sách lớp →
-            </Link>
-          </div>
+          <button
+            type="button"
+            onClick={() => setCustomizing((v) => !v)}
+            className={`btn-secondary min-h-[36px] text-xs ${
+              customizing ? 'border-accent-500 text-accent-600' : ''
+            }`}
+          >
+            <LayoutGrid className="h-3.5 w-3.5" />
+            {customizing ? 'Xong tùy chỉnh' : 'Tùy chỉnh bố cục'}
+          </button>
         </div>
 
-        {/* Today's Review, Upcoming Deadlines & Mastery */}
-        {(upcomingDeadlines.length > 0 || dueReviewItems.length > 0 || masteryBySubject.length > 0) && (
-          <div className="grid gap-4 lg:grid-cols-3">
-            <div className="card space-y-2.5 p-4">
-              <h2 className="text-sm font-semibold text-ink">Hạn nộp sắp tới ({upcomingDeadlines.length})</h2>
-              {upcomingDeadlines.length === 0 ? (
-                <p className="text-xs text-ink-muted">Chưa có bài tập nào sắp đến hạn.</p>
-              ) : (
-                upcomingDeadlines.slice(0, 5).map((d) => (
-                  <Link
-                    key={d.assignment_id}
-                    to={d.exam_share_code ? `/exam/${d.exam_share_code}` : `/classes/${d.class_id}`}
-                    className="block rounded-lg border border-line p-2.5 text-xs hover:border-accent-500"
+        {/* Customizable Dashboard Widget Drawer */}
+        {customizing && (
+          <div className="card space-y-2.5 border-accent-300/60 bg-accent-50/30 p-4 text-xs dark:border-accent-800/60 dark:bg-accent-950/20">
+            <div className="flex items-center justify-between">
+              <p className="font-bold text-ink">Sắp xếp & Ẩn/Hiện các khối Bảng điều khiển</p>
+              <button
+                type="button"
+                onClick={() => persistLayout({ order: [...DEFAULT_WIDGET_ORDER], hidden: [] })}
+                className="text-[11px] font-semibold text-accent-600 hover:underline"
+              >
+                Khôi phục mặc định
+              </button>
+            </div>
+            <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+              {layoutCfg.order.map((wid, idx) => {
+                const hidden = layoutCfg.hidden.includes(wid);
+                return (
+                  <div
+                    key={wid}
+                    className={`flex items-center justify-between gap-2 rounded-xl border px-3 py-2 ${
+                      hidden ? 'border-dashed border-line opacity-60' : 'border-line bg-surface'
+                    }`}
                   >
-                    <p className="font-semibold text-ink">{d.title}</p>
-                    <p className="text-[11px] text-ink-muted">
-                      {d.class_name} • Hạn: {formatDateTime(d.due_at)}
-                    </p>
-                  </Link>
-                ))
-              )}
-            </div>
-
-            <div className="card space-y-2.5 p-4">
-              <h2 className="text-sm font-semibold text-ink">Kết quả theo môn học</h2>
-              {masteryBySubject.length === 0 ? (
-                <p className="text-xs text-ink-muted">Hoàn thành thêm bài thi để xem thống kê theo môn.</p>
-              ) : (
-                masteryBySubject.map((m) => (
-                  <div key={m.subject} className="space-y-1 text-xs">
-                    <div className="flex justify-between">
-                      <span className="text-ink-secondary">{m.subject}</span>
-                      <span className="font-mono font-semibold tabular-nums text-ink">
-                        {m.avg_score}/10 ({m.attempts} bài)
-                      </span>
-                    </div>
-                    <div className="h-1.5 w-full rounded-full bg-surface-muted">
-                      <div
-                        className="h-1.5 rounded-full bg-accent-600"
-                        style={{ width: `${Math.min(100, m.avg_score * 10)}%` }}
-                      />
-                    </div>
-                  </div>
-                ))
-              )}
-            </div>
-
-            <div className="card space-y-2.5 p-4">
-              <h2 className="text-sm font-semibold text-ink">Ôn tập đến hạn hôm nay ({dueReviewItems.length})</h2>
-              {dueReviewItems.length === 0 ? (
-                <p className="text-xs text-ink-muted">Bạn đã hoàn thành hết thẻ cần ôn hôm nay.</p>
-              ) : (
-                dueReviewItems.slice(0, 4).map((it) => (
-                  <div key={it.id} className="space-y-1.5 rounded-lg border border-line p-2.5 text-xs">
-                    <p className="font-semibold text-ink">
-                      {it.concept} <span className="font-normal text-ink-muted">({it.topic})</span>
-                    </p>
-                    <div className="flex gap-1.5">
-                      {[
-                        { q: 1, label: 'Chưa nhớ' },
-                        { q: 3, label: 'Tạm nhớ' },
-                        { q: 5, label: 'Đã thuộc' },
-                      ].map((btn) => (
-                        <button
-                          key={btn.q}
-                          type="button"
-                          onClick={async () => {
-                            try {
-                              await api.post(`/api/analytics/sm2/${it.id}/review`, { quality: btn.q });
-                              toast.success(`Đã cập nhật lịch ôn "${it.concept}".`);
-                              loadData();
-                            } catch {
-                              toast.error('Chưa thể cập nhật trạng thái ôn tập.');
-                            }
-                          }}
-                          className="rounded border border-line px-2 py-0.5 text-[11px] text-ink-secondary hover:bg-surface-muted hover:text-ink"
-                        >
-                          {btn.label}
-                        </button>
-                      ))}
+                    <span className="truncate font-medium text-ink">{WIDGET_LABELS[wid]}</span>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={idx === 0}
+                        onClick={() => moveWidget(wid, -1)}
+                        className="rounded p-1 hover:bg-surface-muted disabled:opacity-30"
+                        title="Đưa lên"
+                      >
+                        <ArrowUp className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={idx === layoutCfg.order.length - 1}
+                        onClick={() => moveWidget(wid, 1)}
+                        className="rounded p-1 hover:bg-surface-muted disabled:opacity-30"
+                        title="Đưa xuống"
+                      >
+                        <ArrowDown className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => toggleWidgetVisibility(wid)}
+                        className="rounded p-1 hover:bg-surface-muted"
+                        title={hidden ? 'Hiện khối' : 'Ẩn khối'}
+                      >
+                        {hidden ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5 text-accent-600" />}
+                      </button>
                     </div>
                   </div>
-                ))
-              )}
+                );
+              })}
             </div>
           </div>
         )}
 
-        {/* Score Trend Chart & Join Class */}
-        <div className="grid gap-6 lg:grid-cols-[1fr_320px]">
-          <div className="card p-5">
-            <h2 className="text-base font-semibold text-ink">Tiến bộ điểm số theo thời gian</h2>
-            {chartData.length > 0 ? (
-              <div className="mt-4 h-64 w-full">
-                <ResponsiveContainer width="100%" height="100%">
-                  <LineChart data={chartData} margin={{ top: 10, right: 16, left: -12, bottom: 0 }}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="rgb(var(--color-border))" />
-                    <XAxis dataKey="label" tick={{ fontSize: 12, fill: 'rgb(var(--color-text-muted))' }} />
-                    <YAxis domain={[0, 10]} tick={{ fontSize: 12, fill: 'rgb(var(--color-text-muted))' }} />
-                    <Tooltip
-                      contentStyle={{
-                        backgroundColor: 'rgb(var(--color-surface))',
-                        borderColor: 'rgb(var(--color-border))',
-                        borderRadius: '0.75rem',
-                        color: 'rgb(var(--color-text))',
-                        fontSize: '12px',
-                      }}
-                    />
-                    <Line
-                      type="monotone"
-                      dataKey="score"
-                      name="Điểm"
-                      stroke="rgb(var(--accent-600))"
-                      strokeWidth={2.5}
-                      dot={{ r: 4, fill: 'rgb(var(--accent-600))' }}
-                      isAnimationActive={!settings.lowSpecMode}
-                    />
-                  </LineChart>
-                </ResponsiveContainer>
-              </div>
-            ) : (
-              <div className="mt-4">
-                <EmptyState
-                  icon={FileCheck2}
-                  title="Chưa có dữ liệu điểm số"
-                  description="Hoàn thành một đề thi có công bố điểm để biểu đồ tiến bộ tự động hiển thị."
-                  action={
-                    <Link to="/join" className="btn-accent text-xs">
-                      Vào phòng thi ngay
+        {/* Customizable Ordered Widgets */}
+        {layoutCfg.order.map((wid) => {
+          if (layoutCfg.hidden.includes(wid)) return null;
+          if (wid === 'daily_pet') {
+            return (
+              <div key={wid} className="grid gap-4 lg:grid-cols-[1.5fr_1fr]">
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <div className="card p-5">
+                    <p className="flex items-center gap-1.5 text-xs text-ink-muted">
+                      <Flame className="h-3.5 w-3.5 text-secondary-500" /> Chuỗi ngày học
+                    </p>
+                    <p className="mt-1 font-mono text-2xl font-bold tabular-nums text-ink">
+                      {overview?.focus?.streak_days ?? wallet.daily_streak ?? 0} ngày
+                    </p>
+                    <p className="text-[11px] text-ink-muted">
+                      Tập trung {overview?.focus ? `${(overview.focus.total_effective_seconds / 3600).toFixed(1)} giờ` : '0.0 giờ'}
+                    </p>
+                  </div>
+                  <div className="card p-5">
+                    <p className="text-xs text-ink-muted">Cần ôn hôm nay</p>
+                    <p className="mt-1 font-mono text-2xl font-bold tabular-nums text-accent-600">
+                      {dueReviewItems.length}
+                    </p>
+                    <Link to="/mistakes" className="text-[11px] font-medium text-accent-600 hover:underline">
+                      Mở sổ tay ôn tập →
                     </Link>
-                  }
-                />
+                  </div>
+                  <div className="card p-5">
+                    <p className="text-xs text-ink-muted">Điểm trung bình</p>
+                    <p className="mt-1 font-mono text-2xl font-bold tabular-nums text-status-success">
+                      {avgScore !== null ? formatScore(avgScore) : '—'}
+                    </p>
+                    <p className="text-[11px] text-ink-muted">{submissions.length} bài thi đã nộp</p>
+                  </div>
+                  <div className="card p-5">
+                    <p className="text-xs text-ink-muted">Lớp học đang tham gia</p>
+                    <p className="mt-1 font-mono text-2xl font-bold tabular-nums text-ink">{classes.length}</p>
+                    <Link to="/classes" className="text-[11px] font-medium text-accent-600 hover:underline">
+                      Xem danh sách lớp →
+                    </Link>
+                  </div>
+                </div>
+                <StudyPetWidget variant="compact" />
               </div>
-            )}
-          </div>
-
-          <div className="card flex flex-col justify-between p-5">
-            <div>
-              <h2 className="flex items-center gap-2 text-base font-semibold text-ink">
-                <Users className="h-4 w-4 text-accent-600" />
-                Tham gia lớp học
-              </h2>
-              <p className="mt-1 text-xs text-ink-muted">Nhập mã mời do giáo viên cung cấp.</p>
-              <form onSubmit={handleJoinClass} className="mt-3 flex gap-2">
-                <input
-                  className="input font-mono uppercase tracking-wider"
-                  placeholder="Nhập mã lớp..."
-                  value={joinCode}
-                  onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
-                />
-                <button type="submit" disabled={joining} className="btn-accent shrink-0 px-3 text-xs">
-                  <Plus className="h-4 w-4" />
-                </button>
-              </form>
-
-              <div className="mt-5 space-y-2">
-                <p className="text-xs font-medium text-ink-muted">Lớp của tôi ({classes.length})</p>
-                {classes.length === 0 ? (
-                  <p className="text-xs text-ink-muted">Bạn chưa tham gia lớp học nào.</p>
+            );
+          }
+          if (wid === 'knowledge_radar') {
+            return <KnowledgeRadarCard key={wid} fallbackMastery={masteryBySubject} />;
+          }
+          if (wid === 'daily_quests') {
+            return (
+              <section key={wid} className="card space-y-3 p-5">
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="flex items-center gap-2 text-base font-semibold text-ink">
+                    <Target className="h-4 w-4 text-amber-500" />
+                    Nhiệm vụ hằng ngày
+                  </h2>
+                  <Link to="/quests" className="text-xs font-semibold text-accent-600 hover:underline">
+                    Mở tất cả & Rương thưởng →
+                  </Link>
+                </div>
+                {dailyQuests.length === 0 ? (
+                  <p className="text-xs text-ink-muted">
+                    Mở mục Nhiệm vụ để xem mục tiêu ngày hôm nay và nhận thêm MetaLearn Coin.
+                  </p>
                 ) : (
-                  classes.map((cls) => (
-                    <Link
-                      key={cls.id}
-                      to={`/classes/${cls.id}`}
-                      className="flex items-center justify-between rounded-lg border border-line bg-surface-muted/40 px-3 py-2 text-xs hover:border-accent-500"
-                    >
-                      <span className="truncate font-medium text-ink">{cls.name}</span>
-                      <span className="font-mono text-ink-muted">{cls.join_code}</span>
-                    </Link>
-                  ))
+                  <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                    {dailyQuests.slice(0, 3).map((q) => {
+                      const pct = Math.min(100, Math.round((q.progress / Math.max(1, q.target)) * 100));
+                      return (
+                        <Link
+                          key={q.id}
+                          to="/quests"
+                          className="rounded-xl border border-line bg-surface-muted/35 p-3 text-xs transition-colors hover:border-accent-500"
+                        >
+                          <div className="flex items-center justify-between gap-1">
+                            <p className="truncate font-semibold text-ink">{q.title}</p>
+                            <span className="shrink-0 font-mono text-[11px] font-bold text-amber-600">
+                              +{q.reward_mlc} MLC
+                            </span>
+                          </div>
+                          <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-surface-muted">
+                            <div className="h-full rounded-full bg-accent-600" style={{ width: `${pct}%` }} />
+                          </div>
+                          <p className="mt-1 font-mono text-[10px] text-ink-muted">
+                            {Math.min(q.progress, q.target)} / {q.target} {q.claimed ? '· Đã nhận' : ''}
+                          </p>
+                        </Link>
+                      );
+                    })}
+                  </div>
                 )}
+              </section>
+            );
+          }
+          if (wid === 'mini_audio') {
+            return (
+              <section key={wid} className="card p-4">
+                <MiniAudioController variant="inline" />
+              </section>
+            );
+          }
+          if (wid === 'fsrs_due') {
+            return (
+              (upcomingDeadlines.length > 0 || dueReviewItems.length > 0 || masteryBySubject.length > 0) && (
+                <div key={wid} className="grid gap-4 lg:grid-cols-3">
+                  <div className="card space-y-2.5 p-4">
+                    <h2 className="text-sm font-semibold text-ink">Hạn nộp sắp tới ({upcomingDeadlines.length})</h2>
+                    {upcomingDeadlines.length === 0 ? (
+                      <p className="text-xs text-ink-muted">Chưa có bài tập nào sắp đến hạn.</p>
+                    ) : (
+                      upcomingDeadlines.slice(0, 5).map((d) => (
+                        <Link
+                          key={d.assignment_id}
+                          to={d.exam_share_code ? `/exam/${d.exam_share_code}` : `/classes/${d.class_id}`}
+                          className="block rounded-lg border border-line p-2.5 text-xs hover:border-accent-500"
+                        >
+                          <p className="font-semibold text-ink">{d.title}</p>
+                          <p className="text-[11px] text-ink-muted">
+                            {d.class_name} • Hạn: {formatDateTime(d.due_at)}
+                          </p>
+                        </Link>
+                      ))
+                    )}
+                  </div>
+                  <div className="card space-y-2.5 p-4">
+                    <h2 className="text-sm font-semibold text-ink">Kết quả theo môn học</h2>
+                    {masteryBySubject.length === 0 ? (
+                      <p className="text-xs text-ink-muted">Hoàn thành thêm bài thi để xem thống kê theo môn.</p>
+                    ) : (
+                      masteryBySubject.map((m) => (
+                        <div key={m.subject} className="space-y-1 text-xs">
+                          <div className="flex justify-between">
+                            <span className="text-ink-secondary">{m.subject}</span>
+                            <span className="font-mono font-semibold tabular-nums text-ink">
+                              {m.avg_score}/10 ({m.attempts} bài)
+                            </span>
+                          </div>
+                          <div className="h-1.5 w-full rounded-full bg-surface-muted">
+                            <div
+                              className="h-1.5 rounded-full bg-accent-600"
+                              style={{ width: `${Math.min(100, m.avg_score * 10)}%` }}
+                            />
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                  <div className="card space-y-2.5 p-4">
+                    <h2 className="text-sm font-semibold text-ink">Ôn tập đến hạn hôm nay ({dueReviewItems.length})</h2>
+                    {dueReviewItems.length === 0 ? (
+                      <p className="text-xs text-ink-muted">Bạn đã hoàn thành hết thẻ cần ôn hôm nay.</p>
+                    ) : (
+                      dueReviewItems.slice(0, 4).map((it) => (
+                        <div key={it.id} className="space-y-1.5 rounded-lg border border-line p-2.5 text-xs">
+                          <p className="font-semibold text-ink">
+                            {it.concept} <span className="font-normal text-ink-muted">({it.topic})</span>
+                          </p>
+                          <div className="flex gap-1.5">
+                            {[
+                              { q: 1, label: 'Chưa nhớ' },
+                              { q: 3, label: 'Tạm nhớ' },
+                              { q: 5, label: 'Đã thuộc' },
+                            ].map((btn) => (
+                              <button
+                                key={btn.q}
+                                type="button"
+                                onClick={async () => {
+                                  try {
+                                    await api.post(`/api/analytics/sm2/${it.id}/review`, { quality: btn.q });
+                                    toast.success(`Đã cập nhật lịch ôn "${it.concept}".`);
+                                    loadData();
+                                  } catch {
+                                    toast.error('Chưa thể cập nhật trạng thái ôn tập.');
+                                  }
+                                }}
+                                className="rounded border border-line px-2 py-0.5 text-[11px] text-ink-secondary hover:bg-surface-muted hover:text-ink"
+                              >
+                                {btn.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+              )
+            );
+          }
+          if (wid === 'class_progress') {
+            return (
+              <div key={wid} className="grid gap-6 lg:grid-cols-[1fr_320px]">
+                <div className="card p-5">
+                  <h2 className="text-base font-semibold text-ink">Tiến bộ điểm số theo thời gian</h2>
+                  {chartData.length > 0 ? (
+                    <div className="mt-4 h-64 w-full">
+                      <ResponsiveContainer width="100%" height="100%">
+                        <LineChart data={chartData} margin={{ top: 10, right: 16, left: -12, bottom: 0 }}>
+                          <CartesianGrid strokeDasharray="3 3" stroke="rgb(var(--color-border))" />
+                          <XAxis dataKey="label" tick={{ fontSize: 12, fill: 'rgb(var(--color-text-muted))' }} />
+                          <YAxis domain={[0, 10]} tick={{ fontSize: 12, fill: 'rgb(var(--color-text-muted))' }} />
+                          <Tooltip
+                            contentStyle={{
+                              backgroundColor: 'rgb(var(--color-surface))',
+                              borderColor: 'rgb(var(--color-border))',
+                              borderRadius: '0.75rem',
+                              color: 'rgb(var(--color-text))',
+                              fontSize: '12px',
+                            }}
+                          />
+                          <Line
+                            type="monotone"
+                            dataKey="score"
+                            name="Điểm"
+                            stroke="rgb(var(--accent-600))"
+                            strokeWidth={2.5}
+                            dot={{ r: 4, fill: 'rgb(var(--accent-600))' }}
+                            isAnimationActive={!settings.lowSpecMode}
+                          />
+                        </LineChart>
+                      </ResponsiveContainer>
+                    </div>
+                  ) : (
+                    <div className="mt-4">
+                      <EmptyState
+                        icon={FileCheck2}
+                        title="Chưa có dữ liệu điểm số"
+                        description="Hoàn thành một đề thi có công bố điểm để biểu đồ tiến bộ tự động hiển thị."
+                        action={
+                          <Link to="/join" className="btn-accent text-xs">
+                            Vào phòng thi ngay
+                          </Link>
+                        }
+                      />
+                    </div>
+                  )}
+                </div>
+
+                <div className="card flex flex-col justify-between p-5">
+                  <div>
+                    <h2 className="flex items-center gap-2 text-base font-semibold text-ink">
+                      <Users className="h-4 w-4 text-accent-600" />
+                      Tham gia lớp học
+                    </h2>
+                    <p className="mt-1 text-xs text-ink-muted">Nhập mã mời do giáo viên cung cấp.</p>
+                    <form onSubmit={handleJoinClass} className="mt-3 flex gap-2">
+                      <input
+                        className="input font-mono uppercase tracking-wider"
+                        placeholder="Nhập mã lớp..."
+                        value={joinCode}
+                        onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
+                      />
+                      <button type="submit" disabled={joining} className="btn-accent shrink-0 px-3 text-xs">
+                        <Plus className="h-4 w-4" />
+                      </button>
+                    </form>
+
+                    <div className="mt-5 space-y-2">
+                      <p className="text-xs font-medium text-ink-muted">Lớp của tôi ({classes.length})</p>
+                      {classes.length === 0 ? (
+                        <p className="text-xs text-ink-muted">Bạn chưa tham gia lớp học nào.</p>
+                      ) : (
+                        classes.map((cls) => (
+                          <Link
+                            key={cls.id}
+                            to={`/classes/${cls.id}`}
+                            className="flex items-center justify-between rounded-lg border border-line bg-surface-muted/40 px-3 py-2 text-xs hover:border-accent-500"
+                          >
+                            <span className="truncate font-medium text-ink">{cls.name}</span>
+                            <span className="font-mono text-ink-muted">{cls.join_code}</span>
+                          </Link>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                </div>
               </div>
-            </div>
-          </div>
-        </div>
+            );
+          }
+          return null;
+        })}
 
         {/* My Self-Created Exams */}
         <div className="card p-5">

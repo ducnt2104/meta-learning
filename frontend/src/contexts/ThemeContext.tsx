@@ -366,14 +366,26 @@ export interface AppearanceSettings {
   lineHeight: LineHeightOption;
 }
 
-interface ThemeContextValue {
+export interface ThemeContextValue {
   settings: AppearanceSettings;
   updateSettings: (partial: Partial<AppearanceSettings>) => void;
   resetSettings: () => void;
+  /** Currently rendered theme on DOM (previewTheme when active, else persistedTheme). */
   activeTheme: CanonicalThemeId;
   activeThemeMeta: ThemeMeta;
+  /** Owned/persisted theme stored in settings (never mutated by ephemeral preview). */
+  persistedTheme: CanonicalThemeId;
+  /** RAM-only temporary preview theme (never written to localStorage or API). */
+  previewTheme: CanonicalThemeId | null;
+  previewExpiresAt: number | null;
+  previewExpiresAtMs: number | null;
+  startThemePreview: (id: ThemeId, durationMs?: number) => void;
+  stopThemePreview: () => void;
   setThemeId: (id: ThemeId) => void;
   setBorderRadius: (radius: BorderRadiusMode) => void;
+  /** Registers an ownership validator (provided by EconomyProvider) to guard persistence & boot. */
+  registerOwnershipChecker: (checker: ((id: CanonicalThemeId) => boolean) | null) => void;
+  reconcileThemeOwnership: (isOwnedFn: (id: CanonicalThemeId) => boolean) => void;
   /** Backwards-compatible helpers */
   theme: ThemeId;
   isDark: boolean;
@@ -511,17 +523,88 @@ function loadInitialSettings(): AppearanceSettings {
 
 const ThemeContext = createContext<ThemeContextValue | null>(null);
 
+const MAX_PREVIEW_DURATION_MS = 15_000;
+
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
   const [settings, setSettings] = useState<AppearanceSettings>(loadInitialSettings);
+  const [previewTheme, setPreviewTheme] = useState<CanonicalThemeId | null>(null);
+  const [previewExpiresAtMs, setPreviewExpiresAtMs] = useState<number | null>(null);
 
-  const activeTheme = resolveCanonicalThemeId(settings.theme, settings.festiveVariant);
+  const previewTimerRef = React.useRef<number | null>(null);
+  const ownershipCheckerRef = React.useRef<((id: CanonicalThemeId) => boolean) | null>(null);
+
+  const persistedTheme = resolveCanonicalThemeId(settings.theme, settings.festiveVariant);
+  const activeTheme = previewTheme ?? persistedTheme;
   const activeThemeMeta = getThemeMeta(activeTheme, settings.festiveVariant);
   const isDark = isThemeDark(activeTheme, settings.highContrastDark, settings.festiveVariant);
 
+  const clearPreviewTimer = useCallback(() => {
+    if (previewTimerRef.current !== null) {
+      window.clearTimeout(previewTimerRef.current);
+      previewTimerRef.current = null;
+    }
+  }, []);
+
+  const stopThemePreview = useCallback(() => {
+    clearPreviewTimer();
+    setPreviewTheme(null);
+    setPreviewExpiresAtMs(null);
+  }, [clearPreviewTimer]);
+
+  const startThemePreview = useCallback(
+    (id: ThemeId, durationMs = MAX_PREVIEW_DURATION_MS) => {
+      clearPreviewTimer();
+      const canonical = resolveCanonicalThemeId(id, settings.festiveVariant);
+      const clampedMs = Math.max(1000, Math.min(durationMs, MAX_PREVIEW_DURATION_MS));
+      setPreviewTheme(canonical);
+      setPreviewExpiresAtMs(Date.now() + clampedMs);
+      previewTimerRef.current = window.setTimeout(() => {
+        previewTimerRef.current = null;
+        setPreviewTheme(null);
+        setPreviewExpiresAtMs(null);
+      }, clampedMs);
+    },
+    [clearPreviewTimer, settings.festiveVariant]
+  );
+
+  useEffect(() => () => clearPreviewTimer(), [clearPreviewTimer]);
+
+  const canPersistTheme = useCallback((id: CanonicalThemeId): boolean => {
+    if (FREE_THEME_IDS.has(id)) return true;
+    const checker = ownershipCheckerRef.current;
+    return checker ? checker(id) : true;
+  }, []);
+
+  const registerOwnershipChecker = useCallback(
+    (checker: ((id: CanonicalThemeId) => boolean) | null) => {
+      ownershipCheckerRef.current = checker;
+    },
+    []
+  );
+
+  const reconcileThemeOwnership = useCallback(
+    (isOwnedFn: (id: CanonicalThemeId) => boolean) => {
+      setSettings((prev) => {
+        const current = resolveCanonicalThemeId(prev.theme, prev.festiveVariant);
+        if (FREE_THEME_IDS.has(current) || isOwnedFn(current)) {
+          return prev;
+        }
+        return normalizeSettings({ ...prev, theme: 'light' });
+      });
+    },
+    []
+  );
+
+  // Apply DOM presentation tokens (supports RAM-only previewTheme without touching storage)
   useEffect(() => {
     const root = document.documentElement;
     root.setAttribute('data-theme', activeTheme);
     root.setAttribute('data-radius', settings.borderRadius);
+    if (previewTheme) {
+      root.setAttribute('data-theme-preview', 'true');
+    } else {
+      root.removeAttribute('data-theme-preview');
+    }
 
     if (activeTheme === 'tet' || activeTheme === 'xmas') {
       root.setAttribute('data-festive-variant', activeTheme);
@@ -543,82 +626,121 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     if (metaThemeColor) {
       metaThemeColor.setAttribute('content', activeThemeMeta.swatches[0]);
     }
+  }, [settings, activeTheme, activeThemeMeta, isDark, previewTheme]);
 
+  // Persist ONLY owned settings (NEVER previewTheme!)
+  useEffect(() => {
     try {
       localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
-      localStorage.setItem(LEGACY_THEME_KEY, activeTheme);
+      localStorage.setItem(LEGACY_THEME_KEY, persistedTheme);
     } catch {
       // ignore quota errors
     }
-  }, [settings, activeTheme, activeThemeMeta, isDark]);
+  }, [settings, persistedTheme]);
 
-  const updateSettings = useCallback((partial: Partial<AppearanceSettings>) => {
-    setSettings((prev) => {
-      const next: Partial<AppearanceSettings> = { ...prev, ...partial };
-      if (partial.theme === 'festive') {
-        const variant = partial.festiveVariant ?? prev.festiveVariant;
-        next.theme = variant === 'xmas' ? 'xmas' : 'tet';
-        next.festiveVariant = variant;
-      } else if (partial.themePack === 'tet' || partial.themePack === 'xmas') {
-        next.theme = partial.themePack;
-        next.festiveVariant = partial.themePack;
-      } else if (
-        partial.themePack === 'default' &&
-        (prev.theme === 'tet' || prev.theme === 'xmas' || prev.theme === 'festive') &&
-        !partial.theme
-      ) {
-        next.theme = 'light';
-      }
+  const updateSettings = useCallback(
+    (partial: Partial<AppearanceSettings>) => {
+      setSettings((prev) => {
+        const next: Partial<AppearanceSettings> = { ...prev, ...partial };
+        if (partial.theme === 'festive') {
+          const variant = partial.festiveVariant ?? prev.festiveVariant;
+          next.theme = variant === 'xmas' ? 'xmas' : 'tet';
+          next.festiveVariant = variant;
+        } else if (partial.themePack === 'tet' || partial.themePack === 'xmas') {
+          next.theme = partial.themePack;
+          next.festiveVariant = partial.themePack;
+        } else if (
+          partial.themePack === 'default' &&
+          (prev.theme === 'tet' || prev.theme === 'xmas' || prev.theme === 'festive') &&
+          !partial.theme
+        ) {
+          next.theme = 'light';
+        }
 
-      if (partial.colorMode === 'dark' && !partial.theme) {
-        next.theme = 'dark';
-      } else if (partial.colorMode === 'light' && !partial.theme) {
-        next.theme = 'light';
-      }
+        if (partial.colorMode === 'dark' && !partial.theme) {
+          next.theme = 'dark';
+        } else if (partial.colorMode === 'light' && !partial.theme) {
+          next.theme = 'light';
+        }
 
-      if (typeof partial.fontSize === 'number' && !partial.fontScale) {
-        next.fontScale = pxToFontScale(partial.fontSize);
-      }
-      if (partial.lowSpecMode === true) {
-        next.reduceMotion = true;
-      }
-      return normalizeSettings(next);
-    });
-  }, []);
+        if (next.theme) {
+          const requested = resolveCanonicalThemeId(
+            next.theme,
+            next.festiveVariant ?? prev.festiveVariant
+          );
+          if (!canPersistTheme(requested)) {
+            next.theme = prev.theme;
+          }
+        }
+
+        if (typeof partial.fontSize === 'number' && !partial.fontScale) {
+          next.fontScale = pxToFontScale(partial.fontSize);
+        }
+        if (partial.lowSpecMode === true) {
+          next.reduceMotion = true;
+        }
+        return normalizeSettings(next);
+      });
+    },
+    [canPersistTheme]
+  );
 
   const resetSettings = useCallback(() => {
+    stopThemePreview();
     setSettings(defaultSettings());
-  }, []);
+  }, [stopThemePreview]);
 
-  const setThemeId = useCallback((id: ThemeId) => {
-    setSettings((prev) =>
-      normalizeSettings({
-        ...prev,
-        theme: id === 'festive' ? prev.festiveVariant : id,
-      })
-    );
-  }, []);
+  const setThemeId = useCallback(
+    (id: ThemeId) => {
+      setSettings((prev) => {
+        const requested = resolveCanonicalThemeId(
+          id === 'festive' ? prev.festiveVariant : id,
+          prev.festiveVariant
+        );
+        if (!canPersistTheme(requested)) {
+          return prev;
+        }
+        return normalizeSettings({
+          ...prev,
+          theme: requested,
+        });
+      });
+    },
+    [canPersistTheme]
+  );
 
   const setBorderRadius = useCallback((radius: BorderRadiusMode) => {
     setSettings((prev) => normalizeSettings({ ...prev, borderRadius: radius }));
   }, []);
 
-  const setTheme = useCallback((mode: ThemeMode) => {
-    setSettings((prev) =>
-      normalizeSettings({
-        ...prev,
-        theme: mode === 'festive' ? prev.festiveVariant : mode,
-        festiveVariant: mode === 'tet' || mode === 'xmas' ? mode : prev.festiveVariant,
-      })
-    );
-  }, []);
+  const setTheme = useCallback(
+    (mode: ThemeMode) => {
+      setSettings((prev) => {
+        const nextVariant = mode === 'tet' || mode === 'xmas' ? mode : prev.festiveVariant;
+        const requested = resolveCanonicalThemeId(
+          mode === 'festive' ? prev.festiveVariant : mode,
+          nextVariant
+        );
+        if (!canPersistTheme(requested)) {
+          return prev;
+        }
+        return normalizeSettings({
+          ...prev,
+          theme: requested,
+          festiveVariant: nextVariant,
+        });
+      });
+    },
+    [canPersistTheme]
+  );
 
   const toggleTheme = useCallback(() => {
+    stopThemePreview();
     setSettings((prev) => {
       const currentlyDark = isThemeDark(prev.theme, prev.highContrastDark, prev.festiveVariant);
       return normalizeSettings({ ...prev, theme: currentlyDark ? 'light' : 'dark' });
     });
-  }, []);
+  }, [stopThemePreview]);
 
   const value = useMemo<ThemeContextValue>(
     () => ({
@@ -627,14 +749,40 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
       resetSettings,
       activeTheme,
       activeThemeMeta,
+      persistedTheme,
+      previewTheme,
+      previewExpiresAt: previewExpiresAtMs,
+      previewExpiresAtMs,
+      startThemePreview,
+      stopThemePreview,
       setThemeId,
       setBorderRadius,
+      registerOwnershipChecker,
+      reconcileThemeOwnership,
       theme: activeTheme,
       isDark,
       toggleTheme,
       setTheme,
     }),
-    [settings, updateSettings, resetSettings, activeTheme, activeThemeMeta, setThemeId, setBorderRadius, isDark, toggleTheme, setTheme]
+    [
+      settings,
+      updateSettings,
+      resetSettings,
+      activeTheme,
+      activeThemeMeta,
+      persistedTheme,
+      previewTheme,
+      previewExpiresAtMs,
+      startThemePreview,
+      stopThemePreview,
+      setThemeId,
+      setBorderRadius,
+      registerOwnershipChecker,
+      reconcileThemeOwnership,
+      isDark,
+      toggleTheme,
+      setTheme,
+    ]
   );
 
   return <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>;

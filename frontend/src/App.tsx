@@ -3,10 +3,13 @@ import { BrowserRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { ThemeProvider } from '@/contexts/ThemeContext';
 import { ToastProvider } from '@/contexts/ToastContext';
 import { AuthProvider } from '@/contexts/AuthContext';
+import { NotificationProvider } from '@/contexts/NotificationContext';
 import { EconomyProvider, GlobalEffectsOverlay } from '@/contexts/EconomyContext';
+import { AudioProvider } from '@/contexts/AudioContext';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { ProtectedRoute } from '@/components/ProtectedRoute';
 import { Layout } from '@/components/Layout';
+import { ScrollToTop } from '@/components/ScrollToTop';
 import { LoadingSpinner } from '@/components/EmptyState';
 import { OnboardingTour } from '@/components/OnboardingTour';
 import { HandbookCornerWidget } from '@/components/HandbookCornerWidget';
@@ -33,6 +36,10 @@ import { LibraryPage } from '@/pages/LibraryPage';
 import { QuestionBankPage } from '@/pages/QuestionBankPage';
 import { MistakeNotebookPage } from '@/pages/MistakeNotebookPage';
 import { ClassroomPage } from '@/pages/ClassroomPage';
+import { InboxPage } from '@/pages/InboxPage';
+import { ChatPage } from '@/pages/ChatPage';
+import { QuestsPage } from '@/pages/QuestsPage';
+import { PublicProfilePage } from '@/pages/PublicProfilePage';
 import { PublicResourcePage } from '@/pages/PublicResourcePage';
 
 const LazyInteractiveLessonStudio = lazy(() =>
@@ -50,7 +57,7 @@ function ConditionalHandbookWidget() {
   if (AUTH_HIDDEN_HANDBOOK_PATHS.has(pathname)) {
     return null;
   }
-  return <HandbookCornerWidget />;
+  return <HandbookCornerWidget hideFloatingTrigger />;
 }
 
 function StandaloneLessonStudioRoute() {
@@ -71,9 +78,12 @@ export function App() {
       <ThemeProvider>
         <ToastProvider>
           <AuthProvider>
-            <EconomyProvider>
-              <BrowserRouter>
-                <Routes>
+            <NotificationProvider>
+              <EconomyProvider>
+                <AudioProvider>
+                  <BrowserRouter>
+                  <ScrollToTop />
+                  <Routes>
                   <Route path="/" element={<LandingPage />} />
                   <Route path="/about" element={<AboutPage />} />
                   <Route path="/terms" element={<TermsPage />} />
@@ -159,6 +169,39 @@ export function App() {
                   }
                 />
                 <Route
+                  path="/inbox"
+                  element={
+                    <ProtectedRoute>
+                      <InboxPage />
+                    </ProtectedRoute>
+                  }
+                />
+                <Route
+                  path="/chat"
+                  element={
+                    <ProtectedRoute>
+                      <ChatPage />
+                    </ProtectedRoute>
+                  }
+                />
+                <Route
+                  path="/quests"
+                  element={
+                    <ProtectedRoute>
+                      <QuestsPage />
+                    </ProtectedRoute>
+                  }
+                />
+                <Route
+                  path="/profile"
+                  element={
+                    <ProtectedRoute>
+                      <PublicProfilePage />
+                    </ProtectedRoute>
+                  }
+                />
+                <Route path="/profile/:userId" element={<PublicProfilePage />} />
+                <Route
                   path="/teacher"
                   element={
                     <ProtectedRoute roles={['TEACHER', 'ADMIN']}>
@@ -203,11 +246,13 @@ export function App() {
 
                   <Route path="*" element={<NotFoundPage />} />
                 </Routes>
-                <GlobalEffectsOverlay />
-                <OnboardingTour />
-                <ConditionalHandbookWidget />
-              </BrowserRouter>
-            </EconomyProvider>
+                  <GlobalEffectsOverlay />
+                  <OnboardingTour />
+                  <ConditionalHandbookWidget />
+                </BrowserRouter>
+                </AudioProvider>
+              </EconomyProvider>
+            </NotificationProvider>
           </AuthProvider>
         </ToastProvider>
       </ThemeProvider>

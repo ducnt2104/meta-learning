@@ -143,7 +143,7 @@ export function ExamQuestionEditor({ question, index, onChange, onDelete }: Exam
           >
             <option value="MCQ_SINGLE">Phần I — Trắc nghiệm A/B/C/D</option>
             <option value="TRUE_FALSE_GROUP">Phần II — Đúng/Sai (a/b/c/d)</option>
-            <option value="SHORT_ANSWER">Phần III — Trả lời ngắn A50</option>
+            <option value="SHORT_ANSWER">Phần III — Trả lời ngắn</option>
             <option value="ESSAY">Phần IV — Tự luận</option>
           </select>
           <select
@@ -410,7 +410,7 @@ export function ExamQuestionEditor({ question, index, onChange, onDelete }: Exam
               <div className="grid gap-3 sm:grid-cols-3">
                 <div className="sm:col-span-2">
                   <label className="label">
-                    Đáp án chấp nhận (tối đa 4 ký tự chuẩn A50; ngăn cách nhiều đáp án bằng `;`)
+                    Đáp án chấp nhận (tối đa 4 ký tự; ngăn cách nhiều đáp án bằng `;`)
                   </label>
                   <input
                     className="input font-mono text-xs"
@@ -448,7 +448,7 @@ export function ExamQuestionEditor({ question, index, onChange, onDelete }: Exam
 
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <A50ShortAnswerInput
-                  label="Xem trước phiếu 4 ô A50 học sinh sẽ thấy"
+                  label="Xem trước 4 ô trả lời học sinh sẽ thấy"
                   value={primaryShortAnswer}
                   unit={question.unit}
                   preview
@@ -460,7 +460,7 @@ export function ExamQuestionEditor({ question, index, onChange, onDelete }: Exam
                   <div className="flex items-start gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
                     <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
                     <div>
-                      <p className="font-semibold">Cảnh báo chuẩn phiếu A50:</p>
+                      <p className="font-semibold">Định dạng chưa hợp lệ:</p>
                       {a50Issues.map((it, idx) => (
                         <p key={idx}>
                           <code className="font-mono font-bold">{it.ans}</code>: {it.check.error}

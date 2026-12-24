@@ -81,12 +81,39 @@ export interface GroupCountRule {
   count: number;
 }
 
+export type SectionScoringMode = 'per_section_total' | 'per_question_by_part';
+
+export interface SectionScoringConfig {
+  mode: SectionScoringMode;
+  section_totals_milli: Partial<Record<ExamSection, number>>;
+  per_question_milli: Partial<Record<ExamSection, number>>;
+  tf_tiers_milli: [number, number, number, number, number];
+}
+
+export const DEFAULT_SECTION_SCORING_CONFIG: SectionScoringConfig = {
+  mode: 'per_question_by_part',
+  section_totals_milli: {
+    PART_I: 4500,
+    PART_II: 4000,
+    PART_III: 1500,
+    PART_IV: 0,
+  },
+  per_question_milli: {
+    PART_I: 250,
+    PART_II: 1000,
+    PART_III: 250,
+    PART_IV: 1000,
+  },
+  tf_tiers_milli: [0, 100, 250, 500, 1000],
+};
+
 export interface SubExamConfig {
   enabled: boolean;
   mode: SubExamMode;
   question_count: number;
   group_counts: GroupCountRule[];
   total_score: number;
+  section_scoring?: SectionScoringConfig | null;
   fixed_questions: boolean;
   fixed_question_ids: string[];
   shuffle_groups: ShuffleGroupsMode;
@@ -359,6 +386,15 @@ export interface SubExam {
   created_at: string;
 }
 
+export interface TfStatementComparison {
+  id: string;
+  label: string;
+  content: string;
+  student_answer?: boolean | null;
+  correct_answer?: boolean | null;
+  is_correct?: boolean;
+}
+
 export interface MistakeNotebookEntry {
   id: string;
   user_id: string;
@@ -381,6 +417,20 @@ export interface MistakeNotebookEntry {
   last_wrong_at: string;
   next_review_at_ms: number;
   mastered: boolean;
+  /** Immutable v3.0 student answer snapshot & per-statement Đúng/Sai diff */
+  student_selected_index?: number | null;
+  student_tf_answers?: Record<string, boolean> | null;
+  tf_correct_map?: Record<string, boolean> | null;
+  tf_sub_item_order?: number[];
+  tf_comparisons?: TfStatementComparison[];
+  student_short_answer?: string | null;
+  student_essay_text?: string | null;
+  fsrs_stability?: number | null;
+  fsrs_difficulty?: number | null;
+  fsrs_state?: string | null;
+  fsrs_reps?: number | null;
+  fsrs_lapses?: number | null;
+  fsrs_last_review_ms?: number | null;
 }
 
 export interface AttemptAnswerState {
@@ -961,6 +1011,37 @@ export interface EquippedLoadout {
   avatar_frame?: string | null;
   theme?: string | null;
   custom_avatar_url?: string | null;
+  /** v3.0 extended personalization & companion slots */
+  banner?: string | null;
+  chat_bubble?: string | null;
+  stickers?: string[];
+  pet_id?: string | null;
+  bgm_pack?: string | null;
+}
+
+export interface StudyPetState {
+  pet_id: string;
+  name?: string;
+  stage: number;
+  xp: number;
+  mood?: string;
+  last_fed_ms?: number;
+}
+
+export interface CustomAudioTrack {
+  id: string;
+  title: string;
+  url: string;
+  kind?: 'direct' | 'embed';
+}
+
+export interface AudioPrefs {
+  sfx_volume: number;
+  bgm_volume: number;
+  custom_volume: number;
+  muted?: boolean;
+  active_bgm_pack?: string | null;
+  playlists?: CustomAudioTrack[];
 }
 
 export interface LoadoutPreset {
@@ -1091,6 +1172,7 @@ export interface SyncOutboxError {
   id: string;
   kind?: string;
   code?: string;
+  item_id?: string;
   message?: string;
   error?: string;
 }
@@ -1125,4 +1207,512 @@ export interface HandbookProgressRecord {
   reward_claimed: boolean;
   updated_at_ms: number;
 }
+
+// ============================================================
+// Phase 2 — WASM v3.0 Contracts (Scoring, Index Search, FSRS-5)
+// ============================================================
+
+export interface ScoringValidationIssue {
+  code: string;
+  section?: ExamSection | null;
+  message: string;
+}
+
+export interface SectionScoringBreakdown {
+  section: ExamSection;
+  label: string;
+  question_count: number;
+  section_total_milli: number;
+  section_total_points: number;
+  section_total_display: string;
+  per_question_base_milli: number;
+  per_question_max_milli: number;
+  has_remainder: boolean;
+  remainder_milli: number;
+}
+
+export interface ExamScoringValidationResult {
+  valid: boolean;
+  mode: SectionScoringMode;
+  errors: ScoringValidationIssue[];
+  warnings: ScoringValidationIssue[];
+  total_questions: number;
+  total_max_milli: number;
+  total_max_points: number;
+  total_max_display: string;
+  target_total_milli?: number | null;
+  delta_milli?: number | null;
+  tf_tiers_milli: [number, number, number, number, number];
+  sections: SectionScoringBreakdown[];
+  per_question_points_milli: Record<string, number>;
+}
+
+export interface WasmSectionScoreSummary {
+  section: ExamSection;
+  label: string;
+  question_count: number;
+  correct_count: number;
+  awarded_milli: number;
+  max_milli: number;
+  awarded_points: number;
+  max_points: number;
+  awarded_display: string;
+  max_display: string;
+}
+
+export interface WasmScoredQuestionDetail {
+  question_id: string;
+  section: ExamSection;
+  question_type: QuestionType;
+  awarded_milli: number;
+  max_milli: number;
+  awarded_points: number;
+  max_points: number;
+  is_correct: boolean;
+  pending_manual: boolean;
+  selected_index?: number | null;
+  correct_index?: number | null;
+  tf_correct_count?: number | null;
+  tf_comparisons?: Array<{
+    id: string;
+    content: string;
+    selected?: boolean | null;
+    correct?: boolean | null;
+    is_correct: boolean;
+  }>;
+  short_answer?: string | null;
+}
+
+export interface WasmScoreExamSectionsResult {
+  total_awarded_milli: number;
+  total_max_milli: number;
+  total_awarded_points: number;
+  total_max_points: number;
+  total_awarded_display: string;
+  total_max_display: string;
+  score_10: number;
+  correct_count: number;
+  total_questions: number;
+  has_pending_essay: boolean;
+  sections: WasmSectionScoreSummary[];
+  details: WasmScoredQuestionDetail[];
+}
+
+export interface SearchIndexBuildResult {
+  namespace: string;
+  count: number;
+  vocab_size: number;
+  build_us: number;
+}
+
+export interface SearchIndexFilters {
+  subject?: string;
+  grade?: string;
+  engine_type?: string;
+  category?: string;
+  difficulty?: string;
+  tag?: string;
+  part?: string;
+  question_type?: string;
+  status?: string;
+  mastered?: boolean;
+}
+
+export interface SearchIndexQueryResult {
+  namespace: string;
+  results: Array<{ id: string; score: number; matched_fields: string[] }>;
+  total: number;
+  indexed_count: number;
+  elapsed_us: number;
+}
+
+export interface FsrsCardInput {
+  id?: string;
+  stability?: number;
+  difficulty?: number;
+  state?: 'new' | 'learning' | 'review' | 'relearning' | string;
+  reps?: number;
+  lapses?: number;
+  last_review_ms?: number | null;
+  next_review_ms?: number | null;
+}
+
+export interface FsrsParams {
+  weights?: number[];
+  desired_retention?: number;
+  maximum_interval_days?: number;
+  enable_short_term?: boolean;
+}
+
+export interface FsrsRatingPreview {
+  rating: 1 | 2 | 3 | 4;
+  label_vi: string;
+  state: string;
+  stability: number;
+  difficulty: number;
+  interval_days: number;
+  scheduled_days: number;
+  next_review_ms: number;
+}
+
+export interface FsrsScheduleResult {
+  id: string;
+  rating: 1 | 2 | 3 | 4;
+  state: string;
+  stability: number;
+  difficulty: number;
+  retrievability: number;
+  elapsed_days: number;
+  interval_days: number;
+  scheduled_days: number;
+  reps: number;
+  lapses: number;
+  last_review_ms: number;
+  next_review_ms: number;
+  previews: FsrsRatingPreview[];
+}
+
+export interface FsrsBatchPrioritizeResult {
+  items: Array<{
+    id: string;
+    state: string;
+    stability: number;
+    difficulty: number;
+    retrievability: number;
+    elapsed_days: number;
+    overdue_days: number;
+    is_due: boolean;
+    priority_score: number;
+    next_review_ms: number;
+  }>;
+  due_count: number;
+  new_count: number;
+  total_count: number;
+  average_retrievability: number;
+}
+
+// ============================================================
+// Phase 2 — Inbox Mail, Giftcodes & Admin v2 Contracts
+// ============================================================
+
+export interface MailRewards {
+  mlc?: number;
+  items?: string[];
+  title?: string | null;
+  exp?: number;
+  ai_boost?: number;
+}
+
+export interface UserMailView {
+  id: string;
+  scope?: 'users' | 'classroom' | 'global' | string;
+  title: string;
+  body: string;
+  sender_name?: string;
+  rewards?: MailRewards | null;
+  is_read: boolean;
+  is_claimed: boolean;
+  has_rewards?: boolean;
+  expires_at_ms?: number | null;
+  created_at: string;
+  created_at_ms?: number;
+  claimed_at?: string | null;
+}
+
+export interface InboxResponse {
+  items: UserMailView[];
+  unread_count: number;
+  unclaimed_count: number;
+}
+
+export interface ClaimMailResponse {
+  ok: boolean;
+  claimed_count?: number;
+  rewards?: MailRewards;
+  wallet?: UserWallet;
+}
+
+export interface RedeemGiftcodeResponse {
+  ok: boolean;
+  code?: string;
+  rewards: MailRewards;
+  wallet?: UserWallet;
+  message?: string;
+}
+
+export interface AdminGiftcodeItem {
+  id: string;
+  code: string;
+  description?: string;
+  rewards: MailRewards;
+  max_uses: number;
+  max_per_user: number;
+  used_count: number;
+  starts_at_ms?: number | null;
+  expires_at_ms?: number | null;
+  is_active: boolean;
+  created_by?: string;
+  created_at: string;
+}
+
+export interface CreateAdminGiftcodePayload {
+  code?: string;
+  prefix?: string;
+  batch_count?: number;
+  description?: string;
+  rewards: MailRewards;
+  max_uses: number;
+  max_per_user?: number;
+  starts_at_ms?: number | null;
+  expires_at_ms?: number | null;
+  is_active?: boolean;
+}
+
+export interface GiftcodeRedemptionRecord {
+  id: string;
+  giftcode_id: string;
+  code: string;
+  user_id: string;
+  username?: string;
+  full_name?: string;
+  email?: string;
+  rewards?: MailRewards;
+  redeemed_at: string;
+}
+
+export interface AdminUserResourcePayload {
+  mlc_mode?: 'add' | 'sub' | 'set';
+  mlc_amount?: number;
+  grant_items?: string[];
+  revoke_items?: string[];
+  role?: 'student' | 'teacher' | 'admin' | 'STUDENT' | 'TEACHER' | 'ADMIN';
+  locked?: boolean;
+  muted_until_ms?: number | null;
+  reason: string;
+}
+
+export interface AdminSendMailPayload {
+  scope: 'users' | 'classroom' | 'global';
+  target_user_ids?: string[];
+  classroom_id?: string;
+  title: string;
+  body: string;
+  rewards?: MailRewards;
+  expires_at_ms?: number | null;
+}
+
+export interface AdminSentMailRecord {
+  id: string;
+  scope: 'users' | 'classroom' | 'global' | string;
+  target_summary?: string;
+  target_count?: number;
+  classroom_id?: string | null;
+  title: string;
+  body: string;
+  rewards?: MailRewards | null;
+  claimed_count?: number;
+  read_count?: number;
+  expires_at_ms?: number | null;
+  created_by_name?: string;
+  created_at: string;
+}
+
+export interface AdminAuditLogEntry {
+  id: string;
+  actor_id?: string;
+  actor_name?: string;
+  action: string;
+  target_type?: string;
+  target_id?: string;
+  target_label?: string;
+  reason?: string;
+  metadata?: Record<string, unknown>;
+  created_at: string;
+  created_at_ms?: number;
+}
+
+export function formatMilli(milli: number | null | undefined): string {
+  if (milli === null || milli === undefined || !Number.isFinite(milli)) return '0';
+  const fixed = (milli / 1000).toFixed(3);
+  return fixed.replace(/\.?0+$/, '');
+}
+
+// ============================================================
+// Phase 3 & 5 — Chat, Quests, Knowledge Radar & Public Profile
+// ============================================================
+
+export type ChatChannelKind = 'community' | 'subject' | 'classroom' | 'dm';
+
+export interface ChatChannel {
+  id: string;
+  kind: ChatChannelKind | string;
+  name: string;
+  subject?: string | null;
+  classroom_id?: string | null;
+  description?: string | null;
+  peer_user_id?: string | null;
+  peer_name?: string | null;
+  peer_avatar?: string | null;
+  peer_avatar_frame?: string | null;
+  peer_online?: boolean;
+  unread_count?: number;
+  last_message_preview?: string | null;
+  last_message_at?: string | null;
+}
+
+export interface ChatShareCard {
+  kind: 'lab' | 'lesson' | 'exam' | string;
+  id: string;
+  title: string;
+  subtitle?: string;
+  url: string;
+}
+
+export interface ChatLuckyMlcMeta {
+  amount: number;
+  recipient_id?: string;
+  recipient_name?: string;
+  note?: string;
+}
+
+export interface ChatMessageSender {
+  id: string;
+  username: string;
+  full_name: string;
+  role?: string;
+  avatar?: string | null;
+  avatar_frame?: string | null;
+  custom_avatar_url?: string | null;
+  title?: string | null;
+  badge?: string | null;
+  chat_bubble?: string | null;
+}
+
+export interface ChatMessageItem {
+  id: string;
+  channel_id: string;
+  sender_id: string;
+  sender?: ChatMessageSender;
+  sender_name?: string;
+  sender_avatar?: string | null;
+  sender_avatar_frame?: string | null;
+  sender_title?: string | null;
+  sender_chat_bubble?: string | null;
+  content: string;
+  share_card?: ChatShareCard | null;
+  lucky_mlc?: ChatLuckyMlcMeta | null;
+  reactions?: Record<string, string[]>;
+  created_at: string;
+  created_at_ms?: number;
+}
+
+export interface ChatUserSearchHit {
+  id: string;
+  username: string;
+  full_name: string;
+  role?: string;
+  avatar?: string | null;
+  avatar_frame?: string | null;
+  online?: boolean;
+}
+
+export interface QuestItem {
+  id: string;
+  kind: 'daily' | 'weekly' | 'achievement' | string;
+  code: string;
+  title: string;
+  description: string;
+  target: number;
+  progress: number;
+  reward_mlc: number;
+  reward_exp?: number;
+  claimed: boolean;
+  completed?: boolean;
+  action_link?: string | null;
+}
+
+export interface QuestMilestoneChest {
+  percent: 25 | 50 | 75 | 100 | number;
+  reward_mlc: number;
+  reward_label?: string;
+  unlocked: boolean;
+  claimed: boolean;
+}
+
+export interface QuestsResponse {
+  daily: QuestItem[];
+  weekly: QuestItem[];
+  achievements: QuestItem[];
+  daily_progress_percent?: number;
+  milestones: QuestMilestoneChest[];
+  daily_reset_at_ms?: number;
+  weekly_reset_at_ms?: number;
+}
+
+export interface KnowledgeRadarAxis {
+  subject: string;
+  mastery_percent: number;
+  attempts?: number;
+  weak_chapters?: string[];
+}
+
+export interface StudyRecommendation {
+  id?: string;
+  subject: string;
+  topic: string;
+  reason: string;
+  priority?: 'high' | 'medium' | 'low' | string;
+  lab_query?: string;
+  lab_url?: string;
+  mistake_count?: number;
+}
+
+export interface KnowledgeRadarResponse {
+  axes: KnowledgeRadarAxis[];
+  recommendations: StudyRecommendation[];
+  due_mistakes_count?: number;
+  overall_mastery_percent?: number;
+}
+
+export interface PublicProfileActivityDay {
+  date: string;
+  count: number;
+  level?: 0 | 1 | 2 | 3 | 4;
+}
+
+export interface PublicProfileResponse {
+  id: string;
+  username: string;
+  full_name: string;
+  role: string;
+  education_level?: string;
+  grade_level?: string;
+  school_name?: string | null;
+  online?: boolean;
+  level?: number;
+  xp?: number;
+  daily_streak: number;
+  total_exams_completed?: number;
+  total_labs_completed?: number;
+  total_mistakes_mastered?: number;
+  equipped: EquippedLoadout;
+  pet_state?: StudyPetState | null;
+  activity_heatmap: PublicProfileActivityDay[];
+  joined_at?: string;
+}
+
+export type DashboardWidgetId =
+  | 'daily_pet'
+  | 'knowledge_radar'
+  | 'fsrs_due'
+  | 'daily_quests'
+  | 'mini_audio'
+  | 'class_progress';
+
+export interface DashboardLayoutConfig {
+  order: DashboardWidgetId[];
+  hidden: DashboardWidgetId[];
+}
+
+
 

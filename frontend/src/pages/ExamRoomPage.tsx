@@ -24,6 +24,7 @@ import {
   Trash2,
   WifiOff,
   XCircle,
+  Zap,
 } from 'lucide-react';
 import { Layout } from '@/components/Layout';
 import { MathText } from '@/components/MathText';
@@ -1523,7 +1524,7 @@ export function ExamRoomPage() {
                             : qt === 'TRUE_FALSE_GROUP'
                             ? 'Đúng / Sai'
                             : qt === 'SHORT_ANSWER'
-                            ? 'Trả lời ngắn A50'
+                            ? 'Trả lời ngắn'
                             : 'Tự luận'}
                         </span>
                         {isSurveyQuestion && (
@@ -1687,7 +1688,7 @@ export function ExamRoomPage() {
                         </div>
                         <div>
                           <A50ShortAnswerInput
-                            label="Đáp án chuẩn A50"
+                            label="Đáp án đúng"
                             value={acceptedList[0] || ''}
                             readOnly
                             preview
@@ -1796,25 +1797,35 @@ export function ExamRoomPage() {
 
                     {/* OPT-IN ON-DEMAND AI EXPLANATION (ALL 4 TYPES — NEVER AUTO-CALLED) */}
                     <div className="pt-1">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          handleExplainQuestion(d, mergedContent, mergedOptions, mergedStatements)
-                        }
-                        className="btn-secondary px-3 py-1.5 text-xs"
-                      >
-                        {isStreaming ? (
-                          <>
-                            <Loader2 className="h-3.5 w-3.5 animate-spin text-accent-600" />
-                            Đang giải thích... (nhấn để dừng)
-                          </>
-                        ) : (
-                          <>
-                            <Sparkles className="h-3.5 w-3.5 text-accent-600 dark:text-accent-400" />
-                            ✨ Hỏi AI giải thích câu này
-                          </>
-                        )}
-                      </button>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleExplainQuestion(d, mergedContent, mergedOptions, mergedStatements)
+                          }
+                          className="btn-secondary px-3 py-1.5 text-xs"
+                        >
+                          {isStreaming ? (
+                            <>
+                              <Loader2 className="h-3.5 w-3.5 animate-spin text-accent-600" />
+                              Đang giải thích... (nhấn để dừng)
+                            </>
+                          ) : (
+                            <>
+                              <Sparkles className="h-3.5 w-3.5 text-accent-600 dark:text-accent-400" />
+                              Hỏi AI giải thích câu này
+                            </>
+                          )}
+                        </button>
+                        <Link
+                          to="/shop?tab=utilities"
+                          className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface-muted/50 px-2.5 py-1.5 text-[11px] font-medium text-ink-secondary transition-colors hover:border-accent-500 hover:text-accent-600"
+                          title="Mở khóa thêm lượt giải thích AI Pro bằng MLC"
+                        >
+                          <Zap className="h-3 w-3 text-amber-500" />
+                          AI Pro
+                        </Link>
+                      </div>
 
                       {aiExplanations[d.question_id] !== undefined && (
                         <div className="mt-3 rounded-xl border border-accent-300/70 bg-accent-50/60 p-4 dark:border-accent-800 dark:bg-accent-950/35">
@@ -1847,7 +1858,7 @@ export function ExamRoomPage() {
     );
   }
 
-  // ==================== TAKING EXAM (A50) ====================
+  // ==================== TAKING EXAM ====================
   const urgent = !isUnlimitedTime && remainingSec <= 120;
   const defaultSections: ExamSection[] = ['PART_I', 'PART_II', 'PART_III', 'PART_IV'];
   const sections: ExamSection[] = [
@@ -2188,7 +2199,7 @@ export function ExamRoomPage() {
                         {qt === 'SHORT_ANSWER' && (
                           <div className="rounded-xl border border-line bg-surface-muted/40 p-4">
                             <A50ShortAnswerInput
-                              label="Điền đáp án vào 4 ô phiếu A50"
+                              label="Điền đáp án trả lời ngắn (tối đa 4 ký tự)"
                               value={answerState.short[q.id] || ''}
                               unit={q.unit}
                               onChange={(val) => {
@@ -2401,7 +2412,7 @@ export function ExamRoomPage() {
             className="flex w-full items-center justify-between px-4 py-3 text-xs font-medium text-ink"
           >
             <span>
-              Phiếu A50: <strong>{answeredCount}/{questions.length}</strong>
+              Phiếu trả lời: <strong>{answeredCount}/{questions.length}</strong>
             </span>
             {sheetOpen ? <ChevronDown className="h-4 w-4" /> : <ChevronUp className="h-4 w-4" />}
           </button>

@@ -3,9 +3,11 @@ mod ai_grading;
 mod analytics;
 mod auth;
 mod cache;
+mod catalog_registry;
 mod config;
 mod db;
 mod docx_parser;
+mod economy_tx;
 mod email;
 mod error;
 mod extract;
@@ -20,6 +22,7 @@ mod models_v2;
 mod models_v25;
 mod models_v3;
 mod rate_limit;
+mod realtime;
 mod routes;
 mod scoring;
 mod seed;
@@ -35,6 +38,7 @@ use crate::email::EmailService;
 use crate::error::AppError;
 use crate::gemini::GeminiPool;
 use crate::rate_limit::{rate_limit_middleware, OtpRateLimiter, RateLimiter};
+use crate::realtime::RealtimeHub;
 use crate::singleflight::Singleflight;
 use crate::state::{AppState, ProctorHub};
 use crate::worker::BgWorkerHandle;
@@ -94,6 +98,7 @@ async fn main() {
     }
     let cache = Arc::new(AppCache::new());
     let proctor_hub = Arc::new(ProctorHub::new());
+    let realtime = Arc::new(RealtimeHub::new());
     let otp_limiter = Arc::new(OtpRateLimiter::new());
     let singleflight_text = Arc::new(Singleflight::<String>::new());
     let singleflight_lab = Arc::new(Singleflight::<(String, String)>::new());
@@ -106,6 +111,7 @@ async fn main() {
         email,
         cache,
         proctor_hub,
+        realtime,
         otp_limiter,
         singleflight_text,
         singleflight_lab,
@@ -127,8 +133,10 @@ async fn main() {
         .route("/api/auth/login", post(routes::auth::login))
         .route("/api/auth/me", get(routes::auth::me))
         .route("/api/auth/profile", patch(routes::auth::update_profile))
+        .route("/api/auth/dashboard-layout", put(routes::profile_radar::update_dashboard_layout))
         .route("/api/auth/change-password", post(routes::auth::change_password))
         .route("/api/auth/sync-guest", post(routes::auth::sync_guest))
+        .route("/api/users/{id}/public-profile", get(routes::profile_radar::get_public_profile))
         // Feedback (Đội ngũ DNT)
         .route("/api/feedback", post(routes::feedback::create_feedback))
         .route("/api/admin/feedback", get(routes::feedback::list_admin_feedback))
@@ -146,6 +154,30 @@ async fn main() {
         .route("/api/admin/keys/{id}", delete(routes::admin::delete_key))
         .route("/api/admin/keys/{id}/test", post(routes::admin::test_key))
         .route("/api/admin/keys/{id}/reset", post(routes::admin::reset_key))
+        // Admin Panel v2 (Giftcodes, User Resources, Mail Broadcast, Audit Logs)
+        .route(
+            "/api/admin/giftcodes",
+            get(routes::admin_v2::list_giftcodes).post(routes::admin_v2::create_giftcodes),
+        )
+        .route(
+            "/api/admin/giftcodes/batch",
+            post(routes::admin_v2::create_giftcodes),
+        )
+        .route(
+            "/api/admin/giftcodes/{id}",
+            patch(routes::admin_v2::update_giftcode).delete(routes::admin_v2::delete_giftcode),
+        )
+        .route(
+            "/api/admin/giftcodes/{id}/redemptions",
+            get(routes::admin_v2::list_giftcode_redemptions),
+        )
+        .route(
+            "/api/admin/users/{id}/resources",
+            post(routes::admin_v2::adjust_user_resources),
+        )
+        .route("/api/admin/mail/send", post(routes::admin_v2::send_admin_mail))
+        .route("/api/admin/mail/sent", get(routes::admin_v2::list_sent_mails))
+        .route("/api/admin/audit-logs", get(routes::admin_v2::list_audit_logs))
         // Teacher scoped console (admin-like tools strictly for own classes/exams/students)
         .route("/api/teacher/stats", get(routes::teacher::get_teacher_stats))
         .route("/api/teacher/students", get(routes::teacher::list_my_students))
@@ -317,6 +349,10 @@ async fn main() {
             get(routes::library::match_library),
         )
         .route(
+            "/api/library/progress",
+            post(routes::profile_radar::save_lab_progress),
+        )
+        .route(
             "/api/library/{id}",
             get(routes::library::get_library_item)
                 .patch(routes::library::update_library_item)
@@ -375,6 +411,10 @@ async fn main() {
         .route(
             "/api/analytics/overview",
             get(routes::speed_focus::get_analytics_overview),
+        )
+        .route(
+            "/api/analytics/knowledge-radar",
+            get(routes::profile_radar::get_knowledge_radar),
         )
         .route(
             "/api/analytics/sm2/{id}/review",
@@ -540,6 +580,7 @@ async fn main() {
             post(routes::learning::complete_module),
         )
         // MetaLearn Coin Economy & Outbox Sync v3.0
+        .route("/api/economy/catalog", get(routes::economy::get_catalog))
         .route("/api/economy/wallet", get(routes::economy::get_wallet))
         .route("/api/economy/earn", post(routes::economy::earn_coins))
         .route("/api/economy/checkin", post(routes::economy::daily_checkin))
@@ -547,6 +588,52 @@ async fn main() {
         .route("/api/economy/equip", put(routes::economy::equip_loadout))
         .route("/api/economy/ledger", get(routes::economy::list_ledger))
         .route("/api/economy/sync-outbox", post(routes::economy::sync_outbox))
+        .route("/api/economy/mystery-box", post(routes::economy_v3::open_mystery_box))
+        .route("/api/economy/mystery-box/open", post(routes::economy_v3::open_mystery_box))
+        .route("/api/economy/utility", post(routes::economy_v3::buy_utility))
+        .route("/api/economy/utilities/buy", post(routes::economy_v3::buy_utility))
+        .route("/api/economy/gift-mlc", post(routes::economy_v3::gift_mlc))
+        .route("/api/economy/gift", post(routes::economy_v3::gift_mlc))
+        .route("/api/economy/pet", put(routes::economy_v3::update_pet))
+        .route("/api/economy/pet/feed", post(routes::economy_v3::feed_pet))
+        .route("/api/economy/audio-prefs", put(routes::economy_v3::save_audio_prefs))
+        // User Inbox Center & Giftcode Redemption
+        .route("/api/inbox", get(routes::inbox::list_inbox))
+        .route("/api/inbox/claim-all", post(routes::inbox::claim_all_mails))
+        .route("/api/inbox/{id}", delete(routes::inbox::delete_mail))
+        .route("/api/inbox/{id}/read", post(routes::inbox::mark_mail_read))
+        .route("/api/inbox/{id}/claim", post(routes::inbox::claim_mail))
+        .route("/api/giftcodes/redeem", post(routes::inbox::redeem_giftcode))
+        // Daily/Weekly Quest Engine
+        .route("/api/quests", get(routes::quests::get_quests))
+        .route("/api/quests/track", post(routes::quests::track_quest))
+        .route("/api/quests/claim-all", post(routes::quests::claim_all_quests))
+        .route("/api/quests/{id}/claim", post(routes::quests::claim_quest))
+        .route(
+            "/api/quests/milestone/{pct}/claim",
+            post(routes::quests::claim_daily_milestone),
+        )
+        .route(
+            "/api/quests/milestones/{pct}/claim",
+            post(routes::quests::claim_daily_milestone),
+        )
+        // Unified Realtime WebSocket & Chat Engine
+        .route("/api/ws/realtime", get(routes::chat::realtime_ws_handler))
+        .route("/ws/chat", get(routes::chat::realtime_ws_handler))
+        .route("/api/chat/channels", get(routes::chat::list_channels))
+        .route(
+            "/api/chat/channels/{id}/messages",
+            get(routes::chat::list_messages).post(routes::chat::post_message),
+        )
+        .route("/api/chat/messages/{id}", delete(routes::chat::delete_message))
+        .route("/api/chat/messages/{id}/react", post(routes::chat::react_message))
+        .route("/api/chat/dm/{user_id}", post(routes::chat::open_dm_channel))
+        .route("/api/chat/users/search", get(routes::chat::search_chat_users))
+        .route("/api/chat/report", post(routes::chat::report_message))
+        .route("/api/chat/mute", post(routes::chat::mute_chat_user))
+        // SSRF-Safe Custom Audio URI Resolver & Range Proxy
+        .route("/api/audio/resolve", post(routes::audio::resolve_audio_uri))
+        .route("/api/audio/proxy", get(routes::audio::proxy_audio_stream))
         // Return JSON 404 for unknown /api/* routes instead of SPA index.html
         .route("/api/{*rest}", any(api_not_found))
         .layer(middleware::from_fn_with_state(limiter, rate_limit_middleware));

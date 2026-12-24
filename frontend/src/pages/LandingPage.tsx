@@ -4,10 +4,8 @@ import {
   ArrowRight,
   BookOpen,
   ClipboardCheck,
-  Compass,
   FlaskConical,
   GraduationCap,
-  HelpCircle,
   KeyRound,
   LogIn,
   Moon,
@@ -23,6 +21,7 @@ import { CommandPalette } from '@/components/CommandPalette';
 import { SettingsDrawer } from '@/components/SettingsDrawer';
 import { SeasonalEffects } from '@/components/SeasonalEffects';
 import { FeedbackWidget } from '@/components/FeedbackWidget';
+import { FloatingQuickHub } from '@/components/FloatingQuickHub';
 import { useTheme } from '@/contexts/ThemeContext';
 import { useAuth } from '@/contexts/AuthContext';
 
@@ -52,7 +51,7 @@ const FEATURE_CARDS = [
   },
   {
     icon: ClipboardCheck,
-    title: 'Phòng thi chuẩn A50',
+    title: 'Phòng thi trực tuyến',
     subtitle: 'Làm bài mượt, xem bảng đáp án ngay sau khi nộp.',
     cta: 'Vào phòng thi',
     to: '/join',
@@ -141,7 +140,7 @@ export function LandingPage() {
               onClick={() => setSettingsOpen(true)}
               className="flex h-9 w-9 items-center justify-center rounded-lg border border-line bg-surface text-ink-secondary hover:bg-surface-muted"
               aria-label="Cài đặt giao diện và cỡ chữ"
-              title="6 giao diện & 4 cỡ chữ"
+              title="Cài đặt giao diện & cỡ chữ"
             >
               <SlidersHorizontal className="h-4 w-4" />
             </button>
@@ -185,7 +184,7 @@ export function LandingPage() {
               </h1>
 
               <p className="mt-4 max-w-xl text-base leading-relaxed text-ink-secondary">
-                Chẩn đoán kiến thức trong 5 phút, khám phá mô hình 2D/3D trực quan và làm đề thi chuẩn A50 trên mọi thiết bị.
+                Chẩn đoán kiến thức trong 5 phút, khám phá mô hình 2D/3D trực quan và luyện đề trực tuyến trên mọi thiết bị.
               </p>
 
               {/* Audience Pills */}
@@ -240,23 +239,6 @@ export function LandingPage() {
                   <ArrowRight className="h-4 w-4" />
                 </button>
               </form>
-
-              <div className="mt-5 grid grid-cols-2 gap-2 border-t border-line pt-4 text-xs">
-                <Link
-                  to="/guide"
-                  className="flex items-center gap-1.5 rounded-lg bg-surface-muted/60 px-3 py-2 font-medium text-ink-secondary hover:text-ink"
-                >
-                  <HelpCircle className="h-3.5 w-3.5 text-accent-600" />
-                  Xem hướng dẫn
-                </Link>
-                <Link
-                  to="/about"
-                  className="flex items-center gap-1.5 rounded-lg bg-surface-muted/60 px-3 py-2 font-medium text-ink-secondary hover:text-ink"
-                >
-                  <Compass className="h-3.5 w-3.5 text-accent-600" />
-                  Về Đội ngũ DNT
-                </Link>
-              </div>
             </div>
           </div>
 
@@ -288,6 +270,7 @@ export function LandingPage() {
       </main>
 
       <BrandFooter />
+      <FloatingQuickHub onOpenSettings={() => setSettingsOpen(true)} />
       <FeedbackWidget />
       <SeasonalEffects />
       <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} onOpenSettings={() => setSettingsOpen(true)} />

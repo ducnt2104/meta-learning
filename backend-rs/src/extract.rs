@@ -252,12 +252,11 @@ fn strip_docx_xml(xml: &str) -> String {
                 let local = e.local_name();
                 if local.as_ref() == b"tab" {
                     out.push('\t');
-                } else if local.as_ref() == b"br" || local.as_ref() == b"cr" {
+                } else if local.as_ref() == b"br"
+                    || local.as_ref() == b"cr"
+                    || (local.as_ref() == b"p" && !out.ends_with('\n') && !out.is_empty())
+                {
                     out.push('\n');
-                } else if local.as_ref() == b"p" {
-                    if !out.ends_with('\n') && !out.is_empty() {
-                        out.push('\n');
-                    }
                 }
             }
             Ok(Event::End(e)) => {
@@ -636,7 +635,7 @@ fn docx_image_paragraph(rel_id: &str) -> String {
 pub fn build_official_docx_template() -> AppResult<Vec<u8>> {
     let mut body = String::new();
     body.push_str(&docx_paragraph(
-        "MẪU ĐỀ THI CHUẨN A50 — MetaLearn AI — Đội ngũ DNT",
+        "MẪU ĐỀ THI CHUẨN THPT — MetaLearn AI — Đội ngũ DNT",
         true,
         28,
         true,
@@ -654,7 +653,7 @@ pub fn build_official_docx_template() -> AppResult<Vec<u8>> {
         true,
     ));
     body.push_str(&docx_paragraph(
-        "@TIEU_DE: Đề minh họa chuẩn A50 — MetaLearn AI (Đội ngũ DNT)",
+        "@TIEU_DE: Đề minh họa chuẩn đề thi THPT — MetaLearn AI (Đội ngũ DNT)",
         false,
         24,
         false,
@@ -726,7 +725,7 @@ pub fn build_official_docx_template() -> AppResult<Vec<u8>> {
     ));
 
     body.push_str(&docx_paragraph(
-        "[PHAN III] TRẢ LỜI NGẮN — CHUẨN A50 (Tối đa 4 ký tự: 0-9, '-', ',')",
+        "[PHAN III] TRẢ LỜI NGẮN — ĐỊNH DẠNG 4 Ô (Tối đa 4 ký tự: 0-9, '-', ',')",
         true,
         24,
         false,
@@ -739,13 +738,13 @@ pub fn build_official_docx_template() -> AppResult<Vec<u8>> {
     ));
     body.push_str(&docx_paragraph("@DAP_AN: 2,5", false, 24, false));
     body.push_str(&docx_paragraph(
-        "@GOI_Y: Chia 5 cho 2 và dùng dấu phẩy thập phân theo chuẩn phiếu A50.",
+        "@GOI_Y: Chia 5 cho 2 và dùng dấu phẩy thập phân đúng định dạng trả lời ngắn.",
         false,
         24,
         false,
     ));
     body.push_str(&docx_paragraph(
-        "@LOI_GIAI: $5 / 2 = 2,5$ (3 ký tự hợp lệ trên phiếu A50).",
+        "@LOI_GIAI: $5 / 2 = 2,5$ (3 ký tự hợp lệ cho câu trả lời ngắn).",
         false,
         24,
         false,
@@ -860,7 +859,7 @@ pub fn build_official_xlsx_template() -> AppResult<Vec<u8>> {
         vec!["MA_URI", "de-mau-excel-a50-metalearn-ai"],
         vec!["THOI_GIAN", "45"],
         vec!["CHE_DO", "Thi"],
-        vec!["MO_TA", "Mẫu Excel chuẩn A50 phát triển bởi MetaLearn AI — Đội ngũ DNT."],
+        vec!["MO_TA", "Mẫu Excel chuẩn đề thi THPT phát triển bởi MetaLearn AI — Đội ngũ DNT."],
         vec!["BAN_QUYEN", "© 2026 MetaLearn AI — Phát triển bởi Đội ngũ DNT. Bảo lưu mọi quyền."],
         vec!["DIA_CHI", "Xã Nam Cát Tiên, Thành phố Đồng Nai"],
         vec!["EMAIL", "dongnaitechnology.vn@gmail.com"],
@@ -924,7 +923,7 @@ pub fn build_official_xlsx_template() -> AppResult<Vec<u8>> {
             "0",
             "Số thập phân",
             "APPLY",
-            "Dùng dấu phẩy theo chuẩn A50.",
+            "Dùng dấu phẩy đúng định dạng trả lời ngắn.",
             "5 / 2 = 2,5.",
             "",
         ],
@@ -1053,7 +1052,7 @@ pub fn build_official_json_template() -> String {
                 "points_centi": 0,
                 "topic_tag": "Số học",
                 "cognitive_level": "APPLY",
-                "hint": "Dùng dấu phẩy thập phân chuẩn A50.",
+                "hint": "Dùng dấu phẩy thập phân đúng định dạng trả lời ngắn.",
                 "explanation": "$5/2 = 2,5$."
             }
         ]
@@ -1063,7 +1062,7 @@ pub fn build_official_json_template() -> String {
 
 /// Builds a complete official Markdown/Text exam template branded **MetaLearn AI — Đội ngũ DNT**.
 pub fn build_official_markdown_template() -> String {
-    r#"# MẪU ĐỀ THI CHUẨN A50 — MetaLearn AI — Đội ngũ DNT
+    r#"# MẪU ĐỀ THI CHUẨN THPT — MetaLearn AI — Đội ngũ DNT
 # © 2026 MetaLearn AI — Phát triển bởi Đội ngũ DNT. Bảo lưu mọi quyền.
 # Địa chỉ: Xã Nam Cát Tiên, Thành phố Đồng Nai | Email: dongnaitechnology.vn@gmail.com | Hotline: 0332484932
 
@@ -1096,11 +1095,11 @@ b) Đỉnh của parabol có tọa độ $I(2; 1)$.
 d) Hàm số nghịch biến trên $(2; +\infty)$.
 @LOI_GIAI: Đỉnh parabol là $I(2; -1)$, đồ thị cắt trục hoành tại $x = 1$ và $x = 3$.
 
-[PHAN III] TRẢ LỜI NGẮN — CHUẨN A50 (Điểm: 0.5)
+[PHAN III] TRẢ LỜI NGẮN — ĐỊNH DẠNG 4 Ô (Điểm: 0.5)
 
 Câu 3 (Điểm: 0 | Chủ đề: Khảo sát chẩn đoán): Tính giá trị $\frac{5}{2}$ dưới dạng số thập phân (câu 0 điểm):
 @DAP_AN: 2,5
-@GOI_Y: Viết bằng dấu phẩy thập phân chuẩn A50 (tối đa 4 ký tự).
+@GOI_Y: Viết bằng dấu phẩy thập phân đúng định dạng trả lời ngắn (tối đa 4 ký tự).
 @LOI_GIAI: $5 / 2 = 2,5$.
 "#
     .to_string()
@@ -1122,7 +1121,7 @@ pub fn build_print_exam_docx(exam: &Exam) -> AppResult<Vec<u8>> {
     };
 
     body.push_str(&docx_paragraph(
-        "BỘ GIÁO DỤC VÀ ĐÀO TẠO — ĐỀ KIỂM TRA CHUẨN A50",
+        "BỘ GIÁO DỤC VÀ ĐÀO TẠO — ĐỀ KIỂM TRA CHUẨN THPT",
         true,
         24,
         true,
@@ -1150,7 +1149,7 @@ pub fn build_print_exam_docx(exam: &Exam) -> AppResult<Vec<u8>> {
     let sections = [
         (ExamSection::PartI, "PHẦN I. Câu trắc nghiệm nhiều phương án lựa chọn. Thí sinh trả lời từ câu 1 đến hết phần I. Mỗi câu hỏi thí sinh chỉ chọn một phương án."),
         (ExamSection::PartIi, "PHẦN II. Câu trắc nghiệm đúng sai. Trong mỗi ý a), b), c), d) ở mỗi câu, thí sinh chọn đúng hoặc sai."),
-        (ExamSection::PartIii, "PHẦN III. Câu trắc nghiệm trả lời ngắn (chuẩn phiếu A50 — tối đa 4 ký tự)."),
+        (ExamSection::PartIii, "PHẦN III. Câu trắc nghiệm trả lời ngắn (tối đa 4 ký tự)."),
         (ExamSection::PartIv, "PHẦN IV. Tự luận."),
     ];
 
@@ -1313,7 +1312,7 @@ pub fn build_print_exam_html(exam: &Exam) -> String {
     let sections = [
         (ExamSection::PartI, "PHẦN I. Câu trắc nghiệm nhiều phương án lựa chọn"),
         (ExamSection::PartIi, "PHẦN II. Câu trắc nghiệm đúng sai"),
-        (ExamSection::PartIii, "PHẦN III. Câu trắc nghiệm trả lời ngắn (chuẩn A50)"),
+        (ExamSection::PartIii, "PHẦN III. Câu trắc nghiệm trả lời ngắn"),
         (ExamSection::PartIv, "PHẦN IV. Tự luận"),
     ];
 
@@ -1440,7 +1439,7 @@ pub fn build_print_exam_html(exam: &Exam) -> String {
   <div class="header-grid">
     <div class="header-left">
       <div><strong>BỘ GIÁO DỤC VÀ ĐÀO TẠO</strong></div>
-      <div>ĐỀ KIỂM TRA CHUẨN A50</div>
+      <div>ĐỀ KIỂM TRA CHUẨN THPT</div>
       <div>Mã đề: <strong>{code}</strong></div>
     </div>
     <div class="header-right">
@@ -1565,7 +1564,7 @@ BẢNG ĐÁP ÁN
         assert_eq!(parsed_docx.extracted_media_count, 1);
         assert_eq!(
             parsed_docx.metadata.title.as_deref(),
-            Some("Đề minh họa chuẩn A50 — MetaLearn AI (Đội ngũ DNT)")
+            Some("Đề minh họa chuẩn đề thi THPT — MetaLearn AI (Đội ngũ DNT)")
         );
         assert_eq!(parsed_docx.metadata.subject.as_deref(), Some("Toán học"));
         assert_eq!(parsed_docx.metadata.duration_minutes, Some(50));

@@ -348,11 +348,9 @@ pub fn normalize_custom_code(raw: &str) -> Result<String, String> {
         } else if mapped == '_' {
             out.push('_');
             prev_dash = false;
-        } else if mapped == '-' || mapped.is_whitespace() {
-            if !prev_dash && !out.is_empty() {
-                out.push('-');
-                prev_dash = true;
-            }
+        } else if (mapped == '-' || mapped.is_whitespace()) && !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
         }
         // Any other unsafe/punctuation/path chars ('/', '\', '?', '#', '%', '.', etc.) are stripped cleanly.
     }

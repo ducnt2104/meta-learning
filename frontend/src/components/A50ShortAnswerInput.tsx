@@ -24,7 +24,7 @@ export function validateA50ShortAnswer(val: string): A50ValidationResult {
     return {
       valid: false,
       normalized: normalized.slice(0, 4),
-      error: 'Đáp án chuẩn phiếu A50 chỉ gồm tối đa 4 ký tự.',
+      error: 'Đáp án trả lời ngắn chỉ gồm tối đa 4 ký tự.',
     };
   }
   if (!/^[0-9,-]+$/.test(normalized)) {
@@ -328,7 +328,7 @@ export function A50ShortAnswerInput({
       {label && <p className="text-xs font-medium text-ink-secondary">{label}</p>}
 
       <div className="flex flex-wrap items-center gap-3">
-        <div className="inline-flex items-center gap-2" role="group" aria-label="Ô điền đáp án chuẩn A50 (4 ký tự)">
+        <div className="inline-flex items-center gap-2" role="group" aria-label="Ô điền đáp án trả lời ngắn (tối đa 4 ký tự)">
           {[0, 1, 2, 3].map((idx) => {
             const ch = chars[idx];
             if (isLocked) {
@@ -430,7 +430,7 @@ export function A50ShortAnswerInput({
             <p className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
               <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
               <span>
-                Đáp án hợp lệ chuẩn A50: <strong className="font-mono">{validation.normalized}</strong>
+                Đáp án hợp lệ: <strong className="font-mono">{validation.normalized}</strong>
               </span>
             </p>
           ) : (

@@ -81,15 +81,22 @@ function loadSavedState() {
   }
 }
 
+export interface StudyFocusBarProps {
+  variant?: 'sidebar' | 'floating' | 'embedded' | 'topbar';
+  onToggleZen?: () => void;
+  zenMode?: boolean;
+  /** When `variant="floating"`, keeps mobile clear of bottom navigation unless explicitly opted in. */
+  showOnMobile?: boolean;
+  className?: string;
+}
+
 export function StudyFocusBar({
   variant = 'floating',
   onToggleZen,
   zenMode = false,
-}: {
-  variant?: 'sidebar' | 'floating';
-  onToggleZen?: () => void;
-  zenMode?: boolean;
-}) {
+  showOnMobile = false,
+  className = '',
+}: StudyFocusBarProps) {
   const toast = useToast();
   const saved = useRef(loadSavedState()).current;
 
@@ -387,7 +394,7 @@ export function StudyFocusBar({
   }, [toast]);
 
   useEffect(() => {
-    if (!expanded) return;
+    if (!expanded || variant === 'embedded') return;
     const onDown = (e: MouseEvent) => {
       if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
         setExpanded(false);
@@ -395,7 +402,7 @@ export function StudyFocusBar({
     };
     document.addEventListener('mousedown', onDown);
     return () => document.removeEventListener('mousedown', onDown);
-  }, [expanded]);
+  }, [expanded, variant]);
 
   useEffect(() => {
     if (!running) {
@@ -518,14 +525,8 @@ export function StudyFocusBar({
     setSecondsLeft((mode === 'focus' ? focusMinutes : breakMinutes) * 60);
   };
 
-  const popoverPanel = expanded && (
-    <div
-      className={`card w-72 space-y-3 p-4 text-xs shadow-2xl ${
-        variant === 'sidebar'
-          ? 'absolute bottom-0 left-full z-[70] ml-2'
-          : 'absolute bottom-full left-0 z-[70] mb-2'
-      }`}
-    >
+  const panelBody = (
+    <>
       <div className="flex items-center justify-between">
         <div>
           <p className="font-semibold text-ink">Chế độ Học tập trung</p>
@@ -551,7 +552,7 @@ export function StudyFocusBar({
         onChange={(e) => setGoalTopic(e.target.value)}
       />
 
-      {/* 4 Pomodoro presets */}
+      {/* Pomodoro presets */}
       <div className="grid grid-cols-4 gap-1.5">
         {PRESETS.map((p) => (
           <button
@@ -651,12 +652,92 @@ export function StudyFocusBar({
           </div>
         )}
       </div>
+    </>
+  );
+
+  const popoverPanel = expanded && (
+    <div
+      className={`card w-72 max-w-[calc(100vw-24px)] space-y-3 p-4 text-xs shadow-2xl ${
+        variant === 'sidebar'
+          ? 'absolute bottom-0 left-full z-[70] ml-2'
+          : variant === 'topbar'
+          ? 'absolute right-0 top-full z-[70] mt-2'
+          : 'absolute bottom-full left-0 z-[70] mb-2'
+      }`}
+    >
+      {panelBody}
     </div>
   );
 
+  if (variant === 'embedded') {
+    return (
+      <div
+        ref={containerRef}
+        data-tour-id="focus-study-bar"
+        className={`space-y-3 text-xs ${className}`}
+      >
+        <div className="flex items-center justify-between gap-2 rounded-xl border border-line bg-surface-muted/60 px-3 py-2">
+          <div className="flex items-center gap-2">
+            <Timer className="h-4 w-4 text-accent-600" />
+            <span className="font-mono text-base font-bold tabular-nums text-ink">
+              {formatDurationSeconds(secondsLeft)}
+            </span>
+            <span className="rounded-full bg-surface px-2 py-0.5 text-[10px] font-semibold text-ink-muted">
+              {mode === 'focus' ? 'Tập trung' : 'Nghỉ ngơi'}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={toggleRunning}
+            className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-accent-600 px-3 text-xs font-semibold text-white hover:bg-accent-700"
+            aria-label={running ? 'Tạm dừng Pomodoro' : 'Bắt đầu Pomodoro'}
+          >
+            {running ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+            <span>{running ? 'Tạm dừng' : 'Bắt đầu'}</span>
+          </button>
+        </div>
+        {panelBody}
+      </div>
+    );
+  }
+
+  if (variant === 'topbar') {
+    return (
+      <div ref={containerRef} data-tour-id="focus-study-bar" className={`relative ${className}`}>
+        <div className="flex items-center gap-1.5 rounded-full border border-line bg-surface-muted/70 px-2 py-1">
+          <button
+            type="button"
+            onClick={toggleRunning}
+            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-accent-600 text-white hover:bg-accent-700"
+            title={running ? 'Tạm dừng Pomodoro' : 'Bắt đầu Pomodoro'}
+            aria-label={running ? 'Tạm dừng Pomodoro' : 'Bắt đầu Pomodoro'}
+          >
+            {running ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />}
+          </button>
+          <button
+            type="button"
+            onClick={() => setExpanded((e) => !e)}
+            className="flex items-center gap-1 pr-1 text-xs font-medium text-ink"
+            aria-expanded={expanded}
+          >
+            <Timer className="h-3.5 w-3.5 text-accent-600" />
+            <span className="font-mono font-semibold tabular-nums">{formatDurationSeconds(secondsLeft)}</span>
+            {track !== 'off' && <Volume2 className="h-3 w-3 text-status-success" />}
+            {expanded ? (
+              <ChevronUp className="h-3 w-3 text-ink-muted" />
+            ) : (
+              <ChevronDown className="h-3 w-3 text-ink-muted" />
+            )}
+          </button>
+        </div>
+        {popoverPanel}
+      </div>
+    );
+  }
+
   if (variant === 'sidebar') {
     return (
-      <div ref={containerRef} data-tour-id="focus-study-bar" className="relative mb-2">
+      <div ref={containerRef} data-tour-id="focus-study-bar" className={`relative mb-2 ${className}`}>
         <div className="flex items-center justify-between gap-2 rounded-xl border border-line bg-surface-muted/60 px-2.5 py-1.5">
           <button
             type="button"
@@ -697,7 +778,9 @@ export function StudyFocusBar({
     <div
       ref={containerRef}
       data-tour-id="focus-study-bar"
-      className="no-print fixed bottom-20 left-3 z-30 w-fit max-w-[calc(100vw-6rem)] lg:bottom-5 lg:left-5"
+      className={`no-print fixed bottom-20 left-3 z-30 w-fit max-w-[calc(100vw-6rem)] lg:bottom-5 lg:left-5 ${
+        showOnMobile ? 'block' : 'hidden lg:block'
+      } ${className}`}
       data-no-print="true"
     >
       {popoverPanel}

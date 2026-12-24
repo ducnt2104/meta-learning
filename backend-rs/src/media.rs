@@ -111,6 +111,7 @@ fn is_safe_filename(name: &str) -> bool {
 /// 1) Cloudinary (when `CLOUDINARY_URL` is configured)
 /// 2) Persistent Disk (`MEDIA_STORAGE_DIR`) with safe UUID filename
 /// 3) MongoDB `exam_media` base64 fallback
+///
 /// Always records a lightweight index doc in `exam_media` so `/api/media/{id}` works uniformly.
 pub async fn save_media(
     db: &Database,
@@ -433,7 +434,7 @@ fn sha1_hex(data: &[u8]) -> String {
     }
     padded.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in padded.chunks_exact(64) {
+    for chunk in padded.as_chunks::<64>().0 {
         let mut w = [0u32; 80];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([

@@ -2,6 +2,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 pub const DEFAULT_TRUE_FALSE_POINTS_CENTI: [i64; 5] = [0, 10, 25, 50, 100];
+pub const DEFAULT_TF_TIERS_MILLI: [i64; 5] = [0, 100, 250, 500, 1000];
+
+pub fn default_tf_tiers_milli() -> [i64; 5] {
+    DEFAULT_TF_TIERS_MILLI
+}
 
 pub fn default_schema_v1() -> u32 {
     1
@@ -125,6 +130,7 @@ pub enum ReviewPolicy {
     Disabled,
 }
 
+#[allow(clippy::enum_variant_names)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum LeaderboardMode {
@@ -275,6 +281,38 @@ fn default_sub_exam_total_score() -> f64 {
     10.0
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SectionScoringMode {
+    #[default]
+    PerSectionTotal,
+    PerQuestionByPart,
+}
+
+/// Exact fixed-point (millipoints, 1000 = 1.000 pt) section-based scoring contract shared with `wasm-core` & frontend.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SectionScoringConfig {
+    #[serde(default)]
+    pub mode: SectionScoringMode,
+    #[serde(default)]
+    pub section_totals_milli: HashMap<ExamSection, i64>,
+    #[serde(default)]
+    pub per_question_milli: HashMap<ExamSection, i64>,
+    #[serde(default = "default_tf_tiers_milli")]
+    pub tf_tiers_milli: [i64; 5],
+}
+
+impl Default for SectionScoringConfig {
+    fn default() -> Self {
+        Self {
+            mode: SectionScoringMode::PerSectionTotal,
+            section_totals_milli: HashMap::new(),
+            per_question_milli: HashMap::new(),
+            tf_tiers_milli: DEFAULT_TF_TIERS_MILLI,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SubExamConfig {
     #[serde(default)]
@@ -287,6 +325,8 @@ pub struct SubExamConfig {
     pub group_counts: Vec<GroupCountRule>,
     #[serde(default = "default_sub_exam_total_score")]
     pub total_score: f64,
+    #[serde(default)]
+    pub section_scoring: Option<SectionScoringConfig>,
     #[serde(default)]
     pub fixed_questions: bool,
     #[serde(default)]
@@ -307,6 +347,7 @@ impl Default for SubExamConfig {
             question_count: 0,
             group_counts: Vec::new(),
             total_score: 10.0,
+            section_scoring: None,
             fixed_questions: false,
             fixed_question_ids: Vec::new(),
             shuffle_groups: ShuffleGroupsMode::None,
@@ -585,6 +626,8 @@ pub struct AttemptSnapshot {
     #[serde(default)]
     pub scoring_rule: ScoringRule,
     #[serde(default)]
+    pub section_scoring: Option<SectionScoringConfig>,
+    #[serde(default)]
     pub section_order: Vec<ExamSection>,
     #[serde(default)]
     pub hide_group_titles: bool,
@@ -715,6 +758,23 @@ pub struct SubExam {
     pub created_at: String,
 }
 
+/// Per-statement immutable comparison for Part II True/False questions inside Mistake Notebook.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct TfStatementComparison {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub student_choice: Option<bool>,
+    #[serde(default)]
+    pub correct_is_true: bool,
+    #[serde(default)]
+    pub is_correct: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct MistakeNotebookEntry {
     #[serde(default)]
@@ -753,6 +813,21 @@ pub struct MistakeNotebookEntry {
     pub explanation_snapshot: String,
     #[serde(default)]
     pub last_user_answer_summary: String,
+    // v3.0 immutable structured student-answer snapshot & Part II statement diff
+    #[serde(default)]
+    pub student_selected_index: Option<usize>,
+    #[serde(default)]
+    pub student_tf_answers: Option<HashMap<String, bool>>,
+    #[serde(default)]
+    pub tf_correct_map: Option<HashMap<String, bool>>,
+    #[serde(default)]
+    pub tf_sub_item_order: Vec<usize>,
+    #[serde(default)]
+    pub tf_comparisons: Vec<TfStatementComparison>,
+    #[serde(default)]
+    pub student_short_answer: Option<String>,
+    #[serde(default)]
+    pub student_essay_text: Option<String>,
     #[serde(default)]
     pub last_score_centi: i64,
     #[serde(default)]
@@ -771,12 +846,94 @@ pub struct MistakeNotebookEntry {
     pub sm2_interval_days: u32,
     #[serde(default)]
     pub sm2_repetitions: u32,
+    // v3.0 FSRS-5 spaced-repetition metadata
+    #[serde(default)]
+    pub fsrs_stability: Option<f64>,
+    #[serde(default)]
+    pub fsrs_difficulty: Option<f64>,
+    #[serde(default)]
+    pub fsrs_state: Option<String>,
+    #[serde(default)]
+    pub fsrs_reps: u32,
+    #[serde(default)]
+    pub fsrs_lapses: u32,
+    #[serde(default)]
+    pub fsrs_last_review_ms: Option<i64>,
     #[serde(default)]
     pub mastered: bool,
     #[serde(default)]
     pub is_public: bool,
     #[serde(default)]
     pub updated_at: String,
+}
+
+/// Builds ordered per-statement `[Bạn chọn]` vs `[Đáp án]` comparisons for Part II True/False questions.
+pub fn build_tf_comparisons(
+    items: &[TrueFalseSubItem],
+    student_tf: Option<&HashMap<String, bool>>,
+    sub_order: &[usize],
+) -> Vec<TfStatementComparison> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let ordered_indices: Vec<usize> = if sub_order.len() == items.len()
+        && sub_order.iter().all(|&i| i < items.len())
+    {
+        sub_order.to_vec()
+    } else {
+        (0..items.len()).collect()
+    };
+
+    ordered_indices
+        .into_iter()
+        .enumerate()
+        .map(|(display_idx, orig_idx)| {
+            let item = &items[orig_idx];
+            let label = if display_idx < 26 {
+                ((b'a' + display_idx as u8) as char).to_string()
+            } else {
+                format!("{}", display_idx + 1)
+            };
+            let student_choice = student_tf.and_then(|m| m.get(&item.id).copied());
+            let is_correct = student_choice == Some(item.is_true);
+            TfStatementComparison {
+                id: item.id.clone(),
+                label,
+                content: item.content.clone(),
+                student_choice,
+                correct_is_true: item.is_true,
+                is_correct,
+            }
+        })
+        .collect()
+}
+
+/// Gracefully reconstructs `tf_comparisons`, `tf_correct_map`, and `options_snapshot` for legacy docs on read.
+pub fn hydrate_mistake_entry(mut entry: MistakeNotebookEntry) -> MistakeNotebookEntry {
+    if entry.options_snapshot.is_empty() && !entry.question_snapshot.options.is_empty() {
+        entry.options_snapshot = entry.question_snapshot.options.clone();
+    }
+    if entry.question_type == QuestionType::TrueFalseGroup
+        && !entry.question_snapshot.true_false_items.is_empty()
+    {
+        if entry.tf_correct_map.is_none() {
+            let cmap: HashMap<String, bool> = entry
+                .question_snapshot
+                .true_false_items
+                .iter()
+                .map(|it| (it.id.clone(), it.is_true))
+                .collect();
+            entry.tf_correct_map = Some(cmap);
+        }
+        if entry.tf_comparisons.is_empty() {
+            entry.tf_comparisons = build_tf_comparisons(
+                &entry.question_snapshot.true_false_items,
+                entry.student_tf_answers.as_ref(),
+                &entry.tf_sub_item_order,
+            );
+        }
+    }
+    entry
 }
 
 /// PII-free question snapshot inside a publicly shared mistake review deck.

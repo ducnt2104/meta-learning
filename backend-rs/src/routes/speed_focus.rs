@@ -558,7 +558,7 @@ pub async fn explain_diagnostic_batch(
             Some(2560),
         )
         .await
-        .map_err(|e| AppError::bad_request(e))?;
+        .map_err(AppError::bad_request)?;
 
     let clean = strip_json_fences(&raw);
     let mut updated = 0usize;
@@ -680,7 +680,8 @@ pub async fn prefetch_module(
         };
         let col = db_conn.collection::<LearningPath>("learning_paths");
         let mut new_mindmap = None;
-        let mut new_lab: Option<(String, String, Option<(String, f64)>)> = None;
+        type PrefetchedLab = (String, String, Option<(String, f64)>);
+        let mut new_lab: Option<PrefetchedLab> = None;
 
         // 1. Warm JSON-Tree Mindmap if missing
         if !has_mindmap {
@@ -918,6 +919,18 @@ pub async fn save_focus_session(
     db.collection::<FocusSession>("focus_sessions")
         .insert_one(&session)
         .await?;
+    if session.completed && !session.broken_focus {
+        if let Some(uid) = session.user_id.as_deref() {
+            let _ = crate::routes::quests::record_quest_action(
+                &db,
+                &state.realtime,
+                uid,
+                "pomodoro_complete",
+                1,
+            )
+            .await;
+        }
+    }
     Ok(Json(session))
 }
 

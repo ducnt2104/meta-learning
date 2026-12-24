@@ -2,17 +2,21 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Edit3,
+  Gift,
   KeyRound,
   Lock,
+  Mail,
   MessageSquareText,
   Plus,
   RefreshCw,
   RotateCcw,
   Save,
   Search,
+  ShieldCheck,
   Trash2,
   Unlock,
   Upload,
+  UserCog,
   Users,
   X,
   Zap,
@@ -21,6 +25,12 @@ import { Layout } from '@/components/Layout';
 import { SkeletonDashboard } from '@/components/Skeleton';
 import { ConfirmModal } from '@/components/ConfirmModal';
 import { EmptyState } from '@/components/EmptyState';
+import {
+  AdminAuditLogsPanel,
+  AdminGiftcodesPanel,
+  AdminMailComposerPanel,
+  AdminUserResourceModal,
+} from '@/components/AdminV2Panels';
 import { useToast } from '@/contexts/ToastContext';
 import { api, getAdminFeedback, updateAdminFeedback } from '@/lib/api';
 import { readSpreadsheetAsCsv } from '@/lib/export';
@@ -39,7 +49,7 @@ import {
   type WasmCsvUserRow,
 } from '@/types';
 
-type AdminTab = 'keys' | 'users' | 'feedback';
+type AdminTab = 'keys' | 'users' | 'giftcodes' | 'mail' | 'audit' | 'feedback';
 
 const FEEDBACK_STATUSES: FeedbackStatus[] = ['open', 'in_progress', 'resolved', 'closed'];
 
@@ -90,6 +100,7 @@ export function AdminDashboardPage() {
   const [resetUserTarget, setResetUserTarget] = useState<User | null>(null);
   const [resetPw, setResetPw] = useState('');
   const [deleteUserTarget, setDeleteUserTarget] = useState<User | null>(null);
+  const [resourceUserTarget, setResourceUserTarget] = useState<User | null>(null);
 
   // Bulk import
   const [bulkPreview, setBulkPreview] = useState<WasmCsvUserRow[] | null>(null);
@@ -457,7 +468,37 @@ export function AdminDashboardPage() {
             }`}
           >
             <Users className="h-4 w-4" />
-            Người dùng ({users.length})
+            Tài khoản ({users.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('giftcodes')}
+            className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-sm font-medium transition-colors ${
+              tab === 'giftcodes' ? 'border-accent-600 text-accent-600' : 'border-transparent text-ink-muted hover:text-ink'
+            }`}
+          >
+            <Gift className="h-4 w-4" />
+            Giftcode
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('mail')}
+            className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-sm font-medium transition-colors ${
+              tab === 'mail' ? 'border-accent-600 text-accent-600' : 'border-transparent text-ink-muted hover:text-ink'
+            }`}
+          >
+            <Mail className="h-4 w-4" />
+            Hòm thư & Broadcast
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('audit')}
+            className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-sm font-medium transition-colors ${
+              tab === 'audit' ? 'border-accent-600 text-accent-600' : 'border-transparent text-ink-muted hover:text-ink'
+            }`}
+          >
+            <ShieldCheck className="h-4 w-4" />
+            Nhật ký Quản trị
           </button>
           <button
             type="button"
@@ -675,6 +716,15 @@ export function AdminDashboardPage() {
                           <div className="inline-flex items-center gap-1">
                             <button
                               type="button"
+                              onClick={() => setResourceUserTarget(u)}
+                              className="btn-secondary min-h-[28px] px-2 py-1 text-[11px]"
+                              title="Điều chỉnh MLC, vật phẩm, vai trò & khóa/cấm chat"
+                            >
+                              <UserCog className="h-3.5 w-3.5 text-accent-600" />
+                              Tài nguyên
+                            </button>
+                            <button
+                              type="button"
                               onClick={() => {
                                 setEditUserTarget(u);
                                 setEditForm({
@@ -726,6 +776,15 @@ export function AdminDashboardPage() {
             </div>
           </div>
         )}
+
+        {/* Tab: Giftcodes */}
+        {tab === 'giftcodes' && <AdminGiftcodesPanel />}
+
+        {/* Tab: Mail & Global Broadcast */}
+        {tab === 'mail' && <AdminMailComposerPanel users={users} />}
+
+        {/* Tab: Persistent Audit Logs */}
+        {tab === 'audit' && <AdminAuditLogsPanel />}
 
         {/* Tab: DNT Feedback Management */}
         {tab === 'feedback' && (
@@ -842,6 +901,13 @@ export function AdminDashboardPage() {
           </div>
         )}
       </div>
+
+      {/* Account Resource Adjustment Modal */}
+      <AdminUserResourceModal
+        user={resourceUserTarget}
+        onClose={() => setResourceUserTarget(null)}
+        onSaved={() => void fetchAll(true)}
+      />
 
       {/* Bulk Preview Modal */}
       {bulkPreview && (

@@ -432,7 +432,7 @@ pub async fn add_student_by_identifier(
 
         push_notifications(
             &db,
-            &[student.id.clone()],
+            std::slice::from_ref(&student.id),
             NotificationKind::ClassJoinApproved,
             &format!("Bạn vừa được thêm vào lớp {}", c.name),
             &format!("Giáo viên {} đã thêm bạn vào lớp {}.", auth.user.full_name, c.name),
@@ -738,7 +738,7 @@ pub async fn import_students_file(
             .await?
             .is_some()
         {
-            format!("{}_{}", final_uname, &generate_share_code_8_12(8)[..4].to_ascii_lowercase())
+            format!("{}_{}", final_uname, generate_share_code_8_12(8)[..4].to_ascii_lowercase())
         } else {
             final_uname
         };
@@ -767,6 +767,8 @@ pub async fn import_students_file(
             education_level: edu_level,
             grade_level: grade,
             school_name: None,
+            muted_until_ms: None,
+            dashboard_layout: Vec::new(),
             token_version: 0,
             created_at: now.clone(),
             updated_at: now.clone(),
@@ -1605,7 +1607,7 @@ pub async fn grade_assignment_submission(
 
     push_notifications(
         &db,
-        &[sub.student_id.clone()],
+        std::slice::from_ref(&sub.student_id),
         NotificationKind::AssignmentGraded,
         &format!("[{}] Đã có điểm bài tập!", c.name),
         &format!("Điểm: {:.2}/{:.2}. {}", centi_to_points(score_centi), centi_to_points(sub.max_score_centi), comment),
@@ -2575,7 +2577,7 @@ pub async fn publish_lesson_to_library(
         "interactive_lesson".to_string()
     };
 
-    state.worker.try_send(BgJob::ArchiveLibraryAsset(ArchiveAssetPayload {
+    state.worker.try_send(BgJob::ArchiveLibraryAsset(Box::new(ArchiveAssetPayload {
         title: lesson.title.clone(),
         asset_type: "LESSON".to_string(),
         subject: subject.clone(),
@@ -2595,7 +2597,7 @@ pub async fn publish_lesson_to_library(
         anonymous_author: req.anonymous,
         creator_id: Some(auth.user.id.clone()),
         creator_name: auth.user.full_name.clone(),
-    }));
+    })));
 
     let slug = crate::worker::canonical_archive_slug_checked("LESSON", &lesson.title)
         .unwrap_or_else(|| format!("lesson-{}", &lesson.id[..8.min(lesson.id.len())]));
@@ -2636,6 +2638,8 @@ mod tests {
             education_level: String::new(),
             grade_level: String::new(),
             school_name: None,
+            muted_until_ms: None,
+            dashboard_layout: Vec::new(),
             token_version: 0,
             created_at: now_iso(),
             updated_at: now_iso(),
@@ -2765,6 +2769,7 @@ mod tests {
             anti_cheat_config: crate::models::AntiCheatConfig::default(),
             shuffle_true_false_items: false,
             scoring_rule: crate::models::ScoringRule::default(),
+            section_scoring: None,
             matrix_id: None,
             parent_exam_id: None,
             sub_exam_code: None,

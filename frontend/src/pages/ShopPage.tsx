@@ -14,11 +14,15 @@ import {
   EyeOff,
   Flame,
   Gift,
+  Heart,
   History,
   Image as ImageIcon,
   Layers,
   Lock,
+  MessageSquare,
   MousePointerClick,
+  Music2,
+  PackageOpen,
   Palette,
   PartyPopper,
   Play,
@@ -29,7 +33,9 @@ import {
   ShoppingBag,
   Shuffle,
   SlidersHorizontal,
+  Smile,
   Sparkles,
+  Ticket,
   Trash2,
   Trophy,
   UserCircle2,
@@ -37,13 +43,20 @@ import {
   VolumeX,
   Wand2,
   X,
+  Zap,
 } from 'lucide-react';
 import {
   ALL_SHOP_ITEMS,
+  ALL_V3_EXTENSION_ITEMS,
   CATALOG_BY_CATEGORY,
   CATEGORY_META,
   RARITY_META,
   SHOP_CATEGORY_LIST,
+  V3_CATALOG_BY_CATEGORY,
+  V3_CATEGORY_META,
+  V3_SHOP_CATEGORY_LIST,
+  type AnyV3ExtensionItem,
+  type V3ExtensionCategoryId,
 } from '@/catalog';
 import type {
   AnyShopItem,
@@ -59,6 +72,11 @@ import type {
 } from '@/catalog/types';
 import { AvatarCropModal } from '@/components/AvatarCropModal';
 import { Layout } from '@/components/Layout';
+import { GlobalAudioPlayer } from '@/components/audio/GlobalAudioPlayer';
+import { ShopExtrasPanel } from '@/components/shop/ShopExtrasPanel';
+import { StudyPetWidget } from '@/components/shop/StudyPetWidget';
+import { V3ShopItemCard } from '@/components/shop/V3ShopItemCard';
+import { useAudioOptional } from '@/contexts/AudioContext';
 import { useAuth } from '@/contexts/AuthContext';
 import {
   MAX_LOADOUT_PRESETS,
@@ -69,11 +87,11 @@ import {
   THEME_CATALOG,
   THEME_CATEGORY_LABELS,
   useTheme,
-  type CanonicalThemeId,
   type ThemeCategory,
   type ThemeMeta,
 } from '@/contexts/ThemeContext';
 import { useToast } from '@/contexts/ToastContext';
+import { AnimatedThemeCanvas } from '@/effects/AnimatedThemeCanvas';
 import { AvatarRenderer, BadgeRenderer, TitleRenderer } from '@/effects/AvatarRenderer';
 import { dispatchTaskEffect } from '@/effects/canvasEngine';
 import { previewSoundPack } from '@/effects/soundEngine';
@@ -84,7 +102,8 @@ import { COIN_REWARD_RULES, type CoinRewardReason } from '@/types';
 // Types & Static Metadata
 // ============================================================
 
-type ShopTabId = 'all' | ShopCategoryId | 'themes';
+type ShopSpecialTabId = 'mystery' | 'utilities' | 'giftcode' | 'audio_studio';
+type ShopTabId = 'all' | ShopCategoryId | V3ExtensionCategoryId | 'themes' | ShopSpecialTabId;
 type OwnershipFilter = 'all' | 'unowned' | 'owned' | 'equipped';
 type SortOption = 'default' | 'price_asc' | 'price_desc' | 'rarity_desc' | 'rarity_asc';
 type DrawerTab = 'none' | 'missions' | 'presets' | 'ledger' | 'effects';
@@ -97,15 +116,27 @@ interface ProfilePreviewState {
 }
 
 interface ActivePreviewBannerItem {
-  kind: 'shop' | 'theme';
+  kind: 'shop' | 'theme' | 'v3';
   id: string;
   name: string;
   categoryLabel: string;
-  category: ShopCategoryId | 'themes';
+  category: ShopCategoryId | V3ExtensionCategoryId | 'themes';
   price: number;
   owned: boolean;
   rarity?: Rarity;
 }
+
+const V3_CATEGORY_ICON_MAP: Record<
+  V3ExtensionCategoryId,
+  React.ComponentType<{ className?: string }>
+> = {
+  pets: Heart,
+  bgm_packs: Music2,
+  banners: ImageIcon,
+  chat_bubbles: MessageSquare,
+  stickers: Smile,
+  animated_themes: Sparkles,
+};
 
 interface MilestoneSpec {
   id: string;
@@ -217,11 +248,23 @@ const VIRTUAL_ROW_GAP = 16;
 const VIRTUAL_ROW_STRIDE = VIRTUAL_ROW_HEIGHT + VIRTUAL_ROW_GAP;
 const VIRTUAL_OVERSCAN_ROWS = 2;
 
+function isV3Category(tab: ShopTabId): tab is V3ExtensionCategoryId {
+  return tab in V3_CATEGORY_META;
+}
+
+function isSpecialTab(tab: ShopTabId): tab is ShopSpecialTabId {
+  return tab === 'mystery' || tab === 'utilities' || tab === 'giftcode' || tab === 'audio_studio';
+}
+
 function resolveShopTabParam(raw: string | null): ShopTabId | null {
   if (!raw) return null;
   const cleaned = raw.trim().toLowerCase();
   if (cleaned === 'themes' || cleaned === 'theme') return 'themes';
   if (cleaned === 'all') return 'all';
+  if (cleaned === 'mystery' || cleaned === 'utilities' || cleaned === 'giftcode' || cleaned === 'audio_studio') {
+    return cleaned;
+  }
+  if (cleaned in V3_CATEGORY_META) return cleaned as V3ExtensionCategoryId;
   if (cleaned in CATEGORY_META) return cleaned as ShopCategoryId;
   return null;
 }
@@ -835,7 +878,15 @@ const VirtualizedShopGrid: React.FC<VirtualizedShopGridProps> = ({ items, render
 
 export function ShopPage() {
   const { user } = useAuth();
-  const { activeTheme, setThemeId } = useTheme();
+  const audio = useAudioOptional();
+  const {
+    settings,
+    persistedTheme,
+    previewTheme,
+    previewExpiresAtMs,
+    startThemePreview,
+    stopThemePreview,
+  } = useTheme();
   const toast = useToast();
   const {
     wallet,
@@ -850,6 +901,8 @@ export function ShopPage() {
     purchaseItem,
     purchaseTheme,
     equipItem,
+    equipV3Slot,
+    setEquippedStickers,
     unequipCategory,
     shuffleLoadout,
     savePreset,
@@ -909,43 +962,58 @@ export function ShopPage() {
   const [playingSoundId, setPlayingSoundId] = useState<string | null>(null);
   const [profilePreview, setProfilePreview] = useState<ProfilePreviewState>({});
   const [previewBannerItem, setPreviewBannerItem] = useState<ActivePreviewBannerItem | null>(null);
-  const [previewThemeId, setPreviewThemeId] = useState<CanonicalThemeId | null>(null);
+  const [previewAnimatedThemeId, setPreviewAnimatedThemeId] = useState<string | null>(null);
+  const [previewSecondsLeft, setPreviewSecondsLeft] = useState<number | null>(null);
   const [refreshingLedger, setRefreshingLedger] = useState(false);
 
-  const originalThemeBeforePreviewRef = useRef<CanonicalThemeId | null>(null);
   const soundTimerRef = useRef<number | null>(null);
 
   const rollingBalance = useRollingNumber(wallet.balance, 500);
 
-  // Stop any live previews and restore original owned theme cleanly when leaving ShopPage
+  // Stop any live previews cleanly (RAM-only; never mutates persisted localStorage or API)
   const clearAllPreviews = useCallback(() => {
     setPreviewOverride(null);
     setProfilePreview({});
     setPreviewBannerItem(null);
-    if (originalThemeBeforePreviewRef.current) {
-      setThemeId(originalThemeBeforePreviewRef.current);
-      originalThemeBeforePreviewRef.current = null;
-    }
-    setPreviewThemeId(null);
-  }, [setPreviewOverride, setThemeId]);
+    setPreviewAnimatedThemeId(null);
+    stopThemePreview();
+  }, [setPreviewOverride, stopThemePreview]);
 
   useEffect(() => {
     return () => {
       setPreviewOverride(null);
-      if (originalThemeBeforePreviewRef.current) {
-        setThemeId(originalThemeBeforePreviewRef.current);
-        originalThemeBeforePreviewRef.current = null;
-      }
+      setPreviewAnimatedThemeId(null);
+      stopThemePreview();
       if (soundTimerRef.current) {
         window.clearTimeout(soundTimerRef.current);
       }
     };
-  }, [setPreviewOverride, setThemeId]);
+  }, [setPreviewOverride, stopThemePreview]);
+
+  // Keep banner and countdown synchronized with ThemeContext's 15s RAM-only preview timer
+  useEffect(() => {
+    if (!previewTheme || !previewExpiresAtMs) {
+      setPreviewSecondsLeft(null);
+      setPreviewBannerItem((curr) => (curr?.kind === 'theme' ? null : curr));
+      return;
+    }
+
+    const updateRemaining = () => {
+      const remaining = Math.max(0, Math.ceil((previewExpiresAtMs - Date.now()) / 1000));
+      setPreviewSecondsLeft(remaining);
+    };
+    updateRemaining();
+    const timer = window.setInterval(updateRemaining, 250);
+    return () => window.clearInterval(timer);
+  }, [previewTheme, previewExpiresAtMs]);
 
   // Collection & milestone statistics
   const paidOwnedCount = useMemo(() => {
     let count = 0;
     for (const item of ALL_SHOP_ITEMS) {
+      if (item.price > 0 && isOwned(item.id)) count += 1;
+    }
+    for (const item of ALL_V3_EXTENSION_ITEMS) {
       if (item.price > 0 && isOwned(item.id)) count += 1;
     }
     for (const theme of THEME_CATALOG) {
@@ -1082,7 +1150,7 @@ export function ShopPage() {
   );
 
   const filteredShopItems = useMemo<AnyShopItem[]>(() => {
-    if (activeTab === 'themes') return [];
+    if (activeTab === 'themes' || isV3Category(activeTab) || isSpecialTab(activeTab)) return [];
     const source: AnyShopItem[] =
       activeTab === 'all' ? ALL_SHOP_ITEMS : CATALOG_BY_CATEGORY[activeTab];
 
@@ -1120,13 +1188,141 @@ export function ShopPage() {
     return sorted;
   }, [activeTab, rarityFilter, ownershipFilter, normalizedSearch, sortBy, isOwned, isEquipped]);
 
-  // Filtered Themes (for 20 Themes tab)
+  const isV3ItemEquipped = useCallback(
+    (item: AnyV3ExtensionItem): boolean => {
+      if (item.category === 'banners') return wallet.equipped.banner === item.id;
+      if (item.category === 'chat_bubbles') return wallet.equipped.chat_bubble === item.id;
+      if (item.category === 'pets') return wallet.equipped.pet_id === item.id;
+      if (item.category === 'bgm_packs') return wallet.equipped.bgm_pack === item.id;
+      if (item.category === 'stickers') {
+        return Array.isArray(wallet.equipped.stickers) && wallet.equipped.stickers.includes(item.id);
+      }
+      if (item.category === 'animated_themes') {
+        return wallet.equipped.background === item.id;
+      }
+      return false;
+    },
+    [wallet.equipped],
+  );
+
+  // Filtered v3.0 extension items (Pets, BGM Packs, Banners, Chat Bubbles, Stickers, Animated Themes)
+  const filteredV3Items = useMemo<AnyV3ExtensionItem[]>(() => {
+    if (!isV3Category(activeTab)) return [];
+    const source = V3_CATALOG_BY_CATEGORY[activeTab];
+    const filtered = source.filter((item) => {
+      if (rarityFilter !== 'all' && item.rarity !== rarityFilter) return false;
+      const owned = item.price === 0 || isOwned(item.id);
+      const equipped = isV3ItemEquipped(item);
+      if (ownershipFilter === 'owned' && !owned) return false;
+      if (ownershipFilter === 'unowned' && owned) return false;
+      if (ownershipFilter === 'equipped' && !equipped) return false;
+      if (normalizedSearch) {
+        const hay = normalizeVietnameseQuery(`${item.name} ${item.description} ${RARITY_META[item.rarity].label}`);
+        if (!hay.includes(normalizedSearch)) return false;
+      }
+      return true;
+    });
+    if (sortBy === 'price_asc') return [...filtered].sort((a, b) => a.price - b.price);
+    if (sortBy === 'price_desc') return [...filtered].sort((a, b) => b.price - a.price);
+    if (sortBy === 'rarity_desc') {
+      return [...filtered].sort((a, b) => RARITY_META[b.rarity].order - RARITY_META[a.rarity].order);
+    }
+    if (sortBy === 'rarity_asc') {
+      return [...filtered].sort((a, b) => RARITY_META[a.rarity].order - RARITY_META[b.rarity].order);
+    }
+    return filtered;
+  }, [activeTab, rarityFilter, ownershipFilter, normalizedSearch, sortBy, isOwned, isV3ItemEquipped]);
+
+  const handleEquipV3Item = useCallback(
+    (item: AnyV3ExtensionItem) => {
+      let ok = false;
+      if (item.category === 'banners') ok = equipV3Slot('banner', item.id);
+      else if (item.category === 'chat_bubbles') ok = equipV3Slot('chat_bubble', item.id);
+      else if (item.category === 'pets') ok = equipV3Slot('pet_id', item.id);
+      else if (item.category === 'bgm_packs') {
+        ok = equipV3Slot('bgm_pack', item.id);
+        if (ok) audio?.playBgm(item.id);
+      } else if (item.category === 'stickers') {
+        const current = Array.isArray(wallet.equipped.stickers) ? wallet.equipped.stickers : [];
+        const next = current.includes(item.id)
+          ? current.filter((id) => id !== item.id)
+          : [...current, item.id];
+        ok = setEquippedStickers(next);
+      } else if (item.category === 'animated_themes') {
+        ok = equipItem('backgrounds', item.id);
+      }
+      if (ok) {
+        if (previewBannerItem?.id === item.id) clearAllPreviews();
+        audio?.playSfx('click');
+        toast.success(`Đã áp dụng "${item.name}".`);
+      }
+    },
+    [equipV3Slot, setEquippedStickers, equipItem, wallet.equipped.stickers, previewBannerItem?.id, clearAllPreviews, audio, toast],
+  );
+
+  const handleBuyV3Item = useCallback(
+    (item: AnyV3ExtensionItem, autoEquip = false) => {
+      const res = purchaseItem(item.id, item.category as unknown as ShopCategoryId, item.price);
+      if (res.purchased) {
+        audio?.playSfx('unlock');
+        if (autoEquip) {
+          handleEquipV3Item(item);
+          clearAllPreviews();
+        } else {
+          toast.success(`Đã mở khóa "${item.name}"!`, {
+            action: {
+              label: 'Trang bị ngay',
+              onClick: () => handleEquipV3Item(item),
+            },
+          });
+        }
+      }
+    },
+    [purchaseItem, handleEquipV3Item, clearAllPreviews, audio, toast],
+  );
+
+  const handlePreviewV3Item = useCallback(
+    (item: AnyV3ExtensionItem) => {
+      if (item.category === 'bgm_packs') {
+        const playingThis =
+          audio?.sourceMode === 'bgm' && audio.activeBgmPackId === item.id && audio.isPlaying;
+        if (playingThis) audio?.pauseAudio();
+        else audio?.playBgm(item.id);
+        return;
+      }
+      if (previewBannerItem?.id === item.id) {
+        clearAllPreviews();
+        return;
+      }
+      if (previewTheme) stopThemePreview();
+      setPreviewOverride(null);
+      setProfilePreview({});
+      if (item.category === 'animated_themes') {
+        setPreviewAnimatedThemeId(item.id);
+      } else {
+        setPreviewAnimatedThemeId(null);
+      }
+      setPreviewBannerItem({
+        kind: 'v3',
+        id: item.id,
+        name: item.name,
+        categoryLabel: V3_CATEGORY_META[item.category].label,
+        category: item.category,
+        price: item.price,
+        owned: item.price === 0 || isOwned(item.id),
+        rarity: item.rarity,
+      });
+    },
+    [audio, previewBannerItem?.id, previewTheme, clearAllPreviews, stopThemePreview, setPreviewOverride, isOwned],
+  );
+
+  // Filtered Themes
   const filteredThemes = useMemo<ThemeMeta[]>(() => {
     if (activeTab !== 'themes') return [];
     const filtered = THEME_CATALOG.filter((t) => {
       if (themeCatFilter !== 'all' && t.category !== themeCatFilter) return false;
       const owned = isThemeOwned(t.id);
-      const equipped = activeTheme === t.id && !previewThemeId;
+      const equipped = persistedTheme === t.id;
       if (ownershipFilter === 'owned' && !owned) return false;
       if (ownershipFilter === 'unowned' && owned) return false;
       if (ownershipFilter === 'equipped' && !equipped) return false;
@@ -1149,8 +1345,7 @@ export function ShopPage() {
     normalizedSearch,
     sortBy,
     isThemeOwned,
-    activeTheme,
-    previewThemeId,
+    persistedTheme,
   ]);
 
   // ── Item & Theme Handlers ─────────────────────────────────────────────────
@@ -1195,11 +1390,9 @@ export function ShopPage() {
         return;
       }
 
-      // Restore any active theme preview first
-      if (originalThemeBeforePreviewRef.current) {
-        setThemeId(originalThemeBeforePreviewRef.current);
-        originalThemeBeforePreviewRef.current = null;
-        setPreviewThemeId(null);
+      // Stop any active RAM-only theme preview first
+      if (previewTheme) {
+        stopThemePreview();
       }
 
       if (item.category === 'task_effects') {
@@ -1244,7 +1437,7 @@ export function ShopPage() {
         rarity: item.rarity,
       });
     },
-    [previewBannerItem?.id, clearAllPreviews, setThemeId, setPreviewOverride, isOwned]
+    [previewBannerItem?.id, previewTheme, stopThemePreview, clearAllPreviews, setPreviewOverride, isOwned]
   );
 
   const handlePlaySound = useCallback(
@@ -1263,17 +1456,13 @@ export function ShopPage() {
 
   const handlePreviewTheme = useCallback(
     (themeMeta: ThemeMeta) => {
-      if (previewThemeId === themeMeta.id) {
+      if (previewTheme === themeMeta.id) {
         clearAllPreviews();
         return;
       }
       setPreviewOverride(null);
       setProfilePreview({});
-      if (!originalThemeBeforePreviewRef.current) {
-        originalThemeBeforePreviewRef.current = activeTheme;
-      }
-      setThemeId(themeMeta.id);
-      setPreviewThemeId(themeMeta.id);
+      startThemePreview(themeMeta.id, 15000);
       setPreviewBannerItem({
         kind: 'theme',
         id: themeMeta.id,
@@ -1284,7 +1473,7 @@ export function ShopPage() {
         owned: isThemeOwned(themeMeta.id),
       });
     },
-    [previewThemeId, clearAllPreviews, setPreviewOverride, activeTheme, setThemeId, isThemeOwned]
+    [previewTheme, clearAllPreviews, setPreviewOverride, startThemePreview, isThemeOwned]
   );
 
   const handleBuyTheme = useCallback(
@@ -1292,8 +1481,7 @@ export function ShopPage() {
       const res = purchaseTheme(themeMeta.id, themeMeta.coinPrice);
       if (res.purchased) {
         if (autoApply) {
-          originalThemeBeforePreviewRef.current = null;
-          setPreviewThemeId(null);
+          stopThemePreview();
           setPreviewBannerItem(null);
           equipItem('themes', themeMeta.id);
           toast.success(`Đã mở khóa & áp dụng chủ đề "${themeMeta.label}"!`);
@@ -1302,19 +1490,18 @@ export function ShopPage() {
         }
       }
     },
-    [purchaseTheme, equipItem, toast]
+    [purchaseTheme, stopThemePreview, equipItem, toast]
   );
 
   const handleApplyTheme = useCallback(
     (themeMeta: ThemeMeta) => {
-      originalThemeBeforePreviewRef.current = null;
-      setPreviewThemeId(null);
+      stopThemePreview();
       setPreviewBannerItem(null);
       if (equipItem('themes', themeMeta.id)) {
         toast.success(`Đã áp dụng chủ đề "${themeMeta.label}".`);
       }
     },
-    [equipItem, toast]
+    [stopThemePreview, equipItem, toast]
   );
 
   const isItemPreviewing = useCallback(
@@ -1392,7 +1579,12 @@ export function ShopPage() {
   const heroCustomAvatarUrl = profilePreview.avatar ? null : wallet.equipped.custom_avatar_url;
 
   const activeSingleCategory: ShopCategoryId | null =
-    activeTab !== 'all' && activeTab !== 'themes' ? activeTab : null;
+    activeTab !== 'all' &&
+    activeTab !== 'themes' &&
+    !isV3Category(activeTab) &&
+    !isSpecialTab(activeTab)
+      ? activeTab
+      : null;
   const activeSingleSlotEquipped = activeSingleCategory
     ? wallet.equipped[CATEGORY_META[activeSingleCategory].equipSlot]
     : null;
@@ -1443,9 +1635,9 @@ export function ShopPage() {
                 </div>
 
                 <p className="text-xs text-ink-muted">
-                  Tùy biến cá nhân với 520 vật phẩm & 20 chủ đề giao diện. Nhấn{' '}
-                  <strong className="font-semibold text-ink-secondary">Dùng thử</strong> để trải
-                  nghiệm hiệu ứng trực tiếp trước khi mua.
+                  Tùy biến không gian học tập theo phong cách riêng. Nhấn{' '}
+                  <strong className="font-semibold text-ink-secondary">Dùng thử</strong> để xem
+                  trước trực tiếp trước khi mở khóa.
                 </p>
               </div>
             </div>
@@ -2098,7 +2290,7 @@ export function ShopPage() {
         )}
 
         {/* ================================================================
-            CATEGORY TABS (10 Categories x 52 Items + 20 Themes + All 520)
+            CATEGORY TABS
            ================================================================ */}
         <section className="space-y-3">
           <div
@@ -2137,7 +2329,7 @@ export function ShopPage() {
               );
             })}
 
-            {/* 20 Themes Store Tab */}
+            {/* Themes Store Tab */}
             <button
               type="button"
               role="tab"
@@ -2162,7 +2354,99 @@ export function ShopPage() {
               </span>
             </button>
 
-            {/* All 520 Virtualized Tab */}
+            {/* v3.0 Extended Categories: Pets, Focus BGM, Banners, Chat Bubbles, Stickers, Animated Themes */}
+            {V3_SHOP_CATEGORY_LIST.map((cat) => {
+              const Icon = V3_CATEGORY_ICON_MAP[cat.id];
+              const active = activeTab === cat.id;
+              const count = V3_CATALOG_BY_CATEGORY[cat.id].length;
+              return (
+                <button
+                  key={cat.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => handleSelectTab(cat.id)}
+                  className={`inline-flex min-h-[44px] shrink-0 items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-semibold transition-all ${
+                    active
+                      ? 'border-accent-600 bg-accent-600 text-white shadow-sm'
+                      : 'border-line bg-surface text-ink-secondary hover:border-line-strong hover:bg-surface-muted hover:text-ink'
+                  }`}
+                >
+                  <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span>{cat.label}</span>
+                  <span
+                    className={`rounded-full px-1.5 py-0.5 text-[10px] font-bold tabular-nums ${
+                      active ? 'bg-white/20 text-white' : 'bg-surface-muted text-ink-muted'
+                    }`}
+                  >
+                    {count}
+                  </span>
+                </button>
+              );
+            })}
+
+            {/* Special Shop Tabs: Mystery Box, Utilities, Giftcode, Audio Studio */}
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'mystery'}
+              onClick={() => handleSelectTab('mystery')}
+              className={`inline-flex min-h-[44px] shrink-0 items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-semibold transition-all ${
+                activeTab === 'mystery'
+                  ? 'border-fuchsia-600 bg-fuchsia-600 text-white shadow-sm'
+                  : 'border-fuchsia-500/40 bg-fuchsia-500/10 text-fuchsia-700 hover:bg-fuchsia-500/20 dark:text-fuchsia-300'
+              }`}
+            >
+              <PackageOpen className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>Rương Kho báu</span>
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'utilities'}
+              onClick={() => handleSelectTab('utilities')}
+              className={`inline-flex min-h-[44px] shrink-0 items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-semibold transition-all ${
+                activeTab === 'utilities'
+                  ? 'border-emerald-600 bg-emerald-600 text-white shadow-sm'
+                  : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300'
+              }`}
+            >
+              <Zap className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>Tiện ích MLC</span>
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'giftcode'}
+              onClick={() => handleSelectTab('giftcode')}
+              className={`inline-flex min-h-[44px] shrink-0 items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-semibold transition-all ${
+                activeTab === 'giftcode'
+                  ? 'border-accent-600 bg-accent-600 text-white shadow-sm'
+                  : 'border-line bg-surface text-ink-secondary hover:bg-surface-muted hover:text-ink'
+              }`}
+            >
+              <Ticket className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>Nhập Giftcode</span>
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'audio_studio'}
+              onClick={() => handleSelectTab('audio_studio')}
+              className={`inline-flex min-h-[44px] shrink-0 items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-semibold transition-all ${
+                activeTab === 'audio_studio'
+                  ? 'border-accent-600 bg-accent-600 text-white shadow-sm'
+                  : 'border-line bg-surface text-ink-secondary hover:bg-surface-muted hover:text-ink'
+              }`}
+            >
+              <Music2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>Phòng Âm thanh</span>
+            </button>
+
+            {/* All Items Virtualized Tab */}
             <button
               type="button"
               role="tab"
@@ -2189,6 +2473,7 @@ export function ShopPage() {
           {/* ================================================================
               FAST FILTER BAR (Vietnamese Diacritic-Insensitive Search + Filters)
              ================================================================ */}
+          {!isSpecialTab(activeTab) && (
           <div className="card p-3 sm:p-3.5 space-y-3">
             <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center">
               {/* Search */}
@@ -2285,11 +2570,18 @@ export function ShopPage() {
                 <span className="font-semibold text-ink">
                   {activeTab === 'themes'
                     ? `Hiển thị ${filteredThemes.length} / ${THEME_CATALOG.length} chủ đề`
+                    : isV3Category(activeTab)
+                    ? `Hiển thị ${filteredV3Items.length} vật phẩm`
                     : `Hiển thị ${filteredShopItems.length.toLocaleString('vi-VN')} vật phẩm`}
                 </span>
                 {activeSingleCategory && (
                   <span className="hidden sm:inline">
                     — {CATEGORY_META[activeSingleCategory].description}
+                  </span>
+                )}
+                {isV3Category(activeTab) && (
+                  <span className="hidden sm:inline">
+                    — {V3_CATEGORY_META[activeTab].description}
                   </span>
                 )}
               </div>
@@ -2317,12 +2609,62 @@ export function ShopPage() {
               </div>
             </div>
           </div>
+          )}
         </section>
 
         {/* ================================================================
-            CONTENT GRID: 20 THEMES STORE OR VIRTUALIZED 520+ ITEMS GRID
+            CONTENT GRID: SPECIAL TABS, V3 CATEGORIES, THEMES, OR CORE ITEMS
            ================================================================ */}
-        {activeTab === 'themes' ? (
+        {activeTab === 'mystery' ? (
+          <ShopExtrasPanel mode="mystery" />
+        ) : activeTab === 'utilities' ? (
+          <ShopExtrasPanel mode="utilities" />
+        ) : activeTab === 'giftcode' ? (
+          <ShopExtrasPanel mode="giftcode" />
+        ) : activeTab === 'audio_studio' ? (
+          <GlobalAudioPlayer onNavigateToShopBgm={() => handleSelectTab('bgm_packs')} />
+        ) : isV3Category(activeTab) ? (
+          <div className="space-y-4">
+            {activeTab === 'pets' && <StudyPetWidget variant="full" />}
+            {filteredV3Items.length === 0 ? (
+              <div className="card p-10 text-center space-y-2">
+                <ShoppingBag className="mx-auto h-10 w-10 text-ink-muted" />
+                <p className="text-sm font-semibold text-ink">Không tìm thấy vật phẩm phù hợp</p>
+                <button
+                  type="button"
+                  onClick={handleResetFilters}
+                  className="btn-secondary mx-auto mt-2 text-xs"
+                >
+                  Đặt lại bộ lọc
+                </button>
+              </div>
+            ) : (
+              <section
+                aria-label={V3_CATEGORY_META[activeTab].label}
+                className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4"
+              >
+                {filteredV3Items.map((item) => (
+                  <V3ShopItemCard
+                    key={item.id}
+                    item={item}
+                    owned={item.price === 0 || isOwned(item.id)}
+                    equipped={isV3ItemEquipped(item)}
+                    isPreviewing={previewBannerItem?.id === item.id || previewAnimatedThemeId === item.id}
+                    isPlayingBgm={
+                      item.category === 'bgm_packs' &&
+                      audio?.sourceMode === 'bgm' &&
+                      audio.activeBgmPackId === item.id &&
+                      audio.isPlaying
+                    }
+                    onBuy={(target) => handleBuyV3Item(target, false)}
+                    onEquip={handleEquipV3Item}
+                    onPreview={handlePreviewV3Item}
+                  />
+                ))}
+              </section>
+            )}
+          </div>
+        ) : activeTab === 'themes' ? (
           filteredThemes.length === 0 ? (
             <div className="card p-10 text-center space-y-2">
               <Palette className="mx-auto h-10 w-10 text-ink-muted" />
@@ -2337,13 +2679,13 @@ export function ShopPage() {
             </div>
           ) : (
             <section
-              aria-label="Cửa hàng 20 Chủ đề Giao diện"
+              aria-label="Kho Chủ đề Giao diện"
               className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4"
             >
               {filteredThemes.map((t) => {
                 const owned = isThemeOwned(t.id);
-                const isPreviewing = previewThemeId === t.id;
-                const isEquippedTheme = activeTheme === t.id && !isPreviewing;
+                const isPreviewing = previewTheme === t.id;
+                const isEquippedTheme = persistedTheme === t.id && !isPreviewing;
                 const [bgSwatch, surfaceSwatch, accentSwatch] = t.swatches;
 
                 return (
@@ -2534,7 +2876,12 @@ export function ShopPage() {
               </span>
               <div className="min-w-0">
                 <p className="text-[11px] font-semibold uppercase tracking-wide text-accent-600">
-                  Đang dùng thử trực tiếp · {previewBannerItem.categoryLabel}
+                  Đang dùng thử · {previewBannerItem.categoryLabel}
+                  {previewBannerItem.kind === 'theme' && previewSecondsLeft !== null && (
+                    <span className="ml-1.5 inline-flex items-center rounded-full bg-accent-600/15 px-1.5 py-0.5 font-mono text-[10px] font-bold tabular-nums text-accent-600">
+                      Còn {previewSecondsLeft}s
+                    </span>
+                  )}
                 </p>
                 <p className="truncate text-sm font-bold text-ink">
                   {previewBannerItem.name}
@@ -2566,6 +2913,9 @@ export function ShopPage() {
                     if (previewBannerItem.kind === 'theme') {
                       const meta = THEME_CATALOG.find((t) => t.id === previewBannerItem.id);
                       if (meta) handleBuyTheme(meta, true);
+                    } else if (previewBannerItem.kind === 'v3') {
+                      const v3Item = ALL_V3_EXTENSION_ITEMS.find((i) => i.id === previewBannerItem.id);
+                      if (v3Item) handleBuyV3Item(v3Item, true);
                     } else {
                       const item = ALL_SHOP_ITEMS.find((i) => i.id === previewBannerItem.id);
                       if (item) handleBuyShopItem(item, true);
@@ -2583,6 +2933,9 @@ export function ShopPage() {
                     if (previewBannerItem.kind === 'theme') {
                       const meta = THEME_CATALOG.find((t) => t.id === previewBannerItem.id);
                       if (meta) handleApplyTheme(meta);
+                    } else if (previewBannerItem.kind === 'v3') {
+                      const v3Item = ALL_V3_EXTENSION_ITEMS.find((i) => i.id === previewBannerItem.id);
+                      if (v3Item) handleEquipV3Item(v3Item);
                     } else {
                       const item = ALL_SHOP_ITEMS.find((i) => i.id === previewBannerItem.id);
                       if (item) handleEquipShopItem(item);
@@ -2606,6 +2959,16 @@ export function ShopPage() {
             </div>
           </div>
         </div>
+      )}
+
+      {/* RAM-only live preview for Animated Theme Overlays */}
+      {previewAnimatedThemeId && (
+        <AnimatedThemeCanvas
+          animatedThemeId={previewAnimatedThemeId}
+          reduceMotion={settings.reduceMotion}
+          lowSpecMode={settings.lowSpecMode}
+          intensity={effectIntensity}
+        />
       )}
 
       {/* Custom Avatar Upload & Circular Crop Modal */}

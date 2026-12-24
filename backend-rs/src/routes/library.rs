@@ -176,7 +176,6 @@ pub async fn load_all_library_items(state: &AppState) -> AppResult<(Vec<SharedLa
         .collection::<SharedLabItem>("shared_library")
         .find(doc! {})
         .sort(doc! { "is_verified": -1, "usage_count": -1, "upvotes": -1 })
-        .limit(500)
         .await?
         .try_collect::<Vec<_>>()
         .await?;
@@ -390,6 +389,7 @@ fn token_word_boundary_regex(token: &str) -> String {
     format!(r"(?:^|[^a-z0-9]){}(?:$|[^a-z0-9])", regex::escape(token))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_library_list_filter(
     asset_type: &str,
     education_level: &str,
@@ -1361,6 +1361,8 @@ mod tests {
             education_level: String::new(),
             grade_level: String::new(),
             school_name: None,
+            muted_until_ms: None,
+            dashboard_layout: Vec::new(),
             token_version: 0,
             created_at: now_iso(),
             updated_at: now_iso(),

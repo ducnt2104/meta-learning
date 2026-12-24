@@ -5,6 +5,7 @@ use crate::email::EmailService;
 use crate::gemini::GeminiPool;
 use crate::models::{LiveParticipant, ProctorEvent};
 use crate::rate_limit::OtpRateLimiter;
+use crate::realtime::RealtimeHub;
 use crate::singleflight::Singleflight;
 use crate::worker::BgWorkerHandle;
 use dashmap::DashMap;
@@ -105,6 +106,7 @@ pub struct AppState {
     pub cache: Arc<AppCache>,
     #[allow(dead_code)]
     pub proctor_hub: Arc<ProctorHub>,
+    pub realtime: Arc<RealtimeHub>,
     pub otp_limiter: Arc<OtpRateLimiter>,
     pub singleflight_text: Arc<Singleflight<String>>,
     pub singleflight_lab: Arc<Singleflight<(String, String)>>,

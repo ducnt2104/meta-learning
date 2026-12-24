@@ -8,14 +8,26 @@ import {
 import { getGuestSessionId } from './indexedDb';
 import type {
   AddStudentResponse,
+  AdminAuditLogEntry,
+  AdminGiftcodeItem,
+  AdminSendMailPayload,
+  AdminSentMailRecord,
+  AdminUserResourcePayload,
   AuthResponse,
+  ChatChannel,
+  ChatMessageItem,
+  ChatShareCard,
+  ChatUserSearchHit,
+  ClaimMailResponse,
   CodeAvailabilityResponse,
   CoinLedgerResponse,
+  CreateAdminGiftcodePayload,
   CreateFeedbackPayload,
   CreateLessonPayload,
   CreateManualMistakePayload,
   DailyCheckinPayload,
   DailyCheckinResponse,
+  DashboardLayoutConfig,
   EarnCoinsPayload,
   EarnCoinsResponse,
   EquipLoadoutPayload,
@@ -28,9 +40,12 @@ import type {
   ExplainQuestionPayload,
   ExplainQuestionResponse,
   FeedbackItem,
+  GiftcodeRedemptionRecord,
   HealthResponse,
   ImportStudentsFileResponse,
+  InboxResponse,
   InteractiveLesson,
+  KnowledgeRadarResponse,
   LibraryItem,
   MindmapNode,
   MistakeListResponse,
@@ -38,10 +53,14 @@ import type {
   PaginatedResponse,
   PhotoToStudyResponse,
   PublicBankDetail,
+  PublicProfileResponse,
   PurchaseItemPayload,
   PurchaseItemResponse,
+  QuestItem,
+  QuestsResponse,
   Question,
   QuestionBank,
+  RedeemGiftcodeResponse,
   RegisterV2Payload,
   RequestOtpPayload,
   RequestOtpResponse,
@@ -291,7 +310,43 @@ export const updateProfile = (payload: UpdateProfilePayload) =>
 
 export const getHealth = () => api.get<HealthResponse>('/api/health', { skipAuth: true });
 
-// 2. Exams A50, Custom Codes, Templates, Importer v2, Print, AI Explain & Proctor WS
+// 2. Exams, Custom Codes, Templates, Importer v2, Print, AI Explain & Proctor WS
+export interface ExamsListResult {
+  items: Exam[];
+  next_cursor?: string | null;
+  total?: number;
+}
+
+export async function getExamsSummary(params?: {
+  cursor?: string;
+  limit?: number;
+  search?: string;
+  include_questions?: boolean;
+}): Promise<ExamsListResult> {
+  const qs = toQueryString({
+    cursor: params?.cursor,
+    limit: params?.limit ?? 40,
+    search: params?.search,
+    include_questions: params?.include_questions ?? false,
+  });
+  const res = await api.get<
+    Exam[] | { items?: Exam[]; exams?: Exam[]; next_cursor?: string | null; total?: number }
+  >(`/api/exams${qs}`);
+  if (Array.isArray(res)) {
+    return { items: res, next_cursor: null, total: res.length };
+  }
+  const items = Array.isArray(res?.items)
+    ? res.items
+    : Array.isArray(res?.exams)
+    ? res.exams
+    : [];
+  return {
+    items,
+    next_cursor: res?.next_cursor ?? null,
+    total: typeof res?.total === 'number' ? res.total : items.length,
+  };
+}
+
 export const checkExamCode = (code: string, excludeId?: string) =>
   api.get<CodeAvailabilityResponse>(
     `/api/exams/check-code${toQueryString({ code, exclude_id: excludeId })}`
@@ -515,8 +570,23 @@ export const getMistakesV2 = (params?: {
 export const saveManualMistake = (payload: CreateManualMistakePayload) =>
   api.post<MistakeNotebookEntry>('/api/mistakes', payload);
 
-export const reviewMistake = (id: string, quality: number) =>
-  api.post<MistakeNotebookEntry>(`/api/mistakes/${encodeURIComponent(id)}/review`, { quality });
+export const reviewMistake = (
+  id: string,
+  quality: number,
+  fsrs?: {
+    fsrs_stability?: number;
+    fsrs_difficulty?: number;
+    fsrs_state?: string;
+    fsrs_reps?: number;
+    fsrs_lapses?: number;
+    fsrs_last_review_ms?: number;
+    next_review_at_ms?: number;
+  }
+) =>
+  api.post<MistakeNotebookEntry>(`/api/mistakes/${encodeURIComponent(id)}/review`, {
+    quality,
+    ...(fsrs || {}),
+  });
 
 export const shareMistakeDeck = (payload: ShareMistakeDeckPayload) =>
   api.post<SharedMistakeDeck>('/api/mistakes/share-deck', payload);
@@ -701,6 +771,160 @@ export const getEconomyLedger = (params?: { page?: number; limit?: number }) =>
 
 export const syncEconomyOutbox = (payload: SyncOutboxPayload) =>
   api.post<SyncOutboxResponse>('/api/economy/sync-outbox', payload);
+
+// ============================================================
+// 8. Phase 2 — User Inbox, Giftcode Redemption & Admin v2 APIs
+// ============================================================
+
+export const getInbox = () => api.get<InboxResponse>('/api/inbox');
+
+export const markMailRead = (id: string) =>
+  api.post<{ ok: boolean }>(`/api/inbox/${encodeURIComponent(id)}/read`);
+
+export const claimMail = (id: string) =>
+  api.post<ClaimMailResponse>(`/api/inbox/${encodeURIComponent(id)}/claim`);
+
+export const claimAllMail = () =>
+  api.post<ClaimMailResponse>('/api/inbox/claim-all');
+
+export const deleteMail = (id: string) =>
+  api.delete<{ ok: boolean }>(`/api/inbox/${encodeURIComponent(id)}`);
+
+export const redeemGiftcode = (code: string) =>
+  api.post<RedeemGiftcodeResponse>('/api/giftcodes/redeem', { code: code.trim() });
+
+export const getAdminGiftcodes = () =>
+  api.get<AdminGiftcodeItem[] | { items?: AdminGiftcodeItem[] }>('/api/admin/giftcodes');
+
+export const createAdminGiftcode = (payload: CreateAdminGiftcodePayload) =>
+  api.post<AdminGiftcodeItem | { items: AdminGiftcodeItem[] }>('/api/admin/giftcodes', payload);
+
+export const updateAdminGiftcode = (
+  id: string,
+  payload: Partial<CreateAdminGiftcodePayload>
+) => api.patch<AdminGiftcodeItem>(`/api/admin/giftcodes/${encodeURIComponent(id)}`, payload);
+
+export const deleteAdminGiftcode = (id: string) =>
+  api.delete<{ ok: boolean }>(`/api/admin/giftcodes/${encodeURIComponent(id)}`);
+
+export const getAdminGiftcodeRedemptions = (id: string) =>
+  api.get<GiftcodeRedemptionRecord[] | { items?: GiftcodeRedemptionRecord[] }>(
+    `/api/admin/giftcodes/${encodeURIComponent(id)}/redemptions`
+  );
+
+export const updateAdminUserResources = (
+  userId: string,
+  payload: AdminUserResourcePayload
+) =>
+  api.post<{ ok: boolean; user?: User; wallet?: UserWallet }>(
+    `/api/admin/users/${encodeURIComponent(userId)}/resources`,
+    payload
+  );
+
+export const sendAdminMail = (payload: AdminSendMailPayload) =>
+  api.post<{ ok: boolean; sent_count?: number; mail?: AdminSentMailRecord }>(
+    '/api/admin/mail/send',
+    payload
+  );
+
+export const getAdminSentMail = () =>
+  api.get<AdminSentMailRecord[] | { items?: AdminSentMailRecord[] }>('/api/admin/mail/sent');
+
+export const getAdminAuditLogs = (params?: {
+  page?: number;
+  limit?: number;
+  action?: string;
+}) =>
+  api.get<PaginatedResponse<AdminAuditLogEntry> | AdminAuditLogEntry[]>(
+    `/api/admin/audit-logs${toQueryString(params || {})}`
+  );
+
+// ============================================================
+// 9. Phase 3 & 5 — Chat, Quests, Economy Gifts, Knowledge Radar & Profile
+// ============================================================
+
+export const getChatChannels = () =>
+  api.get<ChatChannel[] | { channels?: ChatChannel[]; items?: ChatChannel[] }>('/api/chat/channels');
+
+export const getChatMessages = (channelId: string, params?: { before?: string; limit?: number }) =>
+  api.get<
+    ChatMessageItem[] | { messages?: ChatMessageItem[]; items?: ChatMessageItem[]; next_cursor?: string | null }
+  >(`/api/chat/channels/${encodeURIComponent(channelId)}/messages${toQueryString(params || {})}`);
+
+export const sendChatMessage = (
+  channelId: string,
+  payload: {
+    content: string;
+    share_card?: ChatShareCard | null;
+    lucky_mlc?: { amount: number; recipient_id?: string; note?: string } | null;
+  }
+) => api.post<ChatMessageItem>(`/api/chat/channels/${encodeURIComponent(channelId)}/messages`, payload);
+
+export const openDmChannel = (userId: string) =>
+  api.post<ChatChannel>(`/api/chat/dm/${encodeURIComponent(userId)}`, {});
+
+export const searchChatUsers = (q: string) =>
+  api.get<ChatUserSearchHit[] | { users?: ChatUserSearchHit[]; items?: ChatUserSearchHit[] }>(
+    `/api/chat/users/search${toQueryString({ q })}`
+  );
+
+export const reactChatMessage = (messageId: string, emoji: string) =>
+  api.post<{ ok: boolean; reactions?: Record<string, string[]> }>(
+    `/api/chat/messages/${encodeURIComponent(messageId)}/react`,
+    { emoji }
+  );
+
+export const deleteChatMessage = (messageId: string) =>
+  api.delete<{ ok: boolean }>(`/api/chat/messages/${encodeURIComponent(messageId)}`);
+
+export const reportChatMessage = (messageId: string, reason: string) =>
+  api.post<{ ok: boolean }>('/api/chat/report', { message_id: messageId, reason });
+
+export const muteChatUser = (userId: string, durationMinutes: number, reason: string) =>
+  api.post<{ ok: boolean }>('/api/chat/mute', {
+    user_id: userId,
+    duration_minutes: durationMinutes,
+    reason,
+  });
+
+export const giftMlcToPeer = (payload: {
+  recipient_id: string;
+  amount: number;
+  note?: string;
+  channel_id?: string;
+}) => api.post<{ ok: boolean; wallet?: UserWallet; message?: string }>('/api/economy/gift-mlc', payload);
+
+export const getQuests = () => api.get<QuestsResponse>('/api/quests');
+
+export const trackQuestProgress = (code: string, delta = 1) =>
+  api.post<{ ok: boolean; quests?: QuestItem[] }>('/api/quests/track', { code, delta });
+
+export const claimQuest = (id: string) =>
+  api.post<{ ok: boolean; awarded_mlc?: number; wallet?: UserWallet }>(
+    `/api/quests/${encodeURIComponent(id)}/claim`,
+    {}
+  );
+
+export const claimAllQuests = () =>
+  api.post<{ ok: boolean; claimed_count?: number; total_mlc?: number; wallet?: UserWallet }>(
+    '/api/quests/claim-all',
+    {}
+  );
+
+export const claimQuestMilestone = (pct: number) =>
+  api.post<{ ok: boolean; awarded_mlc?: number; wallet?: UserWallet }>(
+    `/api/quests/milestone/${pct}/claim`,
+    {}
+  );
+
+export const getKnowledgeRadar = () =>
+  api.get<KnowledgeRadarResponse>('/api/analytics/knowledge-radar');
+
+export const getPublicProfile = (userId: string) =>
+  api.get<PublicProfileResponse>(`/api/users/${encodeURIComponent(userId)}/public-profile`);
+
+export const saveDashboardLayout = (layout: DashboardLayoutConfig) =>
+  api.put<{ ok: boolean; layout?: DashboardLayoutConfig }>('/api/auth/dashboard-layout', layout);
 
 export const economyApi = {
   getEconomyWallet,

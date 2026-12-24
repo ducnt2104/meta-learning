@@ -330,10 +330,8 @@ fn map_headers(headers: &[String]) -> ColumnMap {
                     map.password = Some(idx);
                 }
             }
-            "class_name" | "class" | "lop" | "ten_lop" => {
-                if map.class_name.is_none() {
-                    map.class_name = Some(idx);
-                }
+            "class_name" | "class" | "lop" | "ten_lop" if map.class_name.is_none() => {
+                map.class_name = Some(idx);
             }
             _ => {}
         }

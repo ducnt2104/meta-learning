@@ -1154,7 +1154,7 @@ async fn run_ai_enrich(
     if metadata.description.as_deref().map(str::trim).unwrap_or("").is_empty() {
         let subj = metadata.subject.as_deref().unwrap_or("tổng hợp");
         metadata.description = Some(format!(
-            "Đề kiểm tra môn {subj} gồm {} câu hỏi theo cấu trúc chuẩn A50 trên MetaLearn AI.",
+            "Đề kiểm tra môn {subj} gồm {} câu hỏi theo cấu trúc chuẩn đề thi THPT trên MetaLearn AI.",
             questions.len()
         ));
         if !enriched_fields.contains(&"description".to_string()) {
@@ -2517,6 +2517,7 @@ pub async fn create_exam_from_public_matrix(
         anti_cheat_config: crate::models::AntiCheatConfig::default(),
         shuffle_true_false_items: matrix.shuffle_true_false_items,
         scoring_rule: ScoringRule::default(),
+        section_scoring: None,
         matrix_id: Some(matrix.id.clone()),
         parent_exam_id: None,
         sub_exam_code: None,
@@ -2569,7 +2570,7 @@ pub async fn generate_sub_exams_endpoint(
     }
 
     let mut pool: Vec<Question> = Vec::new();
-    if let Some(ref src_exam_id) = matrix.source_exam_id.as_ref().or(req.parent_exam_id.as_ref()) {
+    if let Some(src_exam_id) = matrix.source_exam_id.as_ref().or(req.parent_exam_id.as_ref()) {
         let ex = find_owned_exam(&db, src_exam_id, &auth).await?;
         pool.extend(ex.questions);
     }
@@ -2716,7 +2717,7 @@ pub async fn list_mistakes(
     let mut items = Vec::with_capacity(raw_docs.len());
     for raw in raw_docs {
         match mongodb::bson::from_document::<MistakeNotebookEntry>(raw.clone()) {
-            Ok(entry) => items.push(entry),
+            Ok(entry) => items.push(crate::models::hydrate_mistake_entry(entry)),
             Err(err) => {
                 tracing::warn!(error = %err, "Skipped malformed legacy mistake_notebook doc");
             }
@@ -2778,9 +2779,22 @@ pub async fn toggle_mistake_mastered(
 #[derive(Deserialize)]
 pub struct ReviewMistakeSm2Request {
     pub quality: u8, // 0..=5
+    #[serde(default)]
+    pub fsrs_stability: Option<f64>,
+    #[serde(default)]
+    pub fsrs_difficulty: Option<f64>,
+    #[serde(default)]
+    pub fsrs_state: Option<String>,
+    #[serde(default)]
+    pub fsrs_reps: Option<u32>,
+    #[serde(default)]
+    pub fsrs_lapses: Option<u32>,
+    #[serde(default)]
+    pub next_review_at_ms: Option<i64>,
 }
 
-/// Applies real SM-2 spaced repetition review to a Mistake Notebook entry (`POST /api/mistakes/{id}/review`).
+/// Applies real SM-2 (and optional FSRS-5 client state sync) spaced repetition review
+/// to a Mistake Notebook entry (`POST /api/mistakes/{id}/review`).
 pub async fn review_mistake_sm2(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -2812,7 +2826,11 @@ pub async fn review_mistake_sm2(
         req.quality,
     );
     let now_ms = chrono::Utc::now().timestamp_millis();
-    let next_review_at_ms = now_ms + (next_interval as i64) * 24 * 60 * 60 * 1000;
+    let computed_next_ms = now_ms + (next_interval as i64) * 24 * 60 * 60 * 1000;
+    let next_review_at_ms = req
+        .next_review_at_ms
+        .filter(|&ms| ms >= now_ms)
+        .unwrap_or(computed_next_ms);
     let next_streak = if req.quality >= 3 {
         entry.correct_streak + 1
     } else {
@@ -2820,19 +2838,35 @@ pub async fn review_mistake_sm2(
     };
     let mastered = next_reps >= 3 && req.quality >= 4;
 
+    let mut set_doc = doc! {
+        "sm2_ease_factor": next_ease,
+        "sm2_interval_days": next_interval as i64,
+        "sm2_repetitions": next_reps as i64,
+        "next_review_at_ms": next_review_at_ms,
+        "correct_streak": next_streak as i64,
+        "mastered": mastered,
+        "fsrs_last_review_ms": now_ms,
+        "updated_at": now_iso(),
+    };
+    if let Some(s) = req.fsrs_stability.filter(|v| v.is_finite() && *v >= 0.0) {
+        set_doc.insert("fsrs_stability", s);
+    }
+    if let Some(d) = req.fsrs_difficulty.filter(|v| v.is_finite() && (0.0..=10.0).contains(v)) {
+        set_doc.insert("fsrs_difficulty", d);
+    }
+    if let Some(st) = req.fsrs_state.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        set_doc.insert("fsrs_state", st.chars().take(32).collect::<String>());
+    }
+    if let Some(r) = req.fsrs_reps {
+        set_doc.insert("fsrs_reps", r as i64);
+    }
+    if let Some(l) = req.fsrs_lapses {
+        set_doc.insert("fsrs_lapses", l as i64);
+    }
+
     col.update_one(
         doc! { "id": id.trim(), "user_id": &auth.user.id },
-        doc! {
-            "$set": {
-                "sm2_ease_factor": next_ease,
-                "sm2_interval_days": next_interval as i64,
-                "sm2_repetitions": next_reps as i64,
-                "next_review_at_ms": next_review_at_ms,
-                "correct_streak": next_streak as i64,
-                "mastered": mastered,
-                "updated_at": now_iso(),
-            }
-        },
+        doc! { "$set": set_doc },
     )
     .await?;
 
@@ -2840,7 +2874,15 @@ pub async fn review_mistake_sm2(
         .find_one(doc! { "id": id.trim() })
         .await?
         .ok_or_else(|| AppError::not_found("Missing"))?;
-    Ok(Json(updated))
+    let _ = crate::routes::quests::record_quest_action(
+        &db,
+        &state.realtime,
+        &auth.user.id,
+        "mistake_review",
+        1,
+    )
+    .await;
+    Ok(Json(crate::models::hydrate_mistake_entry(updated)))
 }
 
 #[derive(Deserialize, Default)]
@@ -2982,6 +3024,7 @@ pub async fn create_mistake_review_exam(
         },
         shuffle_true_false_items: false,
         scoring_rule: ScoringRule::default(),
+        section_scoring: None,
         matrix_id: None,
         parent_exam_id: None,
         sub_exam_code: None,
@@ -3201,6 +3244,16 @@ pub struct CreateManualMistakeRequest {
     #[serde(default)]
     pub question_snapshot: Option<Question>,
     #[serde(default)]
+    pub true_false_items: Vec<TrueFalseSubItem>,
+    #[serde(default)]
+    pub student_selected_index: Option<usize>,
+    #[serde(default)]
+    pub student_tf_answers: Option<HashMap<String, bool>>,
+    #[serde(default)]
+    pub student_short_answer: Option<String>,
+    #[serde(default)]
+    pub student_essay_text: Option<String>,
+    #[serde(default)]
     pub source_title: Option<String>,
 }
 
@@ -3223,11 +3276,15 @@ pub async fn create_manual_mistake(
         ));
     }
 
-    let qtype = req.question_type.unwrap_or(if !snap_q.options.is_empty() || !req.options.is_empty() {
-        QuestionType::McqSingle
-    } else {
-        QuestionType::Essay
-    });
+    let qtype = req.question_type.unwrap_or(
+        if !snap_q.true_false_items.is_empty() || !req.true_false_items.is_empty() {
+            QuestionType::TrueFalseGroup
+        } else if !snap_q.options.is_empty() || !req.options.is_empty() {
+            QuestionType::McqSingle
+        } else {
+            QuestionType::Essay
+        },
+    );
     if snap_q.id.trim().is_empty() {
         snap_q.id = format!("manual-{}", Uuid::new_v4());
     }
@@ -3236,6 +3293,9 @@ pub async fn create_manual_mistake(
     snap_q.section = qtype.default_section();
     if snap_q.options.is_empty() && !req.options.is_empty() {
         snap_q.options = req.options.clone();
+    }
+    if snap_q.true_false_items.is_empty() && !req.true_false_items.is_empty() {
+        snap_q.true_false_items = req.true_false_items.clone();
     }
     if snap_q.explanation.trim().is_empty() && !req.explanation_snapshot.trim().is_empty() {
         snap_q.explanation = req.explanation_snapshot.trim().to_string();
@@ -3284,6 +3344,29 @@ pub async fn create_manual_mistake(
         snap_q.explanation.clone()
     };
 
+    let tf_correct_map = if snap_q.question_type == QuestionType::TrueFalseGroup
+        && !snap_q.true_false_items.is_empty()
+    {
+        Some(
+            snap_q
+                .true_false_items
+                .iter()
+                .map(|it| (it.id.clone(), it.is_true))
+                .collect(),
+        )
+    } else {
+        None
+    };
+    let tf_comparisons = if snap_q.question_type == QuestionType::TrueFalseGroup {
+        crate::models::build_tf_comparisons(
+            &snap_q.true_false_items,
+            req.student_tf_answers.as_ref(),
+            &[],
+        )
+    } else {
+        Vec::new()
+    };
+
     let entry = MistakeNotebookEntry {
         id: entry_id,
         user_id: auth.user.id.clone(),
@@ -3306,6 +3389,13 @@ pub async fn create_manual_mistake(
         explanation_snapshot: explanation_snap,
         question_snapshot: snap_q,
         last_user_answer_summary: req.user_wrong_answer_display.trim().to_string(),
+        student_selected_index: req.student_selected_index,
+        student_tf_answers: req.student_tf_answers,
+        tf_correct_map,
+        tf_sub_item_order: Vec::new(),
+        tf_comparisons,
+        student_short_answer: req.student_short_answer,
+        student_essay_text: req.student_essay_text,
         last_score_centi: 0,
         max_score_centi: 0,
         wrong_count,
@@ -3315,6 +3405,12 @@ pub async fn create_manual_mistake(
         sm2_ease_factor: 2.5,
         sm2_interval_days: 0,
         sm2_repetitions: 0,
+        fsrs_stability: None,
+        fsrs_difficulty: None,
+        fsrs_state: Some("new".to_string()),
+        fsrs_reps: 0,
+        fsrs_lapses: 0,
+        fsrs_last_review_ms: None,
         mastered: false,
         is_public: false,
         updated_at: now_str,
@@ -3478,6 +3574,16 @@ pub async fn get_public_mistake_deck_by_slug(
     }))
 }
 
+// Keep unused imports suppressed cleanly for future use
+#[allow(dead_code)]
+fn _keep_types_used(
+    _a: Option<CognitiveLevel>,
+    _b: Option<ExamSection>,
+    _c: Option<RubricCriterion>,
+    _d: Option<TrueFalseSubItem>,
+    _e: Option<ReviewPolicy>,
+) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3509,13 +3615,3 @@ mod tests {
         assert!(ef_fail >= 1.3);
     }
 }
-
-// Keep unused imports suppressed cleanly for future use
-#[allow(dead_code)]
-fn _keep_types_used(
-    _a: Option<CognitiveLevel>,
-    _b: Option<ExamSection>,
-    _c: Option<RubricCriterion>,
-    _d: Option<TrueFalseSubItem>,
-    _e: Option<ReviewPolicy>,
-) {}

@@ -128,7 +128,7 @@ describe('Interactive Handbook Data & Vietnamese Fuzzy Search', () => {
       expectedChapterId: string;
     }> = [
       {
-        query: 'a50',
+        query: 'phong thi',
         expectedTopicId: 'phong-thi-chuan-a50',
         expectedChapterId: 'man-hinh-tinh-nang',
       },
@@ -153,7 +153,7 @@ describe('Interactive Handbook Data & Vietnamese Fuzzy Search', () => {
         expectedChapterId: 'ai-va-toi-uu',
       },
       {
-        query: '20 giao dien',
+        query: 'giao dien',
         expectedTopicId: '20-giao-dien-4-co-chu',
         expectedChapterId: 'phim-tat-offline-faq',
       },

@@ -825,7 +825,7 @@ pub fn mask_api_key(key: &str) -> String {
     let prefix_len = ((len as f64 * 0.12).floor() as usize).clamp(2, 4);
     let suffix_len = ((len as f64 * 0.08).floor() as usize).clamp(2, 4);
     if prefix_len + suffix_len >= len {
-        return format!("{}***", &chars[..2].iter().collect::<String>());
+        return format!("{}***", chars[..2].iter().collect::<String>());
     }
     let masked_count = len - prefix_len - suffix_len;
     let prefix: String = chars[..prefix_len].iter().collect();

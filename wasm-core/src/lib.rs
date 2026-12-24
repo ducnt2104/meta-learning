@@ -1,7 +1,11 @@
 pub mod analytics;
 pub mod codec;
+pub mod fsrs;
+pub mod index_search;
 pub mod parser;
+pub mod scoring;
 pub mod search;
+pub mod sim;
 
 use serde_json::json;
 use wasm_bindgen::prelude::*;
@@ -165,6 +169,158 @@ pub fn score_library_match(query: &str, candidate_json: &str) -> String {
     }
 }
 
+// ============================================================================
+// MetaLearn AI v3.0 Exports — Exact Section Scoring, Stateful Search Index, FSRS-5
+// ============================================================================
+
+#[wasm_bindgen]
+pub fn validate_exam_scoring(config_json: &str) -> String {
+    match scoring::validate_exam_scoring_impl(config_json) {
+        Ok(res) => to_json_string(&res),
+        Err(err) => json!({
+            "error": err,
+            "valid": false,
+            "errors": [{ "code": "INVALID_INPUT", "message": err }],
+            "warnings": [],
+            "total_questions": 0,
+            "total_max_milli": 0,
+            "total_max_points": 0.0,
+            "total_max_display": "0",
+            "tf_tiers_milli": [0, 100, 250, 500, 1000],
+            "sections": [],
+            "per_question_points_milli": {}
+        })
+        .to_string(),
+    }
+}
+
+#[wasm_bindgen]
+pub fn score_exam_sections(snapshot_json: &str, answers_json: &str) -> String {
+    match scoring::score_exam_sections_impl(snapshot_json, answers_json) {
+        Ok(res) => to_json_string(&res),
+        Err(err) => json!({
+            "error": err,
+            "total_awarded_milli": 0,
+            "total_max_milli": 0,
+            "total_awarded_points": 0.0,
+            "total_max_points": 0.0,
+            "total_awarded_display": "0",
+            "total_max_display": "0",
+            "score_10": 0.0,
+            "correct_count": 0,
+            "total_questions": 0,
+            "has_pending_essay": false,
+            "sections": [],
+            "details": []
+        })
+        .to_string(),
+    }
+}
+
+#[wasm_bindgen]
+pub fn search_index_build(namespace: &str, docs_json: &str) -> String {
+    match index_search::search_index_build_impl(namespace, docs_json) {
+        Ok(res) => to_json_string(&res),
+        Err(err) => json!({
+            "error": err,
+            "namespace": namespace,
+            "count": 0,
+            "vocab_size": 0,
+            "build_us": 0
+        })
+        .to_string(),
+    }
+}
+
+#[wasm_bindgen]
+pub fn search_index_query(
+    namespace: &str,
+    query: &str,
+    filters_json: &str,
+    limit: usize,
+) -> String {
+    match index_search::search_index_query_impl(namespace, query, filters_json, limit) {
+        Ok(res) => to_json_string(&res),
+        Err(err) => json!({
+            "error": err,
+            "namespace": namespace,
+            "results": [],
+            "total": 0,
+            "indexed_count": 0,
+            "elapsed_us": 0
+        })
+        .to_string(),
+    }
+}
+
+#[wasm_bindgen]
+pub fn search_index_clear(namespace: &str) -> String {
+    let res = index_search::search_index_clear_impl(namespace);
+    to_json_string(&res)
+}
+
+#[wasm_bindgen]
+pub fn fsrs_schedule(card_json: &str, rating: u8, now_ms: f64, params_json: &str) -> String {
+    match fsrs::fsrs_schedule_impl(card_json, rating, now_ms, params_json) {
+        Ok(res) => to_json_string(&res),
+        Err(err) => json!({
+            "error": err,
+            "id": "",
+            "rating": rating,
+            "state": "new",
+            "stability": 0.0,
+            "difficulty": 5.0,
+            "retrievability": 0.0,
+            "elapsed_days": 0.0,
+            "interval_days": 0.0,
+            "scheduled_days": 0,
+            "reps": 0,
+            "lapses": 0,
+            "last_review_ms": now_ms,
+            "next_review_ms": now_ms,
+            "previews": []
+        })
+        .to_string(),
+    }
+}
+
+#[wasm_bindgen]
+pub fn fsrs_batch_prioritize(cards_json: &str, now_ms: f64, limit: usize) -> String {
+    match fsrs::fsrs_batch_prioritize_impl(cards_json, now_ms, limit) {
+        Ok(res) => to_json_string(&res),
+        Err(err) => json!({
+            "error": err,
+            "items": [],
+            "due_count": 0,
+            "new_count": 0,
+            "total_count": 0,
+            "average_retrievability": 1.0
+        })
+        .to_string(),
+    }
+}
+
+// ============================================================================
+// MetaLearn AI v3.0 Exports — 19 High-FPS 2D/3D Parametric Simulation Kernels
+// ============================================================================
+
+#[wasm_bindgen]
+pub fn sim_compute(engine_id: &str, params_json: &str) -> String {
+    match sim::sim_compute_impl(engine_id, params_json) {
+        Ok(val) => to_json_string(&val),
+        Err(err) => json!({
+            "error": err,
+            "engine_id": engine_id
+        })
+        .to_string(),
+    }
+}
+
+#[wasm_bindgen]
+pub fn sim_eval_f32(engine_id: &str, params_json: &str) -> Vec<f32> {
+    sim::sim_eval_f32_impl(engine_id, params_json)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,5 +421,68 @@ mod tests {
             serde_json::from_str(&score_library_match("test", "{bad")).unwrap();
         assert!(bad_match.get("error").is_some());
         assert_eq!(bad_match["tier"], "low");
+
+        // v3.0 entry points: section scoring, stateful search index, FSRS-5
+        let val_res: serde_json::Value = serde_json::from_str(&validate_exam_scoring(
+            r#"{"mode":"per_section_total","section_counts":{"PART_I":12,"PART_II":4,"PART_III":6},"section_totals_milli":{"PART_I":3000,"PART_II":4000,"PART_III":3000}}"#,
+        ))
+        .unwrap();
+        assert_eq!(val_res["valid"], true);
+        assert_eq!(val_res["total_max_milli"], 10000);
+
+        let bad_val: serde_json::Value =
+            serde_json::from_str(&validate_exam_scoring("{bad")).unwrap();
+        assert!(bad_val.get("error").is_some());
+        assert_eq!(bad_val["valid"], false);
+
+        let sec_score: serde_json::Value = serde_json::from_str(&score_exam_sections(
+            r#"{"questions":[{"id":"q1","section":"PART_I","question_type":"MCQ_SINGLE","points_milli":500,"correct_index":1}]}"#,
+            r#"{"q1":1}"#,
+        ))
+        .unwrap();
+        assert_eq!(sec_score["total_awarded_milli"], 500);
+        assert_eq!(sec_score["score_10"], 10.0);
+
+        let built: serde_json::Value = serde_json::from_str(&search_index_build(
+            "smoke_ns",
+            r#"[{"id":"d1","title":"Định luật bảo toàn năng lượng","subject":"Vật lí","grade":10}]"#,
+        ))
+        .unwrap();
+        assert_eq!(built["count"], 1);
+        let queried: serde_json::Value =
+            serde_json::from_str(&search_index_query("smoke_ns", "bao toan nang luong", "{}", 5))
+                .unwrap();
+        assert_eq!(queried["total"], 1);
+        assert_eq!(queried["results"][0]["id"], "d1");
+        let cleared: serde_json::Value =
+            serde_json::from_str(&search_index_clear("smoke_ns")).unwrap();
+        assert_eq!(cleared["removed"], true);
+
+        let fsrs_res: serde_json::Value =
+            serde_json::from_str(&fsrs_schedule(r#"{"id":"c1"}"#, 3, 1_700_000_000_000.0, "{}"))
+                .unwrap();
+        assert_eq!(fsrs_res["state"], "review");
+        assert_eq!(fsrs_res["previews"].as_array().unwrap().len(), 4);
+
+        let prio_res: serde_json::Value = serde_json::from_str(&fsrs_batch_prioritize(
+            r#"[{"id":"c1","state":"new"}]"#,
+            1_700_000_000_000.0,
+            10,
+        ))
+        .unwrap();
+        assert_eq!(prio_res["due_count"], 1);
+
+        // v3.0 19-kernel simulation entrypoints
+        let sim_res: serde_json::Value = serde_json::from_str(&sim_compute(
+            "phys_mechanics_rk4",
+            r#"{"mode":"projectile","v0":20,"angle_deg":45,"g":10}"#,
+        ))
+        .unwrap();
+        assert!(sim_res["range_m"].as_f64().unwrap() > 39.0);
+        let f32_buf = sim_eval_f32("math_fn_2d_3d", r#"{"mode":"2d","expr":"sin(x)","samples":64}"#);
+        assert_eq!(f32_buf.len(), 128);
+        let bad_sim: serde_json::Value =
+            serde_json::from_str(&sim_compute("nonexistent", "{}")).unwrap();
+        assert!(bad_sim.get("error").is_some());
     }
 }

@@ -246,7 +246,7 @@ export function ImportPreviewModal({
                   className="input py-1.5 font-mono text-xs"
                   value={metadata.custom_slug || ''}
                   onChange={(e) => setMetadata((m) => ({ ...m, custom_slug: e.target.value }))}
-                  placeholder="Để trống để sinh mã tự động 8–12 ký tự"
+                  placeholder="Để trống để sinh mã tự động"
                 />
               </div>
               <div className="sm:col-span-2">
@@ -386,7 +386,7 @@ export function ImportPreviewModal({
                 {qt === 'SHORT_ANSWER' && (
                   <div className="space-y-1 text-xs">
                     <div className="flex items-center gap-2">
-                      <span className="text-ink-muted">Đáp án chuẩn A50 (cách bằng `;`):</span>
+                      <span className="text-ink-muted">Đáp án ngắn (cách bằng `;`):</span>
                       <input
                         className={`input flex-1 py-1 font-mono text-xs ${
                           shortInvalid ? 'border-amber-500' : ''
@@ -406,7 +406,7 @@ export function ImportPreviewModal({
                     </div>
                     {shortInvalid && (
                       <p className="text-[11px] text-amber-600 dark:text-amber-400">
-                        Lưu ý: Phiếu A50 chuẩn Bộ GD&ĐT chỉ nhận tối đa 4 ký tự (0–9, `-` ở đầu, tối đa 1 dấu `,`).
+                        Lưu ý: Đáp án trả lời ngắn chỉ nhận tối đa 4 ký tự (0–9, `-` ở đầu, tối đa 1 dấu `,`).
                       </p>
                     )}
                   </div>

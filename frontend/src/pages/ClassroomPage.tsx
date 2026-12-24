@@ -45,6 +45,7 @@ import {
   api,
   checkClassCode,
   deleteLesson,
+  getExamsSummary,
   importClassStudentsFile,
   listLessons,
   searchStudentsForClass,
@@ -421,9 +422,8 @@ export function ClassroomPage() {
       });
 
     if (mgr) {
-      api
-        .get<Exam[]>('/api/exams')
-        .then((exs) => setMyExams(Array.isArray(exs) ? exs : []))
+      getExamsSummary({ limit: 50, include_questions: false })
+        .then((res) => setMyExams(res.items))
         .catch(() => {});
     }
   }, []);

@@ -387,11 +387,11 @@ mod tests {
     #[test]
     fn competition_ranking_1_2_2_4_and_tie_breakers() {
         let subs = vec![
-            make_sub("s1", Some("u1"), "An", "12A1", 950, 120_100, 1000_200),
-            make_sub("s2", Some("u2"), "Bình", "12A1", 900, 150_100, 2000_100),
-            make_sub("s3", Some("u3"), "Chi", "12A2", 900, 150_900, 2000_800),
-            make_sub("s4", Some("u4"), "Dũng", "12A2", 900, 151_000, 2000_100),
-            make_sub("s5", Some("u5"), "Em", "12A1", 900, 151_000, 2002_000),
+            make_sub("s1", Some("u1"), "An", "12A1", 950, 120_100, 1_000_200),
+            make_sub("s2", Some("u2"), "Bình", "12A1", 900, 150_100, 2_000_100),
+            make_sub("s3", Some("u3"), "Chi", "12A2", 900, 150_900, 2_000_800),
+            make_sub("s4", Some("u4"), "Dũng", "12A2", 900, 151_000, 2_000_100),
+            make_sub("s5", Some("u5"), "Em", "12A1", 900, 151_000, 2_002_000),
         ];
 
         let lb = build_azota_leaderboard(&subs, LeaderboardMode::BestAttempt, None, None, Some("u3"));
@@ -416,9 +416,9 @@ mod tests {
     #[test]
     fn leaderboard_modes_best_first_latest() {
         let subs = vec![
-            make_sub("a1", Some("u1"), "An", "12A1", 700, 300_000, 1000_000),
-            make_sub("a2", Some("u1"), "An", "12A1", 950, 280_000, 2000_000),
-            make_sub("a3", Some("u1"), "An", "12A1", 800, 250_000, 3000_000),
+            make_sub("a1", Some("u1"), "An", "12A1", 700, 300_000, 1_000_000),
+            make_sub("a2", Some("u1"), "An", "12A1", 950, 280_000, 2_000_000),
+            make_sub("a3", Some("u1"), "An", "12A1", 800, 250_000, 3_000_000),
         ];
 
         let best = build_azota_leaderboard(&subs, LeaderboardMode::BestAttempt, None, None, None);
@@ -441,13 +441,13 @@ mod tests {
         // Both An and Bình have highest = 9.0, so priority #2 decides when highest is #1!
         let subs = vec![
             // An: first=6.0, highest=9.0 (200s, t=2000s), latest=8.0
-            make_sub("a1", Some("u1"), "An", "12A1", 600, 300_000, 1000_000),
-            make_sub("a2", Some("u1"), "An", "12A1", 900, 200_000, 2000_000),
-            make_sub("a3", Some("u1"), "An", "12A1", 800, 210_000, 3000_000),
+            make_sub("a1", Some("u1"), "An", "12A1", 600, 300_000, 1_000_000),
+            make_sub("a2", Some("u1"), "An", "12A1", 900, 200_000, 2_000_000),
+            make_sub("a3", Some("u1"), "An", "12A1", 800, 210_000, 3_000_000),
             // Bình: first=7.5, highest=9.0 (260s, t=1500s), latest=7.0
-            make_sub("b1", Some("u2"), "Bình", "12A1", 750, 290_000, 1100_000),
-            make_sub("b2", Some("u2"), "Bình", "12A1", 900, 260_000, 1500_000),
-            make_sub("b3", Some("u2"), "Bình", "12A1", 700, 270_000, 2900_000),
+            make_sub("b1", Some("u2"), "Bình", "12A1", 750, 290_000, 1_100_000),
+            make_sub("b2", Some("u2"), "Bình", "12A1", 900, 260_000, 1_500_000),
+            make_sub("b3", Some("u2"), "Bình", "12A1", 700, 270_000, 2_900_000),
         ];
 
         // highest -> first -> latest: both highest=9.0, Bình first=7.5 > An first=6.0 => Bình #1
@@ -480,8 +480,8 @@ mod tests {
 
         // All 3 metrics tied: test DurationAsc vs SubmittedAsc
         let tied = vec![
-            make_sub("x1", Some("ux"), "Xuân", "12A1", 850, 100_000, 5000_000), // faster, later submit
-            make_sub("y1", Some("uy"), "Yến", "12A1", 850, 200_000, 1000_000),  // slower, earlier submit
+            make_sub("x1", Some("ux"), "Xuân", "12A1", 850, 100_000, 5_000_000), // faster, later submit
+            make_sub("y1", Some("uy"), "Yến", "12A1", 850, 200_000, 1_000_000),  // slower, earlier submit
         ];
         let dur_lb = build_azota_leaderboard_v2(&tied, &cfg_hf, None, None, None);
         assert_eq!(dur_lb.entries[0].name, "Xuân");
@@ -497,8 +497,8 @@ mod tests {
     #[test]
     fn guest_grouping_uses_name_and_class_and_legacy_fallback_maps_priority() {
         let subs = vec![
-            make_sub("g1", None, "Nguyễn Văn A", "10A1", 500, 120_000, 1000_000),
-            make_sub("g2", None, "nguyễn văn a", "10a1", 800, 110_000, 2000_000),
+            make_sub("g1", None, "Nguyễn Văn A", "10A1", 500, 120_000, 1_000_000),
+            make_sub("g2", None, "nguyễn văn a", "10a1", 800, 110_000, 2_000_000),
         ];
         let cfg = LeaderboardConfig::from_legacy(LeaderboardMode::FirstAttempt, true);
         assert_eq!(

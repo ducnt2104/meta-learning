@@ -91,7 +91,7 @@ fn extract_keywords(val: &Option<Value>) -> Vec<String> {
             .filter(|s| !s.is_empty())
             .collect(),
         Value::String(s) => s
-            .split(|c: char| matches!(c, ',' | ';' | '|'))
+            .split([',', ';', '|'])
             .map(fold_norm)
             .filter(|k| !k.is_empty())
             .collect(),
@@ -219,7 +219,7 @@ fn push_unique_field(fields: &mut Vec<String>, name: &str) {
 fn token_matches_text(tok: &str, text: &str, words: &[&str]) -> bool {
     if tok.chars().count() <= 2 {
         // Avoid noisy mid-word hits for short Vietnamese words like "om", "ph", "la"
-        words.iter().any(|w| *w == tok)
+        words.contains(&tok)
     } else {
         text.contains(tok)
     }
@@ -696,7 +696,7 @@ pub fn fuzzy_search_library_impl(
 
         // Require meaningful multi-token coverage (unless direct phrase or dense title subsequence hit)
         if !has_phrase_hit && !has_subseq_hit && q_tokens.len() >= 2 {
-            let min_required = (q_tokens.len() + 1) / 2;
+            let min_required = q_tokens.len().div_ceil(2);
             if matched_token_count < min_required {
                 continue;
             }

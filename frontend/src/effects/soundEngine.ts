@@ -456,3 +456,110 @@ export function previewSoundPack(packId: string, volume = 0.9): void {
     masterMuted = prevMuted;
   }
 }
+
+export type SfxEventName =
+  | SoundEventType
+  | 'correct'
+  | 'wrong'
+  | 'quest'
+  | 'gift'
+  | 'levelup';
+
+function synthQuest(ctx: AudioContext, cfg: SoundPackConfig, vol: number, now: number): void {
+  const notes = [1, 1.25, 1.5, 1.875, 2];
+  notes.forEach((ratio, idx) => {
+    const t = now + idx * 0.055;
+    triggerTone(ctx, {
+      freq: cfg.baseFreq * ratio,
+      wave: cfg.wave,
+      startTime: t,
+      attackSec: 0.004,
+      decaySec: 0.24,
+      gain: vol * 0.24,
+      filterFreq: Math.max(3600, cfg.filterFreq * 1.25),
+      filterQ: cfg.filterQ,
+    });
+  });
+}
+
+function synthGift(ctx: AudioContext, cfg: SoundPackConfig, vol: number, now: number): void {
+  const shimmer = [1.5, 1.875, 2, 2.5];
+  shimmer.forEach((ratio, idx) => {
+    const t = now + idx * 0.068;
+    triggerTone(ctx, {
+      freq: cfg.baseFreq * ratio,
+      endFreq: cfg.baseFreq * ratio * 1.015,
+      wave: 'sine',
+      startTime: t,
+      attackSec: 0.003,
+      decaySec: 0.3,
+      gain: vol * 0.25,
+      filterFreq: 7200,
+      filterQ: 2.0,
+    });
+  });
+  triggerNoiseBurst(ctx, now + 0.06, 0.12, vol * 0.12, 4200, 2.2);
+}
+
+function synthLevelUp(ctx: AudioContext, cfg: SoundPackConfig, vol: number, now: number): void {
+  const fanfare = [1, 1.25, 1.5, 2, 2.5, 3];
+  fanfare.forEach((ratio, idx) => {
+    const t = now + idx * 0.062;
+    const isPeak = idx === fanfare.length - 1;
+    triggerTone(ctx, {
+      freq: cfg.baseFreq * ratio,
+      wave: isPeak ? 'sine' : cfg.wave,
+      startTime: t,
+      attackSec: 0.004,
+      decaySec: isPeak ? 0.52 : 0.22,
+      gain: vol * (isPeak ? 0.3 : 0.22),
+      filterFreq: Math.max(4800, cfg.filterFreq * 1.45),
+      filterQ: cfg.filterQ,
+    });
+  });
+}
+
+/**
+ * Zero-latency semantic SFX trigger mapped to the active or specified sound pack.
+ */
+export function playSfx(
+  event: SfxEventName,
+  opts?: { packId?: string; volume?: number },
+): void {
+  if (masterMuted) return;
+  const vol = Math.max(
+    0,
+    Math.min(1, (opts?.volume !== undefined ? opts.volume : 1) * masterVolume),
+  );
+  if (vol <= 0.002) return;
+
+  if (event === 'click' || event === 'success' || event === 'error' || event === 'unlock' || event === 'complete' || event === 'coin') {
+    playSound(event, opts?.packId, opts?.volume);
+    return;
+  }
+  if (event === 'correct') {
+    playSound('success', opts?.packId, opts?.volume);
+    return;
+  }
+  if (event === 'wrong') {
+    playSound('error', opts?.packId, opts?.volume);
+    return;
+  }
+
+  const ctx = getOrCreateContext();
+  if (!ctx) return;
+
+  try {
+    const cfg = resolveRecipe(opts?.packId);
+    const now = ctx.currentTime + 0.004;
+    if (event === 'quest') {
+      synthQuest(ctx, cfg, vol, now);
+    } else if (event === 'gift') {
+      synthGift(ctx, cfg, vol, now);
+    } else if (event === 'levelup') {
+      synthLevelUp(ctx, cfg, vol, now);
+    }
+  } catch {
+    // Web Audio unavailable in headless / restricted environments
+  }
+}

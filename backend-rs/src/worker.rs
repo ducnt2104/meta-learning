@@ -5,9 +5,9 @@ use crate::gemini::GeminiPool;
 use crate::labs::sanitize_virtual_lab_html;
 use crate::matching::{extract_keywords, normalize_vn};
 use crate::models::{
-    now_iso, AttemptSnapshot, AuditEvent, ExamMedia, GradingStatus, MindmapNode,
-    MistakeNotebookEntry, Question, QuestionSnapshot, QuestionType, SharedLabItem, Submission,
-    SubmissionDetail,
+    build_tf_comparisons, now_iso, AttemptSnapshot, AuditEvent, ExamMedia, GradingStatus,
+    MindmapNode, MistakeNotebookEntry, Question, QuestionSnapshot, QuestionType, SharedLabItem,
+    Submission, SubmissionDetail,
 };
 use crate::scoring::{centi_to_points, recompute_submission_totals};
 use mongodb::bson::doc;
@@ -57,7 +57,7 @@ pub enum BgJob {
         message: String,
         actor: Option<String>,
     },
-    ArchiveLibraryAsset(ArchiveAssetPayload),
+    ArchiveLibraryAsset(Box<ArchiveAssetPayload>),
     GradeEssay {
         submission_id: String,
         attempt_id: String,
@@ -668,6 +668,33 @@ pub fn build_mistake_entry(
         detail.explanation.clone()
     };
 
+    let tf_items_source = if !q_snap.true_false_items.is_empty() {
+        &q_snap.true_false_items
+    } else {
+        &detail.true_false_items
+    };
+    let tf_correct_map = if q_snap.question_type == QuestionType::TrueFalseGroup {
+        detail.tf_correct_map.clone().or_else(|| {
+            Some(
+                tf_items_source
+                    .iter()
+                    .map(|it| (it.id.clone(), it.is_true))
+                    .collect(),
+            )
+        })
+    } else {
+        None
+    };
+    let tf_comparisons = if q_snap.question_type == QuestionType::TrueFalseGroup {
+        build_tf_comparisons(
+            tf_items_source,
+            detail.tf_answers.as_ref(),
+            &q_snap.sub_item_order,
+        )
+    } else {
+        Vec::new()
+    };
+
     MistakeNotebookEntry {
         id: existing
             .map(|e| e.id.clone())
@@ -690,6 +717,13 @@ pub fn build_mistake_entry(
         user_wrong_answer_display: user_wrong_display.clone(),
         explanation_snapshot,
         last_user_answer_summary: user_wrong_display,
+        student_selected_index: detail.selected_index,
+        student_tf_answers: detail.tf_answers.clone(),
+        tf_correct_map,
+        tf_sub_item_order: q_snap.sub_item_order.clone(),
+        tf_comparisons,
+        student_short_answer: detail.short_answer.clone(),
+        student_essay_text: detail.essay_text.clone(),
         last_score_centi: detail.awarded_points_centi,
         max_score_centi: detail.max_points_centi,
         wrong_count: next_wrong,
@@ -701,6 +735,12 @@ pub fn build_mistake_entry(
             .unwrap_or(2.5),
         sm2_interval_days: 1,
         sm2_repetitions: 0,
+        fsrs_stability: existing.and_then(|e| e.fsrs_stability),
+        fsrs_difficulty: existing.and_then(|e| e.fsrs_difficulty),
+        fsrs_state: existing.and_then(|e| e.fsrs_state.clone()),
+        fsrs_reps: existing.map(|e| e.fsrs_reps).unwrap_or(0),
+        fsrs_lapses: existing.map(|e| e.fsrs_lapses.saturating_add(1)).unwrap_or(1),
+        fsrs_last_review_ms: existing.and_then(|e| e.fsrs_last_review_ms),
         mastered: false,
         is_public: existing.map(|e| e.is_public).unwrap_or(false),
         updated_at: now_str.to_string(),
@@ -786,11 +826,30 @@ pub fn format_user_answer_summary(detail: &SubmissionDetail) -> String {
                 }
             })
             .unwrap_or_else(|| "Bỏ trống".to_string()),
-        QuestionType::TrueFalseGroup => format!(
-            "Đúng {}/{} ý",
-            detail.tf_correct_count.unwrap_or(0),
-            detail.true_false_items.len()
-        ),
+        QuestionType::TrueFalseGroup => {
+            if detail.true_false_items.is_empty() {
+                return format!("Đúng {}/0 ý", detail.tf_correct_count.unwrap_or(0));
+            }
+            detail
+                .true_false_items
+                .iter()
+                .enumerate()
+                .map(|(idx, it)| {
+                    let lbl = if idx < 26 {
+                        ((b'a' + idx as u8) as char).to_string()
+                    } else {
+                        format!("{}", idx + 1)
+                    };
+                    let choice = match detail.tf_answers.as_ref().and_then(|m| m.get(&it.id).copied()) {
+                        Some(true) => "Đúng",
+                        Some(false) => "Sai",
+                        None => "Bỏ trống",
+                    };
+                    format!("{lbl}) {choice}")
+                })
+                .collect::<Vec<_>>()
+                .join(" | ")
+        }
         QuestionType::ShortAnswer => detail
             .short_answer
             .clone()
@@ -1112,6 +1171,158 @@ mod tests {
         assert_eq!(updated.correct_answer_display, "B. Đáp án B");
         assert_eq!(updated.question_image_url.as_deref(), Some("/api/media/img-1"));
         assert_eq!(updated.explanation_snapshot, "Lời giải chi tiết");
+    }
+
+    #[test]
+    fn mistake_part_ii_true_false_stores_full_per_statement_comparisons_and_hydrates_legacy() {
+        use crate::models::{hydrate_mistake_entry, TrueFalseSubItem};
+        use std::collections::HashMap;
+
+        let tf_items = vec![
+            TrueFalseSubItem { id: "a".into(), content: "Hàm số đồng biến trên R".into(), is_true: true },
+            TrueFalseSubItem { id: "b".into(), content: "Đồ thị cắt trục tung tại (0; 2)".into(), is_true: false },
+            TrueFalseSubItem { id: "c".into(), content: "f'(0) = 1".into(), is_true: true },
+            TrueFalseSubItem { id: "d".into(), content: "Giá trị lớn nhất trên [0;1] là 5".into(), is_true: false },
+        ];
+        let mut student_tf = HashMap::new();
+        student_tf.insert("a".to_string(), true);
+        student_tf.insert("b".to_string(), true); // wrong
+        student_tf.insert("c".to_string(), false); // wrong
+        // "d" left unanswered (None)
+
+        let mut tf_correct_map = HashMap::new();
+        for it in &tf_items {
+            tf_correct_map.insert(it.id.clone(), it.is_true);
+        }
+
+        let detail = SubmissionDetail {
+            question_id: "q-tf-1".into(),
+            selected_index: None,
+            correct_index: 0,
+            is_correct: false,
+            explanation: "Giải thích 4 mệnh đề".into(),
+            content: "Cho hàm số y = x^3 + x + 1".into(),
+            options: vec![],
+            question_type: QuestionType::TrueFalseGroup,
+            section: ExamSection::PartIi,
+            cognitive_level: CognitiveLevel::Understand,
+            topic_tag: "Hàm số".into(),
+            awarded_points_centi: 10,
+            max_points_centi: 100,
+            tf_answers: Some(student_tf.clone()),
+            tf_correct_map: Some(tf_correct_map),
+            tf_correct_count: Some(1),
+            true_false_items: tf_items.clone(),
+            short_answer: None,
+            accepted_answers: vec![],
+            essay_text: None,
+            essay_media_ids: vec![],
+            sample_answer: None,
+            essay_grading: None,
+            image_url: None,
+            mermaid_diagram: None,
+            interactive_graph: None,
+        };
+        let q_snap = QuestionSnapshot {
+            id: "q-tf-1".into(),
+            section: ExamSection::PartIi,
+            question_type: QuestionType::TrueFalseGroup,
+            content: "Cho hàm số y = x^3 + x + 1".into(),
+            options: vec![],
+            option_order: vec![],
+            correct_index: 0,
+            pinned_option_indices: vec![],
+            true_false_items: tf_items.clone(),
+            sub_item_order: vec![0, 1, 2, 3],
+            accepted_answers: vec![],
+            numeric_tolerance: None,
+            unit: None,
+            sample_answer: None,
+            rubric_criteria: vec![],
+            rounding_step_centi: None,
+            allow_essay_images: false,
+            points_centi: 100,
+            scoring_rule: ScoringRule::default(),
+            explanation: "Giải thích 4 mệnh đề".into(),
+            hint: String::new(),
+            topic_tag: "Hàm số".into(),
+            chapter: "Chương 1".into(),
+            cognitive_level: CognitiveLevel::Understand,
+            difficulty: "medium".into(),
+            image_url: None,
+            mermaid_diagram: None,
+            interactive_graph: None,
+        };
+        let sub = Submission {
+            id: "sub-tf".into(),
+            exam_id: "exam-tf".into(),
+            attempt_id: Some("att-tf".into()),
+            exam_title: "Đề thi thử Toán".into(),
+            subject: "Toán học".into(),
+            share_code: "TOAN1234".into(),
+            student_id: Some("u1".into()),
+            guest_session_id: None,
+            student_name: "HS B".into(),
+            class_name: "12A1".into(),
+            answers: vec![],
+            question_timings: vec![],
+            score: 0.1,
+            correct_count: 0,
+            total_questions: 1,
+            time_spent_seconds: 30,
+            tab_switch_count: 0,
+            is_late: false,
+            client_id: None,
+            submitted_at: now_iso(),
+            schema_version: 2,
+            total_score_centi: Some(10),
+            max_score_centi: Some(100),
+            duration_ms: 30_000,
+            submitted_at_ms: 1_000_000,
+            status: GradingStatus::Graded,
+            graded_by: crate::models::GradedBy::Auto,
+            exam_mode: crate::models::ExamMode::Exam,
+            sub_exam_code: None,
+            snapshot_id: None,
+            question_ids: vec!["q-tf-1".into()],
+            total_score_snapshot: Some(1.0),
+            section_scores: vec![],
+            question_results: vec![],
+            cheat_logs: vec![],
+        };
+
+        let entry = build_mistake_entry("u1", &sub, &detail, &q_snap, None, 1_000_000, "2026-12-24T00:00:00Z");
+        assert_eq!(entry.tf_comparisons.len(), 4);
+        assert_eq!(entry.tf_comparisons[0].label, "a");
+        assert_eq!(entry.tf_comparisons[0].content, "Hàm số đồng biến trên R");
+        assert_eq!(entry.tf_comparisons[0].student_choice, Some(true));
+        assert!(entry.tf_comparisons[0].correct_is_true);
+        assert!(entry.tf_comparisons[0].is_correct);
+
+        assert_eq!(entry.tf_comparisons[1].label, "b");
+        assert_eq!(entry.tf_comparisons[1].student_choice, Some(true));
+        assert!(!entry.tf_comparisons[1].correct_is_true);
+        assert!(!entry.tf_comparisons[1].is_correct);
+
+        assert_eq!(entry.tf_comparisons[3].label, "d");
+        assert_eq!(entry.tf_comparisons[3].student_choice, None);
+        assert!(!entry.tf_comparisons[3].is_correct);
+        assert_eq!(entry.student_tf_answers, Some(student_tf));
+        assert_eq!(
+            entry.user_wrong_answer_display,
+            "a) Đúng | b) Đúng | c) Sai | d) Bỏ trống"
+        );
+
+        // Legacy entry without tf_comparisons hydrates gracefully on read
+        let mut legacy = entry.clone();
+        legacy.tf_comparisons.clear();
+        legacy.tf_correct_map = None;
+        legacy.student_tf_answers = None;
+        let hydrated = hydrate_mistake_entry(legacy);
+        assert_eq!(hydrated.tf_comparisons.len(), 4);
+        assert_eq!(hydrated.tf_comparisons[0].content, "Hàm số đồng biến trên R");
+        assert_eq!(hydrated.tf_comparisons[0].student_choice, None);
+        assert!(hydrated.tf_comparisons[0].correct_is_true);
     }
 
     #[test]

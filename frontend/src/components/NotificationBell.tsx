@@ -1,145 +1,301 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { Bell, CheckCheck, ExternalLink } from 'lucide-react';
-import { useNavigate } from 'react-router-dom';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { Bell, CheckCheck, ExternalLink, Inbox, RefreshCw, X } from 'lucide-react';
+import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '@/contexts/AuthContext';
-import { api } from '@/lib/api';
+import { useNotifications, type NotificationItem } from '@/contexts/NotificationContext';
 
-interface NotificationItem {
-  id: string;
-  kind: string;
-  title: string;
-  body: string;
-  link?: string | null;
-  is_read: boolean;
-  created_at: string;
+const VIEWPORT_PADDING = 12;
+const DESKTOP_BREAKPOINT = 768;
+const POPOVER_MAX_WIDTH = 360;
+const POPOVER_MAX_HEIGHT = 440;
+
+interface PopoverCoords {
+  top: number;
+  left: number;
+  width: number;
+  maxHeight: number;
 }
 
 export function NotificationBell() {
   const { isAuthenticated } = useAuth();
+  const {
+    items,
+    unreadCount,
+    unreadMailCount,
+    unclaimedMailCount,
+    loading,
+    refresh,
+    markRead,
+    markAllRead,
+  } = useNotifications();
   const navigate = useNavigate();
+  const totalUnreadBadge = unreadCount + unclaimedMailCount;
+
   const [open, setOpen] = useState(false);
-  const [items, setItems] = useState<NotificationItem[]>([]);
-  const [unread, setUnread] = useState(0);
-  const panelRef = useRef<HTMLDivElement | null>(null);
+  const [isMobile, setIsMobile] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth < DESKTOP_BREAKPOINT : false
+  );
+  const [coords, setCoords] = useState<PopoverCoords>({
+    top: 64,
+    left: VIEWPORT_PADDING,
+    width: 340,
+    maxHeight: POPOVER_MAX_HEIGHT,
+  });
 
-  const loadNotifications = useCallback(async () => {
-    if (!isAuthenticated) return;
-    if (typeof document !== 'undefined' && document.hidden) return; // Save Render Free resources when tab inactive
-    try {
-      const res = await api.get<{ unread_count: number; notifications: NotificationItem[] }>('/api/notifications');
-      setUnread(res.unread_count || 0);
-      setItems(Array.isArray(res.notifications) ? res.notifications : []);
-    } catch {
-      // Quietly keep previous state when offline
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+
+  const computePosition = useCallback(() => {
+    if (typeof window === 'undefined') return;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const mobile = vw < DESKTOP_BREAKPOINT;
+    setIsMobile(mobile);
+
+    if (mobile || !triggerRef.current) return;
+
+    const rect = triggerRef.current.getBoundingClientRect();
+    const width = Math.min(POPOVER_MAX_WIDTH, vw - VIEWPORT_PADDING * 2);
+
+    // Prefer right-aligned with trigger button, clamped strictly inside [12px, vw - width - 12px]
+    let left = rect.right - width;
+    if (left < VIEWPORT_PADDING) {
+      left = VIEWPORT_PADDING;
     }
-  }, [isAuthenticated]);
+    if (left + width > vw - VIEWPORT_PADDING) {
+      left = Math.max(VIEWPORT_PADDING, vw - width - VIEWPORT_PADDING);
+    }
 
-  useEffect(() => {
-    if (!isAuthenticated) return;
-    loadNotifications();
-    const timer = window.setInterval(loadNotifications, 30_000);
-    const onVis = () => {
-      if (!document.hidden) loadNotifications();
-    };
-    document.addEventListener('visibilitychange', onVis);
-    return () => {
-      window.clearInterval(timer);
-      document.removeEventListener('visibilitychange', onVis);
-    };
-  }, [isAuthenticated, loadNotifications]);
+    const spaceBelow = vh - rect.bottom - VIEWPORT_PADDING * 2;
+    const spaceAbove = rect.top - VIEWPORT_PADDING * 2;
+    const placeBelow = spaceBelow >= 220 || spaceBelow >= spaceAbove;
+
+    const maxHeight = Math.max(
+      180,
+      Math.min(POPOVER_MAX_HEIGHT, placeBelow ? spaceBelow : spaceAbove)
+    );
+
+    const top = placeBelow
+      ? Math.min(rect.bottom + 8, vh - maxHeight - VIEWPORT_PADDING)
+      : Math.max(VIEWPORT_PADDING, rect.top - maxHeight - 8);
+
+    setCoords({
+      top: Math.max(VIEWPORT_PADDING, top),
+      left,
+      width,
+      maxHeight,
+    });
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    computePosition();
+  }, [open, computePosition]);
 
   useEffect(() => {
     if (!open) return;
-    const onClickOutside = (e: MouseEvent) => {
-      if (panelRef.current && !panelRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
+    const onViewportChange = () => computePosition();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false);
     };
-    document.addEventListener('mousedown', onClickOutside);
-    return () => document.removeEventListener('mousedown', onClickOutside);
-  }, [open]);
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (
+        triggerRef.current?.contains(target) ||
+        popoverRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setOpen(false);
+    };
+
+    window.addEventListener('resize', onViewportChange);
+    window.addEventListener('scroll', onViewportChange, true);
+    window.addEventListener('keydown', onKeyDown);
+    document.addEventListener('mousedown', onPointerDown);
+    return () => {
+      window.removeEventListener('resize', onViewportChange);
+      window.removeEventListener('scroll', onViewportChange, true);
+      window.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('mousedown', onPointerDown);
+    };
+  }, [open, computePosition]);
 
   if (!isAuthenticated) return null;
 
-  const markRead = async (n: NotificationItem) => {
-    if (!n.is_read) {
-      setItems((prev) => prev.map((x) => (x.id === n.id ? { ...x, is_read: true } : x)));
-      setUnread((c) => Math.max(0, c - 1));
-      api.post(`/api/notifications/${n.id}/read`).catch(() => {});
+  const handleToggle = () => {
+    const next = !open;
+    setOpen(next);
+    if (next) {
+      void refresh();
     }
+  };
+
+  const handleSelectItem = async (n: NotificationItem) => {
+    await markRead(n.id);
     if (n.link) {
       setOpen(false);
       navigate(n.link);
     }
   };
 
-  const markAllRead = async () => {
-    setItems((prev) => prev.map((x) => ({ ...x, is_read: true })));
-    setUnread(0);
-    api.post('/api/notifications/read-all').catch(() => {});
-  };
+  const panelBody = (
+    <>
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line px-4 py-3">
+        <div className="min-w-0">
+          <p className="truncate text-sm font-semibold text-ink">
+            Thông báo{' '}
+            <span className="font-mono text-xs font-medium text-ink-muted">
+              ({unreadCount} chưa đọc)
+            </span>
+          </p>
+        </div>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <Link
+            to="/inbox"
+            onClick={() => setOpen(false)}
+            className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-line bg-surface-muted/60 px-2 py-1 text-xs font-medium text-ink-secondary transition-colors hover:border-accent-500 hover:text-accent-600"
+            title="Mở Hòm thư & Quà tặng"
+          >
+            <Inbox className="h-3.5 w-3.5" />
+            <span>Hòm thư</span>
+            {(unreadMailCount > 0 || unclaimedMailCount > 0) && (
+              <span className="rounded-full bg-amber-500 px-1.5 font-mono text-[10px] font-bold text-white">
+                {unclaimedMailCount || unreadMailCount}
+              </span>
+            )}
+          </Link>
+          <button
+            type="button"
+            onClick={() => void refresh({ force: true })}
+            className="flex h-8 w-8 items-center justify-center rounded-lg text-ink-muted transition-colors hover:bg-surface-muted hover:text-ink"
+            title="Làm mới"
+            aria-label="Làm mới thông báo"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+          </button>
+          {unreadCount > 0 && (
+            <button
+              type="button"
+              onClick={() => void markAllRead()}
+              className="inline-flex min-h-[32px] items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-accent-600 transition-colors hover:bg-accent-50 dark:text-accent-400 dark:hover:bg-accent-950/50"
+            >
+              <CheckCheck className="h-3.5 w-3.5" />
+              Đọc hết
+            </button>
+          )}
+          {isMobile && (
+            <button
+              type="button"
+              onClick={() => setOpen(false)}
+              className="flex h-9 w-9 items-center justify-center rounded-lg text-ink-muted hover:bg-surface-muted hover:text-ink"
+              aria-label="Đóng thông báo"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="min-h-0 flex-1 divide-y divide-line/70 overflow-y-auto">
+        {items.length === 0 ? (
+          <p className="px-4 py-8 text-center text-xs text-ink-muted">
+            Chưa có thông báo mới.
+          </p>
+        ) : (
+          items.map((n) => (
+            <button
+              key={n.id}
+              type="button"
+              onClick={() => void handleSelectItem(n)}
+              className={`flex w-full items-start justify-between gap-2.5 px-4 py-3 text-left transition-colors hover:bg-surface-muted/70 ${
+                !n.is_read ? 'bg-accent-50/45 dark:bg-accent-950/25' : ''
+              }`}
+            >
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5">
+                  {!n.is_read && (
+                    <span className="h-2 w-2 shrink-0 rounded-full bg-accent-600" aria-hidden="true" />
+                  )}
+                  <p className="truncate text-xs font-semibold text-ink">{n.title}</p>
+                </div>
+                {n.body && (
+                  <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-ink-muted">
+                    {n.body}
+                  </p>
+                )}
+              </div>
+              {n.link && <ExternalLink className="mt-0.5 h-3.5 w-3.5 shrink-0 text-ink-muted" />}
+            </button>
+          ))
+        )}
+      </div>
+    </>
+  );
 
   return (
-    <div ref={panelRef} className="relative">
+    <div className="relative">
       <button
+        ref={triggerRef}
         type="button"
-        onClick={() => {
-          const next = !open;
-          setOpen(next);
-          if (next) loadNotifications();
-        }}
-        className="relative rounded-lg border border-zinc-200 p-1.5 text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 dark:border-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
-        title="Trung tâm thông báo"
+        onClick={handleToggle}
+        className="relative flex h-9 w-9 items-center justify-center rounded-lg border border-line bg-surface text-ink-secondary transition-colors hover:bg-surface-muted hover:text-ink"
+        title="Thông báo"
         aria-label="Thông báo"
+        aria-expanded={open}
+        aria-haspopup="dialog"
       >
-        <Bell className="h-3.5 w-3.5" />
-        {unread > 0 && (
+        <Bell className="h-4 w-4" />
+        {totalUnreadBadge > 0 && (
           <span className="absolute -right-1 -top-1 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-rose-600 px-1 font-mono text-[9px] font-bold text-white">
-            {unread > 99 ? '99+' : unread}
+            {totalUnreadBadge > 99 ? '99+' : totalUnreadBadge}
           </span>
         )}
       </button>
 
-      {open && (
-        <div className="absolute bottom-full left-0 z-[80] mb-2 w-80 overflow-hidden rounded-2xl border border-zinc-200 bg-white shadow-2xl dark:border-zinc-800 dark:bg-zinc-900 lg:bottom-0 lg:left-full lg:mb-0 lg:ml-2">
-          <div className="flex items-center justify-between border-b border-zinc-200 px-3.5 py-2.5 dark:border-zinc-800">
-            <p className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
-              Thông báo ({unread} chưa đọc)
-            </p>
-            {unread > 0 && (
-              <button
-                type="button"
-                onClick={markAllRead}
-                className="inline-flex items-center gap-1 text-[11px] font-medium text-accent-600 hover:underline dark:text-accent-400"
+      {open &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          isMobile ? (
+            <div
+              className="no-print fixed inset-0 z-[95] flex items-end bg-zinc-950/55 backdrop-blur-[1px]"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Trung tâm thông báo"
+              onClick={() => setOpen(false)}
+            >
+              <div
+                ref={popoverRef}
+                onClick={(e) => e.stopPropagation()}
+                className="animate-sheet-up flex max-h-[85dvh] w-full flex-col overflow-hidden rounded-t-2xl border-t border-line bg-surface pb-safe text-ink shadow-2xl"
               >
-                <CheckCheck className="h-3.5 w-3.5" /> Đọc tất cả
-              </button>
-            )}
-          </div>
-          <div className="max-h-80 overflow-y-auto divide-y divide-zinc-100 dark:divide-zinc-800/70">
-            {items.length === 0 ? (
-              <p className="px-4 py-6 text-center text-xs text-zinc-500">Chưa có thông báo nào.</p>
-            ) : (
-              items.map((n) => (
-                <button
-                  key={n.id}
-                  type="button"
-                  onClick={() => markRead(n)}
-                  className={`flex w-full items-start justify-between gap-2 px-3.5 py-2.5 text-left transition-colors hover:bg-zinc-50 dark:hover:bg-zinc-800/60 ${
-                    !n.is_read ? 'bg-accent-50/40 dark:bg-accent-950/25' : ''
-                  }`}
-                >
-                  <div className="min-w-0">
-                    <p className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">{n.title}</p>
-                    {n.body && <p className="mt-0.5 line-clamp-2 text-[11px] text-zinc-500 dark:text-zinc-400">{n.body}</p>}
-                  </div>
-                  {n.link && <ExternalLink className="mt-0.5 h-3 w-3 shrink-0 text-zinc-400" />}
-                </button>
-              ))
-            )}
-          </div>
-        </div>
-      )}
+                <div className="flex justify-center pt-2" aria-hidden="true">
+                  <div className="h-1 w-10 rounded-full bg-line-strong" />
+                </div>
+                {panelBody}
+              </div>
+            </div>
+          ) : (
+            <div
+              ref={popoverRef}
+              role="dialog"
+              aria-modal="false"
+              aria-label="Trung tâm thông báo"
+              style={{
+                position: 'fixed',
+                top: `${coords.top}px`,
+                left: `${coords.left}px`,
+                width: `${coords.width}px`,
+                maxHeight: `${coords.maxHeight}px`,
+              }}
+              className="no-print z-[95] flex flex-col overflow-hidden rounded-2xl border border-line bg-surface text-ink shadow-2xl"
+            >
+              {panelBody}
+            </div>
+          ),
+          document.body
+        )}
     </div>
   );
 }

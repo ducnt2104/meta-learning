@@ -30,7 +30,7 @@ import { useAuth } from '@/contexts/AuthContext';
 import { useEconomy } from '@/contexts/EconomyContext';
 import { FONT_SCALE_OPTIONS, THEME_CATALOG, useTheme } from '@/contexts/ThemeContext';
 import { getCachedLibraryManifest, saveLibraryManifest } from '@/lib/indexedDb';
-import { api } from '@/lib/api';
+import { api, getExamsSummary } from '@/lib/api';
 import { launchOnboardingTour } from './OnboardingTour';
 import { openHandbook } from './HandbookCornerWidget';
 import type { ClassItem, Exam, LibraryManifestItem } from '@/types';
@@ -53,8 +53,8 @@ interface PaletteResult {
 export function CommandPalette({ open, onClose, onOpenSettings }: CommandPaletteProps) {
   const navigate = useNavigate();
   const { user, isAuthenticated } = useAuth();
-  const { settings, activeTheme, updateSettings } = useTheme();
-  const { isThemeOwned } = useEconomy();
+  const { settings, persistedTheme, updateSettings } = useTheme();
+  const { isThemeOwned, equipItem } = useEconomy();
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   const [query, setQuery] = useState('');
@@ -88,12 +88,11 @@ export function CommandPalette({ open, onClose, onOpenSettings }: CommandPalette
 
     if (isAuthenticated) {
       Promise.allSettled([
-        api.get<Exam[] | { exams?: Exam[] }>('/api/exams'),
+        getExamsSummary({ limit: 30, include_questions: false }),
         api.get<ClassItem[] | { classes?: ClassItem[] }>('/api/classes'),
       ]).then(([exRes, clsRes]) => {
         if (exRes.status === 'fulfilled') {
-          const v = exRes.value;
-          setMyExams(Array.isArray(v) ? v : v?.exams || []);
+          setMyExams(exRes.value.items);
         }
         if (clsRes.status === 'fulfilled') {
           const v = clsRes.value;
@@ -190,7 +189,7 @@ export function CommandPalette({ open, onClose, onOpenSettings }: CommandPalette
 
     // Navigation items
     const navItems: Array<{ label: string; to: string; icon: React.ComponentType<{ className?: string }> }> = [
-      { label: 'Cửa hàng MetaLearn Coin & 520+ Hiệu ứng', to: '/shop', icon: ShoppingBag },
+      { label: 'Cửa hàng MetaLearn Coin', to: '/shop', icon: ShoppingBag },
       { label: 'Thư viện Học liệu & Mô hình 2D/3D', to: '/library', icon: BookOpen },
       { label: 'Học thích ứng AI', to: '/learn', icon: Sparkles },
       { label: 'Vào phòng thi bằng mã', to: '/join', icon: KeyRound },
@@ -396,11 +395,11 @@ export function CommandPalette({ open, onClose, onOpenSettings }: CommandPalette
             ))
           )}
 
-          {/* Quick 20 Themes + 4 Font Scales + Low-Spec */}
+          {/* Quick Owned Themes + Font Scales + Low-Spec */}
           <div className="space-y-2.5 border-t border-line px-2 pt-3">
             <div className="flex items-center justify-between px-1">
               <p className="text-[11px] font-semibold uppercase tracking-wide text-ink-muted">
-                20 Chủ đề Giao diện & Cỡ chữ nhanh
+                Giao diện & Cỡ chữ nhanh
               </p>
               {onOpenSettings && (
                 <button
@@ -419,14 +418,14 @@ export function CommandPalette({ open, onClose, onOpenSettings }: CommandPalette
             <div className="grid max-h-40 grid-cols-2 gap-1.5 overflow-y-auto pr-0.5 sm:grid-cols-4">
               {THEME_CATALOG.map((t) => {
                 const owned = t.free || isThemeOwned(t.id);
-                const active = activeTheme === t.id;
+                const active = owned && persistedTheme === t.id;
                 return (
                   <button
                     key={t.id}
                     type="button"
                     onClick={() => {
                       if (owned) {
-                        updateSettings({ theme: t.id });
+                        equipItem('themes', t.id);
                       } else {
                         go('/shop?tab=themes');
                       }

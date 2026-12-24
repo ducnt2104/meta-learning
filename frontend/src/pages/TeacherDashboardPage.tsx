@@ -26,7 +26,7 @@ import { EmptyState } from '@/components/EmptyState';
 import { ConfirmModal } from '@/components/ConfirmModal';
 import { QrModal } from '@/components/QrModal';
 import { useToast } from '@/contexts/ToastContext';
-import { api, exportExamPrint } from '@/lib/api';
+import { api, exportExamPrint, getExamsSummary } from '@/lib/api';
 import { readSpreadsheetAsCsv, triggerDownload } from '@/lib/export';
 import { difficultyLabel, formatDateTime, optionLetter } from '@/lib/format';
 import type { ClassItem, Difficulty, Exam, Question, User } from '@/types';
@@ -173,13 +173,13 @@ export function TeacherDashboardPage() {
     setLoading(true);
     try {
       const [eRes, cRes, bRes, sRes] = await Promise.allSettled([
-        api.get<Exam[] | { exams?: Exam[] }>('/api/exams'),
+        getExamsSummary({ limit: 60, include_questions: false }),
         api.get<ClassItem[] | { classes?: ClassItem[] }>('/api/classes'),
         api.get<Question[] | { questions?: Question[] }>('/api/question-bank'),
         api.get<TeacherStats>('/api/teacher/stats'),
       ]);
       if (eRes.status === 'fulfilled') {
-        setExams(Array.isArray(eRes.value) ? eRes.value : eRes.value?.exams || []);
+        setExams(eRes.value.items);
       }
       if (cRes.status === 'fulfilled') {
         const list = Array.isArray(cRes.value) ? cRes.value : cRes.value?.classes || [];
@@ -473,7 +473,7 @@ export function TeacherDashboardPage() {
           <div>
             <h1 className="text-2xl font-semibold text-ink">Không gian Giáo viên</h1>
             <p className="mt-1 text-sm text-ink-muted">
-              Quản lý đề thi A50, lớp học, học sinh và ngân hàng câu hỏi của bạn.
+              Quản lý đề thi, lớp học, học sinh và ngân hàng câu hỏi của bạn.
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
@@ -561,7 +561,7 @@ export function TeacherDashboardPage() {
             <EmptyState
               icon={FilePlus2}
               title="Chưa có đề thi nào"
-              description="Nhập nhanh từ Word/Excel/PDF, sinh đề bằng AI hoặc soạn mới chuẩn A50."
+              description="Nhập nhanh từ Word/Excel/PDF, sinh đề bằng AI hoặc soạn đề mới."
               action={
                 <Link to="/exams/new" className="btn-accent">
                   <Plus className="h-4 w-4" /> Tạo đề thi đầu tiên

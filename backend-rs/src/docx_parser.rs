@@ -866,12 +866,12 @@ fn read_omml_to_latex(reader: &mut Reader<&[u8]>, end_tag: &[u8]) -> String {
                             rows.push(std::mem::take(cur_row));
                         }
                     }
-                    b"f" | b"sSup" | b"sSub" | b"sSubSup" | b"rad" | b"d" | b"nary" | b"func" | b"acc" | b"bar" | b"m" => {
-                        if stack.len() > 1 {
-                            let finished = stack.pop().unwrap().render();
-                            if let Some(parent) = stack.last_mut() {
-                                parent.push_text(&finished);
-                            }
+                    b"f" | b"sSup" | b"sSub" | b"sSubSup" | b"rad" | b"d" | b"nary" | b"func" | b"acc" | b"bar" | b"m"
+                        if stack.len() > 1 =>
+                    {
+                        let finished = stack.pop().unwrap().render();
+                        if let Some(parent) = stack.last_mut() {
+                            parent.push_text(&finished);
                         }
                     }
                     _ => {}
@@ -975,7 +975,7 @@ fn parse_section_default_points(line: &str) -> Option<i64> {
     });
     let cap = re.captures(line)?;
     let num = cap[1].replace(',', ".").parse::<f64>().ok()?;
-    if num >= 0.0 && num <= 100.0 {
+    if (0.0..=100.0).contains(&num) {
         Some(points_to_centi(num))
     } else {
         None
@@ -1006,7 +1006,7 @@ fn parse_question_meta_paren(raw: &str) -> (String, Option<i64>, Option<String>,
             let vv = v.trim();
             if kn.contains("diem") {
                 if let Ok(f) = vv.replace(',', ".").parse::<f64>() {
-                    if f >= 0.0 && f <= 100.0 {
+                    if (0.0..=100.0).contains(&f) {
                         pts = Some(points_to_centi(f));
                     }
                 }
@@ -1395,7 +1395,7 @@ fn build_questions_from_elements(
                             }
                             "DIEM" | "POINTS" => {
                                 if let Ok(f) = dval.replace(',', ".").parse::<f64>() {
-                                    if f >= 0.0 && f <= 100.0 {
+                                    if (0.0..=100.0).contains(&f) {
                                         d.points_centi = Some(points_to_centi(f));
                                     }
                                 }
@@ -1728,7 +1728,7 @@ fn build_questions_from_elements(
                     detected_answers += 1;
                     // Support multiple semicolon/pipe-separated accepted answers
                     let mut list = Vec::new();
-                    for part in raw_ans.split(|c| c == ';' || c == '|') {
+                    for part in raw_ans.split([';', '|']) {
                         let trimmed = part.trim();
                         if trimmed.is_empty() {
                             continue;
@@ -1907,7 +1907,7 @@ pub async fn parse_with_ai_chunked(
 
     for (idx, chunk) in chunks.iter().enumerate() {
         let prompt = format!(
-            "Đây là phần {}/{} của đề thi. Hãy trích xuất toàn bộ câu hỏi sang JSON chuẩn A50:\n{}",
+            "Đây là phần {}/{} của đề thi. Hãy trích xuất toàn bộ câu hỏi sang JSON chuẩn đề thi THPT:\n{}",
             idx + 1,
             chunks.len(),
             wrap_untrusted_input(chunk)
@@ -2150,7 +2150,7 @@ pub fn parse_xlsx_smart(bytes: &[u8]) -> AppResult<ImportPreviewResult> {
             QuestionType::TrueFalseGroup => {
                 // Parse answers like "Đ,S,Đ,S" or "T,F,T,F" or "a-Đ,b-S,c-Đ,d-S"
                 let tokens: Vec<bool> = ans_raw
-                    .split(|ch| ch == ',' || ch == ';' || ch == '|' || ch == '/' || ch == ' ')
+                    .split([',', ';', '|', '/', ' '])
                     .filter_map(|tok| {
                         let clean = tok.trim().to_lowercase();
                         if clean.is_empty() {
@@ -2194,7 +2194,7 @@ pub fn parse_xlsx_smart(bytes: &[u8]) -> AppResult<ImportPreviewResult> {
             QuestionType::ShortAnswer => {
                 if !ans_raw.is_empty() {
                     detected_answers += 1;
-                    for part in ans_raw.split(|ch| ch == ';' || ch == '|') {
+                    for part in ans_raw.split([';', '|']) {
                         let t = part.trim();
                         if t.is_empty() {
                             continue;
@@ -2351,7 +2351,7 @@ pub fn parse_json_exam_smart(raw: &str) -> AppResult<ImportPreviewResult> {
             q.section = q.effective_section();
             if q.points_centi.is_none() {
                 if let Some(pts) = item.get("points").and_then(|v| v.as_f64()) {
-                    if pts >= 0.0 && pts <= 100.0 {
+                    if (0.0..=100.0).contains(&pts) {
                         q.points_centi = Some(points_to_centi(pts));
                     }
                 }
@@ -2410,7 +2410,7 @@ pub async fn parse_image_with_vision(
             "Chưa cấu hình GEMINI_API_KEYS nên không thể nhận diện đề thi từ hình ảnh.",
         ));
     }
-    let prompt = "Hãy OCR và trích xuất toàn bộ câu hỏi đề thi trong hình ảnh này sang JSON chuẩn A50 (giữ công thức LaTeX trong $...$, phân biệt rõ PART_I/PART_II/PART_III/PART_IV).";
+    let prompt = "Hãy OCR và trích xuất toàn bộ câu hỏi đề thi trong hình ảnh này sang JSON chuẩn đề thi THPT (giữ công thức LaTeX trong $...$, phân biệt rõ PART_I/PART_II/PART_III/PART_IV).";
     let raw = gemini
         .generate_vision_json(mime_type, image_bytes, SYS_PROMPT_EXAM_PARSE_V2, prompt)
         .await
@@ -2532,12 +2532,11 @@ pub fn parse_zip_bundle_smart(bytes: &[u8], owner_id: Option<String>) -> AppResu
                 || lower.ends_with(".json")
                 || lower.ends_with(".md")
                 || lower.ends_with(".txt"))
+            && file.size() <= MAX_XML_BYTES
         {
-            if file.size() <= MAX_XML_BYTES {
-                let mut buf = Vec::new();
-                if file.take(MAX_XML_BYTES).read_to_end(&mut buf).is_ok() && !buf.is_empty() {
-                    exam_entry = Some((base_name, buf));
-                }
+            let mut buf = Vec::new();
+            if file.take(MAX_XML_BYTES).read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+                exam_entry = Some((base_name, buf));
             }
         }
     }

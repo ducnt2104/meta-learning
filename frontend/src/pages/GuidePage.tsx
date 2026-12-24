@@ -35,7 +35,7 @@ const STUDENT_GUIDE = [
   {
     step: '03',
     title: 'Vào phòng thi & Xem đáp án ngay',
-    desc: 'Nhập mã đề từ giáo viên, làm đủ 4 phần chuẩn A50 (trắc nghiệm, đúng/sai, trả lời ngắn 4 ô, tự luận) và hỏi AI giải thích riêng từng câu sau khi nộp.',
+    desc: 'Nhập mã đề từ giáo viên, làm đủ 4 phần (trắc nghiệm, đúng/sai, trả lời ngắn, tự luận) và hỏi AI giải thích riêng từng câu sau khi nộp.',
     to: '/join',
     cta: 'Vào phòng thi',
   },
@@ -52,7 +52,7 @@ const TEACHER_GUIDE = [
   {
     step: '01',
     title: 'Tạo đề từ tệp sẵn có hoặc AI',
-    desc: 'Tải lên tệp Word, Excel, PDF, Ảnh hoặc dùng mẫu chuẩn có sẵn. Tự đặt mã phòng thi dễ nhớ và xuất bản in A50.',
+    desc: 'Tải lên tệp Word, Excel, PDF, Ảnh hoặc dùng mẫu có sẵn. Tự đặt mã phòng thi dễ nhớ và xuất bản in gọn đẹp.',
     to: '/exams/new',
     cta: 'Tạo đề thi mới',
   },
@@ -83,7 +83,7 @@ const SHORTCUTS = [
   { key: 'Ctrl + K / Cmd + K', desc: 'Mở nhanh thanh tìm kiếm đề thi, lớp học, mô hình và đổi giao diện' },
   { key: 'Esc', desc: 'Đóng hộp thoại, bảng cài đặt hoặc thanh tìm kiếm nhanh' },
   { key: '↑ / ↓ + Enter', desc: 'Di chuyển và chọn mục trong tìm kiếm nhanh' },
-  { key: '← / → / Backspace', desc: 'Di chuyển nhanh giữa 4 ô điền đáp án ngắn Phần III (A50)' },
+  { key: '← / → / Backspace', desc: 'Di chuyển nhanh giữa các ô điền đáp án Phần III (Trả lời ngắn)' },
 ];
 
 export function GuidePage() {
@@ -98,7 +98,7 @@ export function GuidePage() {
             <span className="badge-accent">Trung tâm hướng dẫn</span>
             <h1 className="mt-2 text-2xl font-bold text-ink sm:text-3xl">Hướng dẫn sử dụng MetaLearn AI</h1>
             <p className="mt-1 text-sm text-ink-muted">
-              Làm quen nhanh các tính năng học tập, mô hình 2D/3D và phòng thi chuẩn A50.
+              Làm quen nhanh các tính năng học tập, mô phỏng 2D/3D và phòng thi trực tuyến.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   ArrowRight,
   BookMarked,
@@ -38,8 +38,24 @@ function extractExamCodeFromInput(raw: string): string {
 
 export function JoinExamPage() {
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const { user, isAuthenticated } = useAuth();
-  const [activeTab, setActiveTab] = useState<JoinTab>('enter');
+  const initialTab: JoinTab = searchParams.get('tab') === 'history' ? 'history' : 'enter';
+  const [activeTab, setActiveTab] = useState<JoinTab>(initialTab);
+
+  useEffect(() => {
+    const nextTab: JoinTab = searchParams.get('tab') === 'history' ? 'history' : 'enter';
+    setActiveTab(nextTab);
+  }, [searchParams]);
+
+  const switchTab = (tab: JoinTab) => {
+    setActiveTab(tab);
+    if (tab === 'history') {
+      setSearchParams({ tab: 'history' }, { replace: true });
+    } else {
+      setSearchParams({}, { replace: true });
+    }
+  };
   const [code, setCode] = useState('');
   const [error, setError] = useState('');
 
@@ -137,7 +153,7 @@ export function JoinExamPage() {
         <div className="flex flex-wrap gap-1 border-b border-line">
           <button
             type="button"
-            onClick={() => setActiveTab('enter')}
+            onClick={() => switchTab('enter')}
             className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-sm font-medium transition-colors ${
               activeTab === 'enter'
                 ? 'border-accent-600 text-accent-600 dark:border-accent-400 dark:text-accent-400'
@@ -148,7 +164,7 @@ export function JoinExamPage() {
           </button>
           <button
             type="button"
-            onClick={() => setActiveTab('history')}
+            onClick={() => switchTab('history')}
             className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-sm font-medium transition-colors ${
               activeTab === 'history'
                 ? 'border-accent-600 text-accent-600 dark:border-accent-400 dark:text-accent-400'
@@ -167,7 +183,7 @@ export function JoinExamPage() {
 
             <h2 className="text-xl font-semibold text-ink">Tham gia phòng thi trực tuyến</h2>
             <p className="mt-1.5 text-sm text-ink-muted">
-              Hỗ trợ mã đề tự động (8–12 ký tự), mã tùy chỉnh không giới hạn độ dài, mã đề cũ hoặc dán trực tiếp liên kết phòng thi.
+              Nhập mã phòng thi do giáo viên chia sẻ hoặc dán trực tiếp đường dẫn phòng thi.
             </p>
 
             <form onSubmit={handleSubmit} className="mt-6 space-y-4">
@@ -212,7 +228,7 @@ export function JoinExamPage() {
               </div>
               <div className="flex items-start gap-2">
                 <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
-                <span>Chấm điểm chuẩn A50 & xem đáp án ngay sau khi nộp</span>
+                <span>Chấm điểm tự động & xem đáp án ngay sau khi nộp</span>
               </div>
             </div>
           </div>
@@ -226,7 +242,7 @@ export function JoinExamPage() {
             action={
               <button
                 type="button"
-                onClick={() => setActiveTab('enter')}
+                onClick={() => switchTab('enter')}
                 className="btn-accent text-xs"
               >
                 <KeyRound className="h-3.5 w-3.5" /> Nhập mã phòng thi

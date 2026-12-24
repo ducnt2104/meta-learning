@@ -288,7 +288,7 @@ export const CoinWalletBadge: React.FC<CoinWalletBadgeProps> = ({
             >
               <span className="inline-flex items-center gap-2">
                 <ShoppingBag className="h-4 w-4" aria-hidden="true" />
-                <span>Cửa hàng 520+ Hiệu ứng</span>
+                <span>Mở Cửa hàng</span>
               </span>
               <ArrowRight className="h-4 w-4 shrink-0" aria-hidden="true" />
             </Link>

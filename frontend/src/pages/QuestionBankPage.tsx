@@ -789,7 +789,7 @@ export function QuestionBankPage() {
                       <option value="">Tất cả dạng</option>
                       <option value="MCQ_SINGLE">Phần I (MCQ)</option>
                       <option value="TRUE_FALSE_GROUP">Phần II (Đúng/Sai)</option>
-                      <option value="SHORT_ANSWER">Phần III (A50)</option>
+                      <option value="SHORT_ANSWER">Phần III (Trả lời ngắn)</option>
                       <option value="ESSAY">Phần IV (Tự luận)</option>
                     </select>
                     <select
@@ -947,7 +947,7 @@ export function QuestionBankPage() {
                         >
                           <option value="MCQ_SINGLE">Phần I (MCQ)</option>
                           <option value="TRUE_FALSE_GROUP">Phần II (Đ/S)</option>
-                          <option value="SHORT_ANSWER">Phần III (A50)</option>
+                          <option value="SHORT_ANSWER">Phần III (Trả lời ngắn)</option>
                           <option value="ESSAY">Phần IV (Tự luận)</option>
                         </select>
                         <select
