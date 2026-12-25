@@ -388,10 +388,23 @@ pub struct UserQuestProgressDoc {
     pub updated_at_ms: i64,
 }
 
+fn default_room_join_mode() -> String {
+    "OPEN".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RoomBanEntry {
+    pub user_id: String,
+    #[serde(default)]
+    pub reason: String,
+    pub banned_by: String,
+    pub banned_at_ms: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatChannelDoc {
     pub id: String,
-    /// "community" | "subject" | "classroom" | "dm"
+    /// "community" | "subject" | "classroom" | "dm" | "group" | "study_room"
     pub kind: String,
     pub name: String,
     #[serde(default)]
@@ -399,9 +412,31 @@ pub struct ChatChannelDoc {
     #[serde(default)]
     pub subject: Option<String>,
     #[serde(default)]
+    pub grade: Option<String>,
+    #[serde(default)]
     pub classroom_id: Option<String>,
     #[serde(default)]
+    pub owner_id: Option<String>,
+    #[serde(default)]
+    pub moderator_ids: Vec<String>,
+    #[serde(default)]
     pub member_ids: Vec<String>,
+    #[serde(default)]
+    pub banned_users: Vec<RoomBanEntry>,
+    #[serde(default)]
+    pub is_public: bool,
+    /// "OPEN" | "APPROVAL" | "INVITE_ONLY"
+    #[serde(default = "default_room_join_mode")]
+    pub join_mode: String,
+    #[serde(default)]
+    pub is_locked: bool,
+    /// Allowed values: 0 | 5 | 15 | 60
+    #[serde(default)]
+    pub slow_mode_sec: u32,
+    #[serde(default)]
+    pub is_disbanded: bool,
+    #[serde(default)]
+    pub disbanded_at: Option<String>,
     #[serde(default)]
     pub last_message_preview: Option<String>,
     #[serde(default)]
@@ -427,7 +462,7 @@ pub struct ChatSenderCosmetics {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatAttachment {
-    /// "share_card" | "katex" | "lucky_mlc" | "sticker"
+    /// "share_card" | "katex" | "lucky_mlc" | "sticker" | "image"
     pub kind: String,
     #[serde(default)]
     pub title: String,
@@ -455,6 +490,8 @@ pub struct ChatMessageDoc {
     pub sender_cosmetics: ChatSenderCosmetics,
     pub content: String,
     #[serde(default)]
+    pub sticker_id: Option<String>,
+    #[serde(default)]
     pub share_card: Option<serde_json::Value>,
     #[serde(default)]
     pub lucky_mlc: Option<serde_json::Value>,
@@ -475,6 +512,18 @@ pub struct ChatMuteDoc {
     #[serde(default)]
     pub channel_id: Option<String>,
     pub muted_until_ms: i64,
+    #[serde(default = "default_true_v3")]
+    pub mute_chat: bool,
+    #[serde(default)]
+    pub ban_images: bool,
+    #[serde(default)]
+    pub ban_links: bool,
+    #[serde(default)]
+    pub ban_exam_share: bool,
+    #[serde(default)]
+    pub is_permanent: bool,
+    #[serde(default)]
+    pub duration_preset: Option<String>,
     #[serde(default)]
     pub reason: String,
     pub muted_by: String,
@@ -492,6 +541,55 @@ pub struct ChatReportDoc {
     pub created_at: String,
 }
 
+/// Phase 3 Two-Way Consent State Machine document stored in `membership_requests`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MembershipRequestDoc {
+    pub id: String,
+    /// "CLASS" | "CHAT_ROOM"
+    pub target_kind: String,
+    pub target_id: String,
+    pub target_name: String,
+    pub inviter_id: String,
+    pub inviter_name: String,
+    pub user_id: String,
+    pub user_name: String,
+    /// "INVITE" | "REQUEST"
+    pub direction: String,
+    /// "PENDING_INVITEE" | "PENDING_APPROVAL" | "ACCEPTED" | "DECLINED" | "EXPIRED" | "REVOKED"
+    pub status: String,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub decided_by: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub expires_at_ms: i64,
+}
+
+/// Phase 3 Creator/Moderator RBAC audit log stored in `room_audit_logs`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomAuditLogDoc {
+    pub id: String,
+    pub channel_id: String,
+    #[serde(default)]
+    pub target_kind: String,
+    pub actor_id: String,
+    pub actor_name: String,
+    pub action: String,
+    #[serde(default)]
+    pub target_user_id: Option<String>,
+    #[serde(default)]
+    pub target_user_name: Option<String>,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub details: serde_json::Value,
+    pub created_at: String,
+    pub created_at_ms: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LabProgressDoc {
     pub id: String,
@@ -506,7 +604,15 @@ pub struct LabProgressDoc {
     #[serde(default)]
     pub quiz_score: u32,
     #[serde(default)]
+    pub quiz_total: u32,
+    #[serde(default)]
+    pub runs_count: u32,
+    #[serde(default)]
     pub reward_claimed: bool,
+    #[serde(default)]
+    pub exp_earned: u64,
+    #[serde(default)]
+    pub mlc_earned: u64,
     pub updated_at: String,
     pub updated_at_ms: i64,
 }

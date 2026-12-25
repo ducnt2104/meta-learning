@@ -1,10 +1,12 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import {
   AlertTriangle,
   ArrowLeft,
   Bookmark,
+  BookmarkPlus,
+  Brain,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -46,6 +48,7 @@ import {
   explainQuestion,
   explainQuestionStream,
   getSocraticHint,
+  syncSubmissionMistakes,
 } from '@/lib/api';
 import {
   deleteExamDraft,
@@ -175,6 +178,7 @@ function extractSseDelta(raw: string): { chunk: string; full?: string; done?: bo
 
 export function ExamRoomPage() {
   const { shareCode = '' } = useParams<{ shareCode: string }>();
+  const navigate = useNavigate();
   const examCode = useMemo(() => {
     try {
       return decodeURIComponent(shareCode).trim();
@@ -248,6 +252,9 @@ export function ExamRoomPage() {
   // Result state
   const [result, setResult] = useState<SubmissionResult | null>(null);
   const [reviewFilter, setReviewFilter] = useState<ReviewFilter>('all');
+  const [syncedMistakeIndices, setSyncedMistakeIndices] = useState<Record<number, boolean>>({});
+  const [syncingAllMistakes, setSyncingAllMistakes] = useState(false);
+  const [syncingSingleMistakeIdx, setSyncingSingleMistakeIdx] = useState<number | null>(null);
   const [queuedOfflineMeta, setQueuedOfflineMeta] = useState<{
     origBytes: number;
     compBytes: number;
@@ -615,6 +622,7 @@ export function ExamRoomPage() {
         });
         setResult(res);
         setReviewFilter('all');
+        setSyncedMistakeIndices({});
         setQueuedOfflineMeta(null);
         setPhase('submitted');
         const submitAwardId = res.submission_id || res.id || exam?.id || examCode;
@@ -1315,6 +1323,78 @@ export function ExamRoomPage() {
       return true;
     });
 
+    const submissionServerId = !queuedOfflineMeta ? result.submission_id || result.id : '';
+
+    const handleSyncAllWrongToNotebook = async () => {
+      if (!isAuthenticated) {
+        toast.info('Vui lòng đăng nhập để lưu câu sai vào Sổ tay câu sai.');
+        return;
+      }
+      if (!submissionServerId) {
+        toast.info('Bài nộp ngoại tuyến sẽ đồng bộ câu sai sau khi có kết nối mạng.');
+        return;
+      }
+      setSyncingAllMistakes(true);
+      try {
+        const res = await syncSubmissionMistakes(submissionServerId);
+        const nextMap: Record<number, boolean> = { ...syncedMistakeIndices };
+        rawDetails.forEach((item, idx) => {
+          if (!item.is_correct && item.question_type !== 'ESSAY') {
+            nextMap[idx] = true;
+          }
+        });
+        setSyncedMistakeIndices(nextMap);
+        toast.success(
+          `Đã lưu ${res.added_count} câu sai mới vào Sổ tay (${res.existing_count} câu đã có sẵn).`
+        );
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : 'Không thể lưu câu sai vào Sổ tay.');
+      } finally {
+        setSyncingAllMistakes(false);
+      }
+    };
+
+    const handleSyncSingleWrong = async (questionIdx: number) => {
+      if (!isAuthenticated) {
+        toast.info('Vui lòng đăng nhập để lưu câu sai vào Sổ tay.');
+        return;
+      }
+      if (!submissionServerId) {
+        toast.info('Cần kết nối mạng để đồng bộ câu sai lên Sổ tay.');
+        return;
+      }
+      setSyncingSingleMistakeIdx(questionIdx);
+      try {
+        const res = await syncSubmissionMistakes(submissionServerId, [questionIdx]);
+        setSyncedMistakeIndices((prev) => ({ ...prev, [questionIdx]: true }));
+        toast.success(
+          res.added_count > 0
+            ? 'Đã lưu câu sai vào Sổ tay ôn tập ngắt quãng!'
+            : 'Câu này đã có sẵn trong Sổ tay câu sai của bạn.'
+        );
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : 'Không thể lưu câu sai lúc này.');
+      } finally {
+        setSyncingSingleMistakeIdx(null);
+      }
+    };
+
+    const handleReviewWrongOnly = async () => {
+      if (isAuthenticated && submissionServerId) {
+        setSyncingAllMistakes(true);
+        try {
+          await syncSubmissionMistakes(submissionServerId);
+        } catch {
+          // still open spaced repetition view
+        } finally {
+          setSyncingAllMistakes(false);
+        }
+        navigate('/exams?tab=history&spaced=1');
+        return;
+      }
+      setReviewFilter('wrong');
+    };
+
     return (
       <Layout>
         <div className="mx-auto max-w-3xl space-y-6">
@@ -1440,10 +1520,36 @@ export function ExamRoomPage() {
             )}
 
             <div className="mt-6 flex flex-wrap justify-center gap-2">
+              {wrongTotal > 0 && isAuthenticated && submissionServerId && (
+                <button
+                  type="button"
+                  disabled={syncingAllMistakes}
+                  onClick={() => void handleSyncAllWrongToNotebook()}
+                  className="btn-secondary text-xs"
+                >
+                  {syncingAllMistakes ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <BookmarkPlus className="h-3.5 w-3.5 text-accent-600" />
+                  )}
+                  Lưu tất cả câu sai vào Sổ tay
+                </button>
+              )}
+              {wrongTotal > 0 && (
+                <button
+                  type="button"
+                  disabled={syncingAllMistakes}
+                  onClick={() => void handleReviewWrongOnly()}
+                  className="btn-accent text-xs"
+                >
+                  <Brain className="h-3.5 w-3.5" />
+                  Ôn lại chỉ các câu sai
+                </button>
+              )}
               <Link to="/mistakes" className="btn-secondary text-xs">
                 Xem Sổ tay câu sai
               </Link>
-              <Link to="/join" className="btn-primary text-xs">
+              <Link to="/exams" className="btn-primary text-xs">
                 Làm đề khác
               </Link>
             </div>
@@ -1817,6 +1923,28 @@ export function ExamRoomPage() {
                             </>
                           )}
                         </button>
+                        {!d.is_correct && qt !== 'ESSAY' && isAuthenticated && submissionServerId && (
+                          <button
+                            type="button"
+                            disabled={
+                              Boolean(syncedMistakeIndices[origIdx]) ||
+                              syncingSingleMistakeIdx === origIdx
+                            }
+                            onClick={() => void handleSyncSingleWrong(origIdx)}
+                            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+                              syncedMistakeIndices[origIdx]
+                                ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                                : 'border-line bg-surface text-ink-secondary hover:border-accent-500 hover:text-accent-600'
+                            }`}
+                          >
+                            <BookmarkPlus className="h-3.5 w-3.5" />
+                            {syncedMistakeIndices[origIdx]
+                              ? 'Đã lưu vào Sổ tay'
+                              : syncingSingleMistakeIdx === origIdx
+                              ? 'Đang lưu...'
+                              : 'Lưu câu sai vào Sổ tay'}
+                          </button>
+                        )}
                         <Link
                           to="/shop?tab=utilities"
                           className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface-muted/50 px-2.5 py-1.5 text-[11px] font-medium text-ink-secondary transition-colors hover:border-accent-500 hover:text-accent-600"

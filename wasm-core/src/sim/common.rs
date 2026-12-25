@@ -2,30 +2,95 @@ use serde_json::Value;
 use std::f64::consts::PI;
 
 pub fn get_f64(v: &Value, key: &str, default: f64, min: f64, max: f64) -> f64 {
+    let lo = if min.is_finite() { min } else { -1e6 };
+    let hi = if max.is_finite() { max.max(lo) } else { lo.max(1e6) };
+    let safe_default = if default.is_finite() {
+        default.clamp(lo, hi)
+    } else {
+        lo
+    };
     let raw = v
         .get(key)
         .and_then(|x| {
             x.as_f64()
                 .or_else(|| x.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
         })
-        .unwrap_or(default);
+        .unwrap_or(safe_default);
     if raw.is_finite() {
-        raw.clamp(min, max)
+        raw.clamp(lo, hi)
     } else {
-        default.clamp(min, max)
+        safe_default
     }
 }
 
 pub fn get_usize(v: &Value, key: &str, default: usize, min: usize, max: usize) -> usize {
+    let hi = max.max(min);
+    let safe_default = default.clamp(min, hi);
     let raw = v
         .get(key)
         .and_then(|x| {
             x.as_u64()
                 .map(|u| u as usize)
-                .or_else(|| x.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f.round() as usize))
+                .or_else(|| {
+                    x.as_f64()
+                        .filter(|f| f.is_finite() && *f >= 0.0)
+                        .map(|f| f.min(hi as f64).round() as usize)
+                })
         })
-        .unwrap_or(default);
-    raw.clamp(min, max)
+        .unwrap_or(safe_default);
+    raw.clamp(min, hi)
+}
+
+/// Finite-safe division returning `fallback` whenever denominator is zero/tiny or result is non-finite.
+pub fn safe_div(num: f64, den: f64, fallback: f64) -> f64 {
+    if !num.is_finite() || !den.is_finite() || den.abs() < 1e-12 {
+        return fallback;
+    }
+    let res = num / den;
+    if res.is_finite() { res } else { fallback }
+}
+
+/// Converts `f64` to finite `f32`, replacing `NaN`/`±Infinity` with `0.0` and clamping overflow.
+pub fn sanitize_f32(v: f64) -> f32 {
+    if !v.is_finite() {
+        return 0.0;
+    }
+    let clamped = v.clamp(-1e6, 1e6) as f32;
+    if clamped.is_finite() { clamped } else { 0.0 }
+}
+
+/// Guarantees zero `NaN` or `±Infinity` values in any `Float32Array` buffer returned across WASM.
+pub fn sanitize_f32_vec(mut buf: Vec<f32>) -> Vec<f32> {
+    for x in &mut buf {
+        if !x.is_finite() {
+            *x = 0.0;
+        }
+    }
+    buf
+}
+
+/// Recursively sanitizes any non-finite numbers inside a JSON `Value` tree (defensive boundary guard).
+pub fn sanitize_json_numbers(v: &mut Value) {
+    match v {
+        Value::Number(n) => {
+            if let Some(f) = n.as_f64() {
+                if !f.is_finite() {
+                    *v = Value::from(0.0);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                sanitize_json_numbers(item);
+            }
+        }
+        Value::Object(map) => {
+            for val in map.values_mut() {
+                sanitize_json_numbers(val);
+            }
+        }
+        _ => {}
+    }
 }
 
 pub fn get_str<'a>(v: &'a Value, key: &str, default: &'a str) -> &'a str {

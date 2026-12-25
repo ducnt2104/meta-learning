@@ -3,6 +3,8 @@ import { Compass, Grid, Move3d, Pause, Play, RotateCcw } from 'lucide-react';
 import type { LabEngineProps } from '@/labs-catalog/types';
 import { formatLabNumber } from '@/labs-catalog/expr';
 import { simComputeSync } from '@/labs-catalog/wasmBridge';
+import { useCanvasViewport, type CanvasFrameInfo } from '@/hooks/useCanvasViewport';
+import { safeAcos, safeDiv, safeSqrt } from '../labMath';
 
 type LinAlgMode = 'matrix_2d' | 'vectors_2d' | 'vectors_3d';
 
@@ -79,9 +81,6 @@ export const MathVectorMatrixEngine: React.FC<LabEngineProps> = ({
   const [localU, setLocalU] = useState<[number, number]>([3, 1.5]);
   const [localV, setLocalV] = useState<[number, number]>([1, 3]);
 
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const sizeRef = useRef({ w: 680, h: 400 });
   const animRef = useRef(0);
   const orbitDragRef = useRef({ active: false, lx: 0, ly: 0 });
 
@@ -159,10 +158,10 @@ export const MathVectorMatrixEngine: React.FC<LabEngineProps> = ({
     ];
     const nu = Math.hypot(...u3);
     const nv = Math.hypot(...v3);
-    const cosAng = nu > 1e-9 && nv > 1e-9 ? Math.max(-1, Math.min(1, dot / (nu * nv))) : 1;
-    const angleDeg = (Math.acos(cosAng) * 180) / Math.PI;
+    const cosAng = safeDiv(dot, nu * nv, 1);
+    const angleDeg = (safeAcos(cosAng) * 180) / Math.PI;
     const crossNorm = Math.hypot(...cross);
-    const projK = nv > 1e-9 ? dot / (nv * nv) : 0;
+    const projK = safeDiv(dot, nv * nv, 0);
 
     return {
       det,
@@ -171,7 +170,7 @@ export const MathVectorMatrixEngine: React.FC<LabEngineProps> = ({
       eigVals,
       eigVecs,
       eigenComplexRe: 0.5 * trace,
-      eigenComplexIm: disc < 0 ? 0.5 * Math.sqrt(-disc) : 0,
+      eigenComplexIm: disc < 0 ? 0.5 * safeSqrt(-disc) : 0,
       u3,
       v3,
       dot,
@@ -184,54 +183,20 @@ export const MathVectorMatrixEngine: React.FC<LabEngineProps> = ({
     };
   }, [mode, matA, matB, matC, matD, ux, uy, uz, vx, vy, vz]);
 
-  useEffect(() => {
-    const el = containerRef.current;
-    if (!el) return;
-    const ro = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        sizeRef.current = {
-          w: Math.max(280, Math.floor(entry.contentRect.width)),
-          h: Math.max(280, Math.floor(entry.contentRect.height)),
-        };
-      }
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
+  const drawFrame = (ctx: CanvasRenderingContext2D, frame: CanvasFrameInfo) => {
+    if (frame.isAnimating) {
+      animRef.current += frame.dt;
+    }
+    const w = frame.width;
+    const h = frame.height;
 
-  useEffect(() => {
-    let rafId = 0;
-    let last = performance.now();
+    ctx.save();
+    ctx.fillStyle = isDark ? '#0b1120' : '#f8fafc';
+    ctx.fillRect(0, 0, w, h);
 
-    const draw = (now: number) => {
-      const dt = Math.min(0.05, (now - last) / 1000);
-      last = now;
-      if (playing && !reduceMotion) {
-        animRef.current += dt;
-      }
-
-      const canvas = canvasRef.current;
-      if (!canvas) {
-        rafId = requestAnimationFrame(draw);
-        return;
-      }
-      const { w, h } = sizeRef.current;
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
-        canvas.width = Math.floor(w * dpr);
-        canvas.height = Math.floor(h * dpr);
-      }
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
-
-      ctx.save();
-      ctx.scale(dpr, dpr);
-      ctx.fillStyle = isDark ? '#0b1120' : '#f8fafc';
-      ctx.fillRect(0, 0, w, h);
-
-      const cx = w * 0.5;
-      const cy = h * 0.52;
-      const unit = Math.min(w, h) / 11;
+    const cx = w * 0.5;
+    const cy = h * 0.52;
+    const unit = Math.min(w, h) / 11;
 
       if (mode === 'matrix_2d') {
         const rawT =
@@ -531,12 +496,19 @@ export const MathVectorMatrixEngine: React.FC<LabEngineProps> = ({
       }
 
       ctx.restore();
-      rafId = requestAnimationFrame(draw);
-    };
+  };
 
-    rafId = requestAnimationFrame(draw);
-    return () => cancelAnimationFrame(rafId);
-  }, [mode, playing, reduceMotion, isDark, morphT, matA, matB, matC, matD, ux, uy, uz, vx, vy, vz, linalg, orbit]);
+  const viewport = useCanvasViewport({
+    playing: playing && !reduceMotion && mode !== 'vectors_2d',
+    defaultWidth: 680,
+    defaultHeight: 400,
+    onFrame: drawFrame,
+  });
+
+  useEffect(() => {
+    viewport.redraw();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, isDark, morphT, matA, matB, matC, matD, ux, uy, uz, vx, vy, vz, linalg, orbit]);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -649,10 +621,12 @@ export const MathVectorMatrixEngine: React.FC<LabEngineProps> = ({
           <button
             type="button"
             onClick={() => {
+              animRef.current = 0;
               setMorphT(1);
               setOrbit({ yaw: 0.68, pitch: 0.46 });
               setLocalU([3, 1.5]);
               setLocalV([1, 3]);
+              viewport.resetClock();
             }}
             className={`rounded-lg p-1.5 text-xs ${isDark ? 'bg-slate-800 hover:bg-slate-700' : 'bg-slate-100 hover:bg-slate-200'}`}
             title="Đặt lại"
@@ -681,9 +655,9 @@ export const MathVectorMatrixEngine: React.FC<LabEngineProps> = ({
         </label>
       )}
 
-      <div ref={containerRef} className="relative h-[350px] sm:h-[400px] w-full overflow-hidden rounded-xl border border-indigo-500/20">
+      <div ref={viewport.containerRef} className="relative h-[350px] sm:h-[400px] w-full overflow-hidden rounded-xl border border-indigo-500/20">
         <canvas
-          ref={canvasRef}
+          ref={viewport.canvasRef}
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}

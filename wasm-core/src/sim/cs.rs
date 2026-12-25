@@ -687,7 +687,7 @@ pub fn compute_logic_gates(p: &Value) -> Result<Value, String> {
         .iter()
         .filter_map(Value::as_str)
         .map(str::to_string)
-        .take(6)
+        .take(5)
         .collect();
 
     let gates = p

@@ -1,6 +1,7 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Compass, Flag, Map as MapIcon, Pause, Play, RotateCcw } from 'lucide-react';
 import type { LabCatalogItem, LabEngineProps } from '@/labs-catalog/types';
+import { useTheme } from '@/contexts/ThemeContext';
 
 interface CampaignPhase {
   period: string;
@@ -245,6 +246,8 @@ export const HistoryTimelineCampaignEngine: React.FC<LabEngineProps> = ({
   isDark,
   onEngineEvent,
 }) => {
+  const { effectiveReducedMotion } = useTheme();
+  const effectiveReduce = reduceMotion || effectiveReducedMotion;
   const scenario = useMemo(() => resolveScenario(item), [item]);
   const [localProgress, setLocalProgress] = useState(35);
   const [playing, setPlaying] = useState(false);
@@ -279,23 +282,44 @@ export const HistoryTimelineCampaignEngine: React.FC<LabEngineProps> = ({
     }
   };
 
+  const progressRef = useRef(progressPct);
+  progressRef.current = progressPct;
+
   useEffect(() => {
     setLocalProgress(35);
     setPlaying(false);
   }, [item.id]);
 
   useEffect(() => {
-    if (!playing || reduceMotion) return;
+    if (effectiveReduce && playing) {
+      setPlaying(false);
+    }
+  }, [effectiveReduce, playing]);
+
+  useEffect(() => {
+    if (!playing || effectiveReduce) return;
     const id = window.setInterval(() => {
-      if (progressPct >= 100) {
+      const cur = progressRef.current;
+      if (cur >= 100) {
         setPlaying(false);
         onEngineEvent?.('sim_completed', { campaign: scenario.heading });
       } else {
-        setProgressPct(progressPct + 2.5);
+        setProgressPct(cur + 2.5);
       }
     }, 120);
     return () => window.clearInterval(id);
-  }, [playing, reduceMotion, progressPct, scenario.heading, onEngineEvent]);
+  }, [playing, effectiveReduce, scenario.heading, onEngineEvent]);
+
+  const handleLocalReset = () => {
+    setPlaying(false);
+    setLocalProgress(0);
+    for (const p of item.preset_params) {
+      setParam(p.key, p.default);
+    }
+    if (timeParamKey && timeSpec) {
+      setParam(timeParamKey, timeSpec.min);
+    }
+  };
 
   const activePhaseIdx = Math.min(
     scenario.phases.length - 1,
@@ -326,24 +350,21 @@ export const HistoryTimelineCampaignEngine: React.FC<LabEngineProps> = ({
               if (progressPct >= 99) setProgressPct(0);
               setPlaying((p) => !p);
             }}
-            disabled={reduceMotion}
+            disabled={effectiveReduce}
             className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-500 hover:bg-rose-600 text-white font-semibold disabled:opacity-40"
           >
-            {playing && !reduceMotion ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-            {playing ? 'Tạm dừng' : 'Diễn biến'}
+            {playing && !effectiveReduce ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+            {playing && !effectiveReduce ? 'Tạm dừng' : 'Diễn biến'}
           </button>
           <button
             type="button"
-            onClick={() => {
-              setPlaying(false);
-              setProgressPct(0);
-            }}
-            className={`p-1.5 rounded-lg border ${
+            onClick={handleLocalReset}
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border ${
               isDark ? 'border-slate-700 hover:bg-slate-800' : 'border-slate-300 hover:bg-slate-100'
             }`}
-            title="Xem lại từ đầu"
+            title="Đặt lại chiến dịch từ đầu"
           >
-            <RotateCcw className="w-3.5 h-3.5" />
+            <RotateCcw className="w-3.5 h-3.5" /> Đặt lại
           </button>
         </div>
       </div>

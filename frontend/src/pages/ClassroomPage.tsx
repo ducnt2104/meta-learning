@@ -1,7 +1,7 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
-import * as XLSX from 'xlsx';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
+  AlertTriangle,
   BellRing,
   BookOpen,
   CheckCircle2,
@@ -11,8 +11,10 @@ import {
   Edit3,
   FileSpreadsheet,
   FileText,
+  Globe,
   GraduationCap,
   KeyRound,
+  MessageCircle,
   MessageSquare,
   Palette,
   Pin,
@@ -36,21 +38,26 @@ import { Layout } from '@/components/Layout';
 import { EmptyState } from '@/components/EmptyState';
 import { QrModal } from '@/components/QrModal';
 import { MarkdownRichBlock } from '@/components/MarkdownRichBlock';
+import { CommunityNavTabs } from '@/components/community/CommunityNavTabs';
 
 const LazyInteractiveLessonStudio = React.lazy(() => import('@/components/InteractiveLessonStudio'));
 import { useAuth } from '@/contexts/AuthContext';
+import { useNotifications } from '@/contexts/NotificationContext';
 import { useToast } from '@/contexts/ToastContext';
 import {
   addStudentToClass,
   api,
   checkClassCode,
   deleteLesson,
+  disbandClass,
   getExamsSummary,
   importClassStudentsFile,
   listLessons,
   searchStudentsForClass,
   unbanClassStudent,
 } from '@/lib/api';
+import { joinModeLabel, matchesExactDisbandName } from '@/lib/communityHelpers';
+import { realtimeWs } from '@/lib/ws';
 import { formatDateTime } from '@/lib/format';
 import type {
   CodeAvailabilityResponse,
@@ -59,6 +66,15 @@ import type {
   StudentSearchHit,
   User,
 } from '@/types';
+
+type ClassJoinModeOption = 'AUTO_JOIN' | 'APPROVAL_REQUIRED' | 'INVITE_ONLY';
+
+function toClassJoinModeOption(raw?: string | null): ClassJoinModeOption {
+  const upper = (raw || '').toUpperCase();
+  if (upper === 'APPROVAL' || upper === 'APPROVAL_REQUIRED') return 'APPROVAL_REQUIRED';
+  if (upper === 'INVITE_ONLY') return 'INVITE_ONLY';
+  return 'AUTO_JOIN';
+}
 
 interface ClassroomItem {
   id: string;
@@ -72,7 +88,9 @@ interface ClassroomItem {
   cover_image?: string | null;
   theme_color?: string | null;
   show_leaderboard?: boolean;
-  join_mode?: 'AUTO_JOIN' | 'APPROVAL_REQUIRED';
+  is_public?: boolean;
+  is_disbanded?: boolean;
+  join_mode?: ClassJoinModeOption | 'OPEN' | 'APPROVAL' | string;
   teacher_id: string;
   teacher_name: string;
   co_teacher_ids?: string[];
@@ -167,9 +185,11 @@ function generateRandomClassCode(len = 10): string {
 
 type Tab = 'feed' | 'lessons' | 'assignments' | 'members' | 'leaderboard';
 
-export function ClassroomPage() {
+export function ClassroomPage({ embedded = false }: { embedded?: boolean }) {
   const { classId } = useParams<{ classId: string }>();
+  const [searchParams] = useSearchParams();
   const { user } = useAuth();
+  const { refreshCommunityBadges } = useNotifications();
   const toast = useToast();
   const navigate = useNavigate();
 
@@ -186,8 +206,10 @@ export function ClassroomPage() {
   const [newCustomCode, setNewCustomCode] = useState('');
   const [newThemeColor, setNewThemeColor] = useState('#4f46e5');
   const [newShowLeaderboard, setNewShowLeaderboard] = useState(true);
+  const [newIsPublic, setNewIsPublic] = useState(false);
+  const [newJoinMode, setNewJoinMode] = useState<ClassJoinModeOption>('AUTO_JOIN');
   const [createCodeCheck, setCreateCodeCheck] = useState<CodeAvailabilityResponse | null>(null);
-  const [joinCode, setJoinCode] = useState('');
+  const [joinCode, setJoinCode] = useState(() => searchParams.get('join') || '');
 
   // Customize active class modal
   const [showCustomize, setShowCustomize] = useState(false);
@@ -200,11 +222,17 @@ export function ClassroomPage() {
     theme_color: '#4f46e5',
     custom_slug: '',
     show_leaderboard: true,
-    join_mode: 'AUTO_JOIN' as 'AUTO_JOIN' | 'APPROVAL_REQUIRED',
+    is_public: false,
+    join_mode: 'AUTO_JOIN' as ClassJoinModeOption,
   });
   const [editCodeCheck, setEditCodeCheck] = useState<CodeAvailabilityResponse | null>(null);
   const [savingCustomize, setSavingCustomize] = useState(false);
   const [showQrModal, setShowQrModal] = useState(false);
+
+  // Disband class modal (OWNER / ADMIN only, exact name confirmation)
+  const [showDisbandModal, setShowDisbandModal] = useState(false);
+  const [disbandInput, setDisbandInput] = useState('');
+  const [disbanding, setDisbanding] = useState(false);
 
   // Feed state
   const [posts, setPosts] = useState<ClassPost[]>([]);
@@ -263,10 +291,16 @@ export function ClassroomPage() {
   const [directIdentifier, setDirectIdentifier] = useState('');
   const [addingStudent, setAddingStudent] = useState(false);
   const [importingFile, setImportingFile] = useState(false);
-  const [importSummary, setImportSummary] = useState<{ imported: number; skipped: number } | null>(null);
+  const [importSummary, setImportSummary] = useState<{
+    imported: number;
+    invited: number;
+    skipped: number;
+  } | null>(null);
   const importFileRef = useRef<HTMLInputElement | null>(null);
 
   const isTeacherRole = user?.role === 'TEACHER' || user?.role === 'ADMIN';
+  const isOwnerOrAdmin =
+    !!activeClass && !!user && (user.role === 'ADMIN' || activeClass.teacher_id === user.id);
   const isManager =
     !!activeClass &&
     !!user &&
@@ -369,6 +403,19 @@ export function ClassroomPage() {
     loadClasses();
   }, [loadClasses]);
 
+  useEffect(() => {
+    const unsub = realtimeWs.on<{ target_id?: string; name?: string }>(
+      'community:disbanded',
+      (payload) => {
+        if (payload?.name) {
+          toast.info(`Lớp học "${payload.name}" đã được giải tán.`);
+        }
+        void loadClasses();
+      }
+    );
+    return () => unsub();
+  }, [loadClasses, toast]);
+
   const loadActiveDetails = useCallback(async (cid: string, mgr: boolean) => {
     const [pRes, aRes, mRes, lRes] = await Promise.allSettled([
       api.get<ClassPost[]>(`/api/classes/${cid}/posts`),
@@ -446,6 +493,8 @@ export function ClassroomPage() {
         join_code: newCustomCode.trim() || undefined,
         theme_color: newThemeColor,
         show_leaderboard: newShowLeaderboard,
+        is_public: newIsPublic,
+        join_mode: newJoinMode,
       });
       toast.success(`Đã tạo lớp "${c.name}" (Mã: ${c.join_code})`);
       setShowCreate(false);
@@ -454,6 +503,8 @@ export function ClassroomPage() {
       setNewGrade('');
       setNewDesc('');
       setNewCustomCode('');
+      setNewIsPublic(false);
+      setNewJoinMode('AUTO_JOIN');
       await loadClasses();
       navigate(`/classes/${c.id}`);
     } catch (err) {
@@ -472,7 +523,8 @@ export function ClassroomPage() {
       theme_color: activeClass.theme_color || '#4f46e5',
       custom_slug: activeClass.custom_slug || activeClass.join_code || '',
       show_leaderboard: activeClass.show_leaderboard !== false,
-      join_mode: activeClass.join_mode || 'AUTO_JOIN',
+      is_public: Boolean(activeClass.is_public),
+      join_mode: toClassJoinModeOption(activeClass.join_mode),
     });
     setEditCodeCheck(null);
     setShowCustomize(true);
@@ -492,6 +544,7 @@ export function ClassroomPage() {
         theme_color: editClassForm.theme_color,
         custom_slug: editClassForm.custom_slug.trim() || undefined,
         show_leaderboard: editClassForm.show_leaderboard,
+        is_public: editClassForm.is_public,
         join_mode: editClassForm.join_mode,
       });
       toast.success('Đã cập nhật tùy chỉnh lớp học!');
@@ -501,6 +554,26 @@ export function ClassroomPage() {
       toast.error(err instanceof Error ? err.message : 'Không thể lưu tùy chỉnh lớp học');
     } finally {
       setSavingCustomize(false);
+    }
+  };
+
+  const handleDisbandClass = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeClass || !matchesExactDisbandName(disbandInput, activeClass.name)) return;
+    setDisbanding(true);
+    try {
+      await disbandClass(activeClass.id, disbandInput.trim());
+      toast.success(`Đã giải tán lớp "${activeClass.name}".`);
+      setShowDisbandModal(false);
+      setShowCustomize(false);
+      setDisbandInput('');
+      setActiveClass(null);
+      await loadClasses();
+      navigate('/classes');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Không thể giải tán lớp học.');
+    } finally {
+      setDisbanding(false);
     }
   };
 
@@ -527,14 +600,22 @@ export function ClassroomPage() {
     setAddingStudent(true);
     try {
       const res = await addStudentToClass(activeClass.id, identifier.trim());
-      toast.success(`Đã thêm học sinh ${res.student?.full_name || identifier} vào lớp!`);
+      const targetName = res.request?.user_name || res.student?.full_name || identifier.trim();
+      if (res.invited !== false) {
+        toast.success(
+          `Đã gửi lời mời tới ${targetName} — đang chờ học sinh xác nhận (xác nhận 2 chiều).`
+        );
+      } else {
+        toast.success(`Đã thêm học sinh ${targetName} vào lớp!`);
+      }
       setDirectIdentifier('');
       setStudentQuery('');
       setSearchHits([]);
+      void refreshCommunityBadges();
       loadActiveDetails(activeClass.id, isManager);
       loadClasses();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Không tìm thấy hoặc không thể thêm học sinh.');
+      toast.error(err instanceof Error ? err.message : 'Không tìm thấy hoặc không thể gửi lời mời.');
     } finally {
       setAddingStudent(false);
     }
@@ -555,8 +636,16 @@ export function ClassroomPage() {
         ? res.skipped
         : 0;
       const importedCount = typeof res.imported_count === 'number' ? res.imported_count : 0;
-      setImportSummary({ imported: importedCount, skipped: skippedCount });
-      toast.success(`Đã nhập ${importedCount} học sinh vào lớp (bỏ qua ${skippedCount}).`);
+      const invitedCount = typeof res.invited_count === 'number' ? res.invited_count : 0;
+      setImportSummary({ imported: importedCount, invited: invitedCount, skipped: skippedCount });
+      if (invitedCount > 0) {
+        toast.success(
+          `Đã gửi lời mời (xác nhận 2 chiều) tới ${invitedCount} tài khoản sẵn có, tạo mới ${importedCount} học sinh (bỏ qua ${skippedCount}).`
+        );
+        void refreshCommunityBadges();
+      } else {
+        toast.success(`Đã nhập ${importedCount} học sinh vào lớp (bỏ qua ${skippedCount}).`);
+      }
       loadActiveDetails(activeClass.id, isManager);
       loadClasses();
     } catch (err) {
@@ -689,25 +778,30 @@ export function ClassroomPage() {
     toast.success(`Đã gửi nhắc nhở tới ${res.reminded_count} học sinh chưa nộp!`);
   };
 
-  const exportGradebookExcel = () => {
+  const exportGradebookExcel = async () => {
     if (!activeClass) return;
-    const rows = gradeRows.map((r) => {
-      const obj: Record<string, string | number> = {
-        'Họ và tên': r.student.full_name,
-        'Tài khoản': r.student.username,
-      };
-      gbAssignments.forEach((a) => {
-        const cell = r.cells.find((c) => c.assignment_id === a.id);
-        obj[a.title] =
-          cell?.score !== null && cell?.score !== undefined
-            ? cell.score
-            : CELL_BADGE[cell?.status || 'NOT_SUBMITTED']?.label || 'Chưa làm';
+    try {
+      const XLSX = await import('xlsx');
+      const rows = gradeRows.map((r) => {
+        const obj: Record<string, string | number> = {
+          'Họ và tên': r.student.full_name,
+          'Tài khoản': r.student.username,
+        };
+        gbAssignments.forEach((a) => {
+          const cell = r.cells.find((c) => c.assignment_id === a.id);
+          obj[a.title] =
+            cell?.score !== null && cell?.score !== undefined
+              ? cell.score
+              : CELL_BADGE[cell?.status || 'NOT_SUBMITTED']?.label || 'Chưa làm';
+        });
+        return obj;
       });
-      return obj;
-    });
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), 'TienDoLop');
-    XLSX.writeFile(wb, `tien-do-${activeClass.join_code}.xlsx`);
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), 'TienDoLop');
+      XLSX.writeFile(wb, `tien-do-${activeClass.join_code}.xlsx`);
+    } catch {
+      toast.error('Không thể xuất tệp Excel lúc này. Vui lòng thử lại.');
+    }
   };
 
   // Compute class leaderboard from gradebook rows
@@ -746,9 +840,10 @@ export function ClassroomPage() {
     ...(showLeaderboardTab ? ([['leaderboard', 'Bảng xếp hạng lớp']] as Array<[Tab, string]>) : []),
   ];
 
-  return (
-    <Layout>
+  const pageBody = (
+    <>
       <div className="space-y-6">
+        {!embedded && <CommunityNavTabs activeTab="classes" />}
         {/* Header */}
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -854,6 +949,31 @@ export function ClassroomPage() {
               />
             </div>
 
+            <div className="grid gap-3 sm:grid-cols-2">
+              <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-line bg-surface-muted/40 px-3 py-2 text-xs text-ink-secondary">
+                <input
+                  type="checkbox"
+                  checked={newIsPublic}
+                  onChange={(e) => setNewIsPublic(e.target.checked)}
+                />
+                <span>
+                  <strong className="text-ink">Hiển thị công khai</strong> — cho phép học sinh tìm thấy trong mục Khám phá
+                </span>
+              </label>
+              <label className="flex items-center justify-between gap-2 rounded-xl border border-line bg-surface-muted/40 px-3 py-2 text-xs text-ink-secondary">
+                <span className="font-medium text-ink">Chế độ tham gia:</span>
+                <select
+                  className="input w-auto py-1 text-xs"
+                  value={newJoinMode}
+                  onChange={(e) => setNewJoinMode(e.target.value as ClassJoinModeOption)}
+                >
+                  <option value="AUTO_JOIN">Mở tự do</option>
+                  <option value="APPROVAL_REQUIRED">Cần duyệt</option>
+                  <option value="INVITE_ONLY">Chỉ theo lời mời</option>
+                </select>
+              </label>
+            </div>
+
             <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
               <div className="flex flex-wrap items-center gap-3">
                 <span className="font-medium text-ink-secondary">Màu chủ đạo:</span>
@@ -944,11 +1064,14 @@ export function ClassroomPage() {
                     <div className="flex flex-wrap items-center gap-2 text-xs text-white/85">
                       {activeClass.subject && <span className="rounded-full bg-white/15 px-2.5 py-0.5">{activeClass.subject}</span>}
                       {activeClass.grade && <span className="rounded-full bg-white/15 px-2.5 py-0.5">{activeClass.grade}</span>}
-                      {activeClass.join_mode === 'APPROVAL_REQUIRED' && (
-                        <span className="rounded-full bg-amber-400/90 px-2 py-0.5 font-semibold text-slate-950">
-                          Cần duyệt vào lớp
+                      {activeClass.is_public && (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-400/90 px-2 py-0.5 font-semibold text-slate-950">
+                          <Globe className="h-3 w-3" /> Công khai
                         </span>
                       )}
+                      <span className="rounded-full bg-white/20 px-2 py-0.5 font-medium text-white">
+                        {joinModeLabel(activeClass.join_mode)}
+                      </span>
                     </div>
                     <h2 className="text-xl font-bold">{activeClass.name}</h2>
                     {activeClass.description && (
@@ -970,6 +1093,12 @@ export function ClassroomPage() {
                   </div>
 
                   <div className="flex flex-wrap gap-2">
+                    <Link
+                      to={`/chat?channel=${encodeURIComponent(`class:${activeClass.id}`)}`}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-white/20 px-3 py-1.5 text-xs font-semibold text-white backdrop-blur-sm hover:bg-white/30"
+                    >
+                      <MessageCircle className="h-3.5 w-3.5" /> Chat lớp
+                    </Link>
                     <button
                       type="button"
                       onClick={() => setShowQrModal(true)}
@@ -1509,12 +1638,19 @@ export function ClassroomPage() {
                   {/* 3 Student Addition Methods (Manager only) */}
                   {isManager && (
                     <div className="grid gap-4 lg:grid-cols-3">
-                      {/* Method 1: Live search & add by username / email */}
+                      {/* Method 1: Live search & Two-Way Consent Invite by username / email */}
                       <div className="card space-y-2.5 p-4">
                         <h3 className="flex items-center gap-1.5 text-sm font-semibold text-ink">
                           <UserPlus className="h-4 w-4 text-accent-600" />
-                          1. Thêm bằng Tài khoản / Email
+                          1. Gửi lời mời (Xác nhận 2 chiều)
                         </h3>
+                        <p className="text-[11px] leading-relaxed text-ink-muted">
+                          Học sinh sẽ nhận lời mời và tự bấm <strong>Chấp nhận</strong> trong mục{' '}
+                          <Link to="/community?tab=requests" className="font-semibold text-accent-600 hover:underline">
+                            Lời mời & Yêu cầu
+                          </Link>
+                          .
+                        </p>
                         <div className="relative">
                           <Search className="absolute left-2.5 top-2.5 h-3.5 w-3.5 text-ink-muted" />
                           <input
@@ -1541,7 +1677,7 @@ export function ClassroomPage() {
                                   onClick={() => handleAddStudentByIdentifier(hit.username)}
                                   className="btn-accent min-h-[28px] shrink-0 px-2 py-0.5 text-[11px]"
                                 >
-                                  Thêm
+                                  Mời
                                 </button>
                               </div>
                             ))}
@@ -1560,7 +1696,7 @@ export function ClassroomPage() {
                             onClick={() => handleAddStudentByIdentifier(directIdentifier)}
                             className="btn-primary min-h-[34px] px-2.5 text-xs"
                           >
-                            Thêm
+                            Gửi lời mời
                           </button>
                         </div>
                       </div>
@@ -1609,7 +1745,7 @@ export function ClassroomPage() {
                           </span>
                           <select
                             className="input w-auto py-1 text-xs"
-                            value={activeClass.join_mode || 'AUTO_JOIN'}
+                            value={toClassJoinModeOption(activeClass.join_mode)}
                             onChange={async (e) => {
                               await api.patch(`/api/classes/${activeClass.id}/settings`, {
                                 join_mode: e.target.value,
@@ -1618,8 +1754,9 @@ export function ClassroomPage() {
                               loadClasses();
                             }}
                           >
-                            <option value="AUTO_JOIN">Tự động vào</option>
+                            <option value="AUTO_JOIN">Mở tự do</option>
                             <option value="APPROVAL_REQUIRED">Cần GV duyệt</option>
+                            <option value="INVITE_ONLY">Chỉ theo lời mời</option>
                           </select>
                         </label>
                       </div>
@@ -1651,7 +1788,9 @@ export function ClassroomPage() {
                         </button>
                         {importSummary && (
                           <p className="rounded-lg bg-emerald-50 px-2.5 py-1.5 text-[11px] font-medium text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300">
-                            Đã thêm {importSummary.imported} học sinh (bỏ qua {importSummary.skipped}).
+                            {importSummary.invited > 0
+                              ? `Đã gửi ${importSummary.invited} lời mời 2 chiều, tạo mới ${importSummary.imported} học sinh (bỏ qua ${importSummary.skipped}).`
+                              : `Đã thêm ${importSummary.imported} học sinh (bỏ qua ${importSummary.skipped}).`}
                           </p>
                         )}
                       </div>
@@ -1996,6 +2135,33 @@ export function ClassroomPage() {
                   ))}
                 </div>
               </div>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-line bg-surface-muted/40 p-2.5 text-ink-secondary">
+                  <input
+                    type="checkbox"
+                    checked={editClassForm.is_public}
+                    onChange={(e) => setEditClassForm({ ...editClassForm, is_public: e.target.checked })}
+                  />
+                  Hiển thị công khai trên Khám phá
+                </label>
+                <div>
+                  <label className="label">Chế độ tham gia</label>
+                  <select
+                    className="input py-1.5"
+                    value={editClassForm.join_mode}
+                    onChange={(e) =>
+                      setEditClassForm({
+                        ...editClassForm,
+                        join_mode: e.target.value as ClassJoinModeOption,
+                      })
+                    }
+                  >
+                    <option value="AUTO_JOIN">Mở tự do</option>
+                    <option value="APPROVAL_REQUIRED">Cần duyệt</option>
+                    <option value="INVITE_ONLY">Chỉ theo lời mời</option>
+                  </select>
+                </div>
+              </div>
               <label className="flex cursor-pointer items-center gap-2 text-ink-secondary">
                 <input
                   type="checkbox"
@@ -2004,6 +2170,29 @@ export function ClassroomPage() {
                 />
                 Hiển thị tab Bảng xếp hạng lớp cho học sinh
               </label>
+
+              {isOwnerOrAdmin && (
+                <div className="rounded-xl border border-rose-500/35 bg-rose-500/5 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <p className="font-semibold text-rose-700 dark:text-rose-300">Vùng nguy hiểm</p>
+                      <p className="text-[11px] text-ink-muted">
+                        Giải tán lớp sẽ ẩn khỏi Khám phá và thông báo tới toàn bộ thành viên.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDisbandInput('');
+                        setShowDisbandModal(true);
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-700"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" /> Giải tán lớp
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
 
             <div className="flex justify-end gap-2 border-t border-line pt-3">
@@ -2012,6 +2201,82 @@ export function ClassroomPage() {
               </button>
               <button type="submit" disabled={savingCustomize} className="btn-accent">
                 {savingCustomize ? 'Đang lưu...' : 'Lưu tùy chỉnh'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* DISBAND CLASS MODAL (OWNER / ADMIN ONLY) */}
+      {showDisbandModal && activeClass && isOwnerOrAdmin && (
+        <div
+          className="fixed inset-0 z-[95] flex items-center justify-center bg-zinc-950/65 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Xác nhận giải tán lớp học"
+          onClick={() => setShowDisbandModal(false)}
+        >
+          <form
+            onSubmit={handleDisbandClass}
+            onClick={(e) => e.stopPropagation()}
+            className="card w-full max-w-md space-y-4 p-5 text-xs shadow-2xl"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-start gap-2.5">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-rose-500/15 text-rose-600">
+                  <AlertTriangle className="h-5 w-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-rose-700 dark:text-rose-300">
+                    Giải tán lớp học
+                  </h3>
+                  <p className="mt-0.5 text-ink-muted">
+                    Hành động này không thể hoàn tác và sẽ thông báo tới tất cả học sinh trong lớp.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowDisbandModal(false)}
+                className="rounded-lg p-1 text-ink-muted hover:text-ink"
+                aria-label="Đóng"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div>
+              <label className="label">
+                Nhập chính xác tên lớp{' '}
+                <code className="rounded bg-surface-muted px-1.5 py-0.5 font-mono font-bold text-ink">
+                  {activeClass.name}
+                </code>{' '}
+                để mở khóa nút giải tán:
+              </label>
+              <input
+                className="input font-semibold"
+                placeholder={activeClass.name}
+                value={disbandInput}
+                onChange={(e) => setDisbandInput(e.target.value)}
+                autoComplete="off"
+              />
+            </div>
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setShowDisbandModal(false)}
+                className="btn-secondary text-xs"
+              >
+                Hủy
+              </button>
+              <button
+                type="submit"
+                disabled={!matchesExactDisbandName(disbandInput, activeClass.name) || disbanding}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-rose-700 disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                {disbanding ? 'Đang giải tán...' : 'Xác nhận giải tán lớp'}
               </button>
             </div>
           </form>
@@ -2123,6 +2388,8 @@ export function ClassroomPage() {
           </div>
         </div>
       )}
-    </Layout>
+    </>
   );
+
+  return embedded ? pageBody : <Layout>{pageBody}</Layout>;
 }

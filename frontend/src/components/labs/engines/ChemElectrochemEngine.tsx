@@ -1,7 +1,9 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { BatteryCharging, Pause, Play, Zap } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { BatteryCharging, Pause, Play, RotateCcw, Zap } from 'lucide-react';
 import type { LabEngineProps } from '@/labs-catalog/types';
 import { simComputeSync } from '@/labs-catalog/wasmBridge';
+import { useCanvasViewport, type CanvasFrameInfo } from '@/hooks/useCanvasViewport';
+import { clamp, safeDiv, safeLog, safeMod, sanitizeFinite } from '../labMath';
 
 type ElectroMode = 'galvanic' | 'electrolysis';
 
@@ -34,6 +36,7 @@ function pickParam(params: Record<string, number>, keys: string[], fallback: num
 export const ChemElectrochemEngine: React.FC<LabEngineProps> = ({
   item,
   params,
+  setParam,
   reduceMotion,
   isDark,
 }) => {
@@ -48,8 +51,7 @@ export const ChemElectrochemEngine: React.FC<LabEngineProps> = ({
   const [mode, setMode] = useState<ElectroMode>(initialMode);
   const [anodeIdx, setAnodeIdx] = useState(1); // Zn
   const [cathodeIdx, setCathodeIdx] = useState(3); // Cu
-  const [running, setRunning] = useState(true);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [running, setRunning] = useState(!reduceMotion);
 
   useEffect(() => {
     setMode(initialMode);
@@ -58,16 +60,16 @@ export const ChemElectrochemEngine: React.FC<LabEngineProps> = ({
   const anode = COUPLES[anodeIdx] ?? COUPLES[1];
   const cathode = COUPLES[cathodeIdx] ?? COUPLES[3];
 
-  const concAnode = Math.max(0.001, pickParam(params, ['conc_anode', 'conc_anode_m', 'c_zn', 'c_anode', 'c1'], 1.0));
-  const concCathode = Math.max(0.001, pickParam(params, ['conc_cathode', 'conc_cathode_m', 'c_cu', 'c_cathode', 'c2'], 1.0));
+  const concAnode = clamp(pickParam(params, ['conc_anode', 'conc_anode_m', 'c_zn', 'c_anode', 'c1'], 1.0), 1e-6, 10);
+  const concCathode = clamp(pickParam(params, ['conc_cathode', 'conc_cathode_m', 'c_cu', 'c_cathode', 'c2'], 1.0), 1e-6, 10);
   const tempRaw = pickParam(params, ['temp_k', 'T', 'temp_c'], 298.15);
-  const tempK = tempRaw > 180 ? tempRaw : tempRaw + 273.15;
+  const tempK = clamp(tempRaw > 180 ? tempRaw : tempRaw + 273.15, 100, 1200);
 
   // Electrolysis Faraday parameters
-  const currentA = Math.max(0.1, pickParam(params, ['current', 'current_a', 'I', 'amperage'], 2.5));
-  const timeS = Math.max(10, pickParam(params, ['time', 'time_s', 't', 'duration'], 1800));
-  const molarMass = Math.max(1, pickParam(params, ['molar_mass', 'A', 'M'], 63.55));
-  const nElec = Math.max(1, Math.round(pickParam(params, ['n_electrons', 'n', 'valence'], 2)));
+  const currentA = clamp(pickParam(params, ['current', 'current_a', 'I', 'amperage'], 2.5), 0.1, 100);
+  const timeS = clamp(pickParam(params, ['time', 'time_s', 't', 'duration'], 1800), 1, 86400);
+  const molarMass = clamp(pickParam(params, ['molar_mass', 'A', 'M'], 63.55), 1, 300);
+  const nElec = Math.max(1, Math.round(clamp(pickParam(params, ['n_electrons', 'n', 'valence'], 2), 1, 8)));
 
   const galvanicData = useMemo(() => {
     const wasm = simComputeSync<{
@@ -85,13 +87,16 @@ export const ChemElectrochemEngine: React.FC<LabEngineProps> = ({
     });
     if (wasm && Number.isFinite(wasm.e_cell_v)) return wasm;
     const e0 = cathode.e0 - anode.e0;
-    const n = anode.n === cathode.n ? anode.n : anode.n * cathode.n;
-    const q = Math.pow(concAnode, n / anode.n) / Math.pow(concCathode, n / cathode.n);
-    const eCell = e0 - ((8.31446 * tempK) / (n * 96485.33)) * Math.log(q);
+    const n = Math.max(1, anode.n === cathode.n ? anode.n : anode.n * cathode.n);
+    const numQ = Math.pow(Math.max(1e-9, concAnode), safeDiv(n, Math.max(1, anode.n), 1));
+    const denQ = Math.pow(Math.max(1e-9, concCathode), safeDiv(n, Math.max(1, cathode.n), 1));
+    const q = Math.max(1e-12, safeDiv(numQ, denQ, 1));
+    const nernstFactor = safeDiv(8.31446 * tempK, n * 96485.33, 0);
+    const eCell = sanitizeFinite(e0 - nernstFactor * safeLog(q, 0), e0);
     return {
-      e0_cell_v: Number(e0.toFixed(3)),
+      e0_cell_v: Number(sanitizeFinite(e0, 0).toFixed(3)),
       e_cell_v: Number(eCell.toFixed(3)),
-      delta_g_kj: Number(((-n * 96485.33 * eCell) / 1000).toFixed(2)),
+      delta_g_kj: Number(sanitizeFinite((-n * 96485.33 * eCell) / 1000, 0).toFixed(2)),
       spontaneous: eCell > 0,
     };
   }, [anode, cathode, concAnode, concCathode, tempK]);
@@ -110,34 +115,19 @@ export const ChemElectrochemEngine: React.FC<LabEngineProps> = ({
     });
     if (wasm && Number.isFinite(wasm.mass_deposited_g)) return wasm;
     const charge = currentA * timeS;
-    const molDep = charge / (96485.33 * nElec);
+    const molDep = safeDiv(charge, 96485.33 * Math.max(1, nElec), 0);
     return {
-      charge_c: Number(charge.toFixed(1)),
-      mass_deposited_g: Number((molDep * molarMass).toFixed(3)),
-      gas_vol_dkc_l: Number((molDep * 24.79).toFixed(3)),
+      charge_c: Number(sanitizeFinite(charge, 0).toFixed(1)),
+      mass_deposited_g: Number(sanitizeFinite(molDep * molarMass, 0).toFixed(3)),
+      gas_vol_dkc_l: Number(sanitizeFinite(molDep * 24.79, 0).toFixed(3)),
     };
   }, [currentA, timeS, molarMass, nElec]);
 
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    let rafId = 0;
-    let phase = 0;
-
-    const render = () => {
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const rect = canvas.getBoundingClientRect();
-      const W = Math.max(320, rect.width);
-      const H = Math.max(300, rect.height);
-      if (canvas.width !== Math.round(W * dpr) || canvas.height !== Math.round(H * dpr)) {
-        canvas.width = Math.round(W * dpr);
-        canvas.height = Math.round(H * dpr);
-      }
-      ctx.save();
-      ctx.scale(dpr, dpr);
+  const drawFrame = useCallback(
+    (ctx: CanvasRenderingContext2D, frame: CanvasFrameInfo) => {
+      const W = Math.max(320, frame.width);
+      const H = Math.max(300, frame.height);
+      const phase = frame.time * 2.1;
 
       ctx.fillStyle = isDark ? '#020617' : '#f8fafc';
       ctx.fillRect(0, 0, W, H);
@@ -169,7 +159,7 @@ export const ChemElectrochemEngine: React.FC<LabEngineProps> = ({
         const wireLen = rightCx + 16 - (leftCx - 16);
         const eCount = 9;
         for (let i = 0; i < eCount; i++) {
-          const u = ((i / eCount + (dir * phase * 0.14)) % 1 + 1) % 1;
+          const u = safeMod(i / eCount + dir * phase * 0.14, 1);
           const ex = leftCx - 16 + u * wireLen;
           if (Math.abs(ex - W * 0.5) > 46) {
             ctx.fillStyle = '#38bdf8';
@@ -413,19 +403,31 @@ export const ChemElectrochemEngine: React.FC<LabEngineProps> = ({
         ctx.fillText(`Anode (+): Thoát khí (${faradayData.gas_vol_dkc_l} L)`, rightEx, ty + tankH + 20);
         ctx.textAlign = 'left';
       }
+    },
+    [mode, isDark, reduceMotion, running, anode, cathode, galvanicData, faradayData, currentA],
+  );
 
-      ctx.restore();
-      if (running && !reduceMotion) {
-        phase += 0.035;
-        rafId = window.requestAnimationFrame(render);
-      }
-    };
+  const viewport = useCanvasViewport({
+    playing: running && !reduceMotion,
+    defaultWidth: 640,
+    defaultHeight: 360,
+    onFrame: drawFrame,
+  });
 
-    render();
-    return () => {
-      if (rafId) window.cancelAnimationFrame(rafId);
-    };
-  }, [mode, isDark, reduceMotion, running, anode, cathode, galvanicData, faradayData, currentA]);
+  useEffect(() => {
+    viewport.redraw();
+  }, [drawFrame, viewport.redraw]);
+
+  const handleLocalReset = () => {
+    setMode(initialMode);
+    setAnodeIdx(1);
+    setCathodeIdx(3);
+    setRunning(!reduceMotion && !viewport.effectiveReducedMotion);
+    for (const p of item.preset_params) {
+      setParam(p.key, p.default);
+    }
+    viewport.resetClock();
+  };
 
   return (
     <div
@@ -502,20 +504,34 @@ export const ChemElectrochemEngine: React.FC<LabEngineProps> = ({
           <button
             type="button"
             onClick={() => setRunning((r) => !r)}
-            disabled={reduceMotion}
+            disabled={reduceMotion || viewport.effectiveReducedMotion}
             className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border ${
               isDark ? 'border-slate-700 hover:bg-slate-800' : 'border-slate-300 hover:bg-slate-100'
             } disabled:opacity-40`}
           >
-            {running && !reduceMotion ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+            {running && !reduceMotion && !viewport.effectiveReducedMotion ? (
+              <Pause className="w-3.5 h-3.5" />
+            ) : (
+              <Play className="w-3.5 h-3.5" />
+            )}
             {running ? 'Tạm dừng' : 'Chạy dòng e⁻'}
+          </button>
+          <button
+            type="button"
+            onClick={handleLocalReset}
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border ${
+              isDark ? 'border-slate-700 hover:bg-slate-800' : 'border-slate-300 hover:bg-slate-100'
+            }`}
+            title="Đặt lại mạch điện hóa"
+          >
+            <RotateCcw className="w-3.5 h-3.5" /> Đặt lại
           </button>
         </div>
       </div>
 
       {/* Interactive Canvas */}
-      <div className="relative h-[340px] sm:h-[380px] w-full">
-        <canvas ref={canvasRef} className="w-full h-full block" />
+      <div ref={viewport.containerRef} className="relative h-[340px] sm:h-[380px] w-full">
+        <canvas ref={viewport.canvasRef} className="w-full h-full block" />
       </div>
 
       {/* Live Readout Strip */}

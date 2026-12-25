@@ -14,27 +14,65 @@ fn rk4_step<const N: usize, F: Fn(f64, [f64; N]) -> [f64; N]>(
     dt: f64,
     deriv: &F,
 ) -> [f64; N] {
-    let k1 = deriv(t, y);
+    let clean = |arr: [f64; N]| -> [f64; N] {
+        let mut c = [0.0; N];
+        for i in 0..N {
+            c[i] = if arr[i].is_finite() {
+                arr[i].clamp(-1e7, 1e7)
+            } else {
+                0.0
+            };
+        }
+        c
+    };
+    let k1 = clean(deriv(t, y));
     let mut y2 = [0.0; N];
     for i in 0..N {
-        y2[i] = y[i] + 0.5 * dt * k1[i];
+        y2[i] = (y[i] + 0.5 * dt * k1[i]).clamp(-1e7, 1e7);
     }
-    let k2 = deriv(t + 0.5 * dt, y2);
+    let k2 = clean(deriv(t + 0.5 * dt, y2));
     let mut y3 = [0.0; N];
     for i in 0..N {
-        y3[i] = y[i] + 0.5 * dt * k2[i];
+        y3[i] = (y[i] + 0.5 * dt * k2[i]).clamp(-1e7, 1e7);
     }
-    let k3 = deriv(t + 0.5 * dt, y3);
+    let k3 = clean(deriv(t + 0.5 * dt, y3));
     let mut y4 = [0.0; N];
     for i in 0..N {
-        y4[i] = y[i] + dt * k3[i];
+        y4[i] = (y[i] + dt * k3[i]).clamp(-1e7, 1e7);
     }
-    let k4 = deriv(t + dt, y4);
+    let k4 = clean(deriv(t + dt, y4));
     let mut out = [0.0; N];
     for i in 0..N {
-        out[i] = y[i] + (dt / 6.0) * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]);
+        let next = y[i] + (dt / 6.0) * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]);
+        out[i] = if next.is_finite() {
+            next.clamp(-1e7, 1e7)
+        } else {
+            y[i]
+        };
     }
     out
+}
+
+/// Deterministic fixed-substep RK4 integrator: subdivides `dt` into equal RK4 substeps
+/// whenever characteristic frequency `char_rate` makes `char_rate * dt > 0.25`, preventing
+/// stiffness divergence/NaN on extreme slider parameters while preserving 4th-order accuracy.
+fn rk4_advance<const N: usize, F: Fn(f64, [f64; N]) -> [f64; N]>(
+    t: f64,
+    mut y: [f64; N],
+    dt: f64,
+    char_rate: f64,
+    deriv: &F,
+) -> [f64; N] {
+    let substeps = if char_rate.is_finite() && char_rate > 0.0 {
+        ((char_rate * dt / 0.25).ceil() as usize).clamp(1, 32)
+    } else {
+        1
+    };
+    let h = dt / substeps as f64;
+    for s in 0..substeps {
+        y = rk4_step(t + s as f64 * h, y, h, deriv);
+    }
+    y
 }
 
 pub fn compute_mechanics_rk4(p: &Value) -> Result<Value, String> {
@@ -71,7 +109,7 @@ pub fn compute_mechanics_rk4(p: &Value) -> Result<Value, String> {
                     "pe": round4(pe),
                     "total_e": round4(ke + pe)
                 }));
-                state = rk4_step(t, state, dt, &deriv);
+                state = rk4_advance(t, state, dt, (g / l).sqrt().max(damping), &deriv);
             }
             let period_small = 2.0 * PI * (l / g).sqrt();
             Ok(json!({
@@ -98,22 +136,23 @@ pub fn compute_mechanics_rk4(p: &Value) -> Result<Value, String> {
                 let delta = th1 - th2;
                 let sin_d = delta.sin();
                 let cos_d = delta.cos();
-                let denom = 2.0 * m1 + m2 - m2 * (2.0 * delta).cos();
+                let denom = (2.0 * m1 + m2 - m2 * (2.0 * delta).cos()).max(1e-9);
                 let a1 = (-g * (2.0 * m1 + m2) * th1.sin()
                     - m2 * g * (th1 - 2.0 * th2).sin()
                     - 2.0 * sin_d * m2 * (w2 * w2 * l2 + w1 * w1 * l1 * cos_d))
-                    / (l1 * denom);
+                    / (l1 * denom).max(1e-9);
                 let a2 = (2.0
                     * sin_d
                     * (w1 * w1 * l1 * (m1 + m2)
                         + g * (m1 + m2) * th1.cos()
                         + w2 * w2 * l2 * m2 * cos_d))
-                    / (l2 * denom);
+                    / (l2 * denom).max(1e-9);
                 [w1, a1, w2, a2]
             };
 
             let mut state = [t1, 0.0, t2, 0.0];
             let mut frames = Vec::with_capacity(steps);
+            let char_rate = (g / l1.min(l2)).sqrt().max(4.0);
             for i in 0..steps {
                 let t = i as f64 * dt;
                 let x1 = l1 * state[0].sin();
@@ -127,7 +166,7 @@ pub fn compute_mechanics_rk4(p: &Value) -> Result<Value, String> {
                     "x2": round4(x2),
                     "y2": round4(y2)
                 }));
-                state = rk4_step(t, state, dt, &deriv);
+                state = rk4_advance(t, state, dt, char_rate, &deriv);
             }
             Ok(json!({ "mode": "double_pendulum", "frames": frames }))
         }
@@ -165,7 +204,7 @@ pub fn compute_mechanics_rk4(p: &Value) -> Result<Value, String> {
                     "ke": round4(ke),
                     "pe": round4(pe)
                 }));
-                state = rk4_step(t, state, dt, &deriv);
+                state = rk4_advance(t, state, dt, omega0.max(c / m), &deriv);
             }
             Ok(json!({
                 "mode": "spring",
@@ -616,22 +655,24 @@ pub fn compute_optics_waves(p: &Value) -> Result<Value, String> {
             let sin_t = (n1 / n2) * inc_rad.sin();
             let tir = sin_t.abs() > 1.0;
             let crit_deg = if n1 > n2 {
-                Some(round4((n2 / n1).asin().to_degrees()))
+                Some(round4((n2 / n1).clamp(-1.0, 1.0).asin().to_degrees()))
             } else {
                 None
             };
             let refr_deg = if tir {
                 None
             } else {
-                Some(round4(sin_t.asin().to_degrees()))
+                Some(round4(sin_t.clamp(-1.0, 1.0).asin().to_degrees()))
             };
             let (rs, rp) = if tir {
                 (1.0, 1.0)
             } else {
                 let cos_i = inc_rad.cos();
                 let cos_t = (1.0 - sin_t * sin_t).max(0.0).sqrt();
-                let r_s = ((n1 * cos_i - n2 * cos_t) / (n1 * cos_i + n2 * cos_t)).powi(2);
-                let r_p = ((n1 * cos_t - n2 * cos_i) / (n1 * cos_t + n2 * cos_i)).powi(2);
+                let denom_s = (n1 * cos_i + n2 * cos_t).max(1e-12);
+                let denom_p = (n1 * cos_t + n2 * cos_i).max(1e-12);
+                let r_s = ((n1 * cos_i - n2 * cos_t) / denom_s).powi(2);
+                let r_p = ((n1 * cos_t - n2 * cos_i) / denom_p).powi(2);
                 (r_s, r_p)
             };
             Ok(json!({
@@ -815,6 +856,8 @@ pub fn compute_em_field_3d(p: &Value) -> Result<Value, String> {
                 let az = qm * (ez + vx * by - vy * bx);
                 [vx, vy, vz, ax, ay, az]
             };
+            let b_mag = (bx * bx + by * by + bz * bz).sqrt();
+            let omega_c = qm.abs() * b_mag;
             let mut state = [0.0, 0.0, 0.0, vx0, vy0, vz0];
             let mut trajectory = Vec::with_capacity(steps);
             for i in 0..steps {
@@ -825,9 +868,8 @@ pub fn compute_em_field_3d(p: &Value) -> Result<Value, String> {
                     "y": round4(state[1]),
                     "z": round4(state[2])
                 }));
-                state = rk4_step(t, state, dt, &deriv);
+                state = rk4_advance(t, state, dt, omega_c, &deriv);
             }
-            let b_mag = (bx * bx + by * by + bz * bz).sqrt();
             let v_perp = vx0.hypot(vy0);
             let cyclotron_r = if (q * b_mag).abs() > 1e-9 {
                 (m * v_perp) / (q.abs() * b_mag)
@@ -1110,8 +1152,8 @@ pub fn compute_thermo_nuclear(p: &Value) -> Result<Value, String> {
             let work_net = q_in * eff;
             let q_out = q_in - work_net;
 
-            let v3 = v2 * (t_hot / t_cold).powf(1.0 / (gamma - 1.0));
-            let v4 = v1 * (t_hot / t_cold).powf(1.0 / (gamma - 1.0));
+            let v3 = (v2 * (t_hot / t_cold).powf(1.0 / (gamma - 1.0))).clamp(v2 + 1e-6, 1e4);
+            let v4 = (v1 * (t_hot / t_cold).powf(1.0 / (gamma - 1.0))).clamp(v1 + 1e-6, 1e4);
             let seg = 24usize;
             let mut pv_curve = Vec::with_capacity(seg * 4);
             // Leg 1: Isothermal expansion v1 -> v2 at T_hot

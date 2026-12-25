@@ -1,8 +1,10 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Activity, Pause, Play, RotateCcw, Zap } from 'lucide-react';
 import type { LabEngineProps } from '@/labs-catalog/types';
 import { formatLabNumber } from '@/labs-catalog/expr';
 import { simComputeSync } from '@/labs-catalog/wasmBridge';
+import { useCanvasViewport, type CanvasFrameInfo } from '@/hooks/useCanvasViewport';
+import { clamp, safeDiv, safeMod, safeSqrt, sanitizeFinite } from '../labMath';
 
 type CircuitMode = 'ac_rlc' | 'dc_ohm';
 
@@ -74,9 +76,6 @@ export const PhysicsCircuitEngine: React.FC<LabEngineProps> = ({
   const [mode, setMode] = useState<CircuitMode>(initialMode);
   const [playing, setPlaying] = useState(!reduceMotion);
 
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const sizeRef = useRef({ w: 680, h: 420 });
   const phaseRef = useRef(0);
   const electronOffsetRef = useRef(0);
 
@@ -99,8 +98,8 @@ export const PhysicsCircuitEngine: React.FC<LabEngineProps> = ({
     const freq = Math.max(5, pickParam(params, ['freq_hz', 'f', 'freq', 'frequency'], 50));
 
     if (mode === 'dc_ohm') {
-      const rEq = r + r2;
-      const iDc = vRms / rEq;
+      const rEq = Math.max(1e-6, r + r2);
+      const iDc = safeDiv(vRms, rEq, 0);
       const v1 = iDc * r;
       const v2 = iDc * r2;
       const power = vRms * iDc;
@@ -138,71 +137,47 @@ export const PhysicsCircuitEngine: React.FC<LabEngineProps> = ({
     });
 
     const omega = 2 * Math.PI * freq;
-    const xl = wasm?.xl_ohm ?? omega * lHenry;
-    const xc = wasm?.xc_ohm ?? 1 / (omega * cFarad);
-    const z = wasm?.impedance_ohm ?? Math.hypot(r, xl - xc);
-    const phaseRad = wasm?.phase_deg !== undefined ? (wasm.phase_deg * Math.PI) / 180 : Math.atan2(xl - xc, r);
+    const xl = sanitizeFinite(wasm?.xl_ohm ?? omega * lHenry, omega * lHenry);
+    const xcFallback = safeDiv(1, omega * cFarad, 0);
+    const xc = sanitizeFinite(wasm?.xc_ohm ?? xcFallback, xcFallback);
+    const zFallback = Math.hypot(r, xl - xc);
+    const z = Math.max(1e-6, sanitizeFinite(wasm?.impedance_ohm ?? zFallback, zFallback));
+    const phaseRadFallback = Math.atan2(xl - xc, r);
+    const phaseRad =
+      wasm?.phase_deg !== undefined && Number.isFinite(wasm.phase_deg)
+        ? (wasm.phase_deg * Math.PI) / 180
+        : phaseRadFallback;
     const phaseDeg = (phaseRad * 180) / Math.PI;
-    const iRms = wasm?.i_rms_a ?? vRms / Math.max(1e-6, z);
-    const vR = wasm?.v_r ?? iRms * r;
-    const vL = wasm?.v_l ?? iRms * xl;
-    const vC = wasm?.v_c ?? iRms * xc;
-    const pf = wasm?.power_factor ?? Math.cos(phaseRad);
-    const power = wasm?.active_power_w ?? vRms * iRms * pf;
-    const f0 = wasm?.resonance_freq_hz ?? 1 / (2 * Math.PI * Math.sqrt(lHenry * cFarad));
-    const isResonant = Math.abs(xl - xc) / Math.max(1, r) < 0.08;
+    const iRmsFallback = safeDiv(vRms, z, 0);
+    const iRms = sanitizeFinite(wasm?.i_rms_a ?? iRmsFallback, iRmsFallback);
+    const vR = sanitizeFinite(wasm?.v_r ?? iRms * r, iRms * r);
+    const vL = sanitizeFinite(wasm?.v_l ?? iRms * xl, iRms * xl);
+    const vC = sanitizeFinite(wasm?.v_c ?? iRms * xc, iRms * xc);
+    const pf = clamp(sanitizeFinite(wasm?.power_factor ?? Math.cos(phaseRad), Math.cos(phaseRad)), -1, 1);
+    const power = sanitizeFinite(wasm?.active_power_w ?? vRms * iRms * pf, vRms * iRms * pf);
+    const f0Fallback = safeDiv(1, 2 * Math.PI * safeSqrt(lHenry * cFarad), 0);
+    const f0 = sanitizeFinite(wasm?.resonance_freq_hz ?? f0Fallback, f0Fallback);
+    const isResonant = safeDiv(Math.abs(xl - xc), Math.max(1, r), 1) < 0.08;
 
     return { r, r2, lHenry, cFarad, vRms, freq, xl, xc, z, phaseRad, phaseDeg, iRms, vR, vL, vC, pf, power, f0, isResonant };
   }, [params, mode]);
 
-  useEffect(() => {
-    const el = containerRef.current;
-    if (!el) return;
-    const ro = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        sizeRef.current = {
-          w: Math.max(300, Math.floor(entry.contentRect.width)),
-          h: Math.max(340, Math.floor(entry.contentRect.height)),
-        };
-      }
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
-
-  useEffect(() => {
-    let rafId = 0;
-    let last = performance.now();
-
-    const draw = (now: number) => {
-      const dt = Math.min(0.05, (now - last) / 1000);
-      last = now;
-      if (playing && !reduceMotion) {
+  const onFrame = useCallback(
+    (ctx: CanvasRenderingContext2D, frame: CanvasFrameInfo) => {
+      if (frame.isAnimating) {
         const angularVis = 2.4 + Math.min(4.5, circuit.freq / 40);
-        phaseRef.current += dt * angularVis;
+        phaseRef.current += frame.dt * angularVis;
         const drift =
           mode === 'dc_ohm'
-            ? Math.min(2.6, Math.max(0.3, circuit.iRms * 6)) * dt * 0.35
-            : Math.sin(phaseRef.current - circuit.phaseRad) * Math.min(2.2, Math.max(0.35, circuit.iRms * 0.7)) * dt * 0.35;
-        electronOffsetRef.current = (electronOffsetRef.current + drift + 10) % 1;
+            ? Math.min(2.6, Math.max(0.3, circuit.iRms * 6)) * frame.dt * 0.35
+            : Math.sin(phaseRef.current - circuit.phaseRad) * Math.min(2.2, Math.max(0.35, circuit.iRms * 0.7)) * frame.dt * 0.35;
+        electronOffsetRef.current = safeMod(electronOffsetRef.current + drift, 1, 0);
       }
 
-      const canvas = canvasRef.current;
-      if (!canvas) {
-        rafId = requestAnimationFrame(draw);
-        return;
-      }
-      const { w, h } = sizeRef.current;
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
-        canvas.width = Math.floor(w * dpr);
-        canvas.height = Math.floor(h * dpr);
-      }
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
+      const w = frame.width;
+      const h = frame.height;
 
       ctx.save();
-      ctx.scale(dpr, dpr);
       ctx.fillStyle = isDark ? '#0b1120' : '#f8fafc';
       ctx.fillRect(0, 0, w, h);
 
@@ -370,7 +345,7 @@ export const PhysicsCircuitEngine: React.FC<LabEngineProps> = ({
       const rot = mode === 'ac_rlc' ? phaseRef.current : 0;
       const iAng = rot - circuit.phaseRad;
       const maxV = Math.max(circuit.vRms, circuit.vR, circuit.vL, circuit.vC, 1);
-      const vScale = pRad / maxV;
+      const vScale = safeDiv(pRad, maxV, 1);
 
       // Rotating Fresnel vectors (iAng is reference axis of current)
       const urX = pcx + Math.cos(iAng) * circuit.vR * vScale;
@@ -395,8 +370,8 @@ export const PhysicsCircuitEngine: React.FC<LabEngineProps> = ({
       } else {
         // DC Voltage drop bars inside panel
         const barW = Math.min(34, phW * 0.2);
-        const h1 = (circuit.vR / circuit.vRms) * (botH * 0.56);
-        const h2 = (circuit.vL / circuit.vRms) * (botH * 0.56);
+        const h1 = safeDiv(circuit.vR, circuit.vRms, 0) * (botH * 0.56);
+        const h2 = safeDiv(circuit.vL, circuit.vRms, 0) * (botH * 0.56);
         ctx.fillStyle = '#10b981';
         ctx.fillRect(pcx - barW - 12, botY + botH - 22 - h1, barW, h1);
         ctx.fillStyle = '#38bdf8';
@@ -487,12 +462,20 @@ export const PhysicsCircuitEngine: React.FC<LabEngineProps> = ({
       ctx.fillText(`φ = ${formatLabNumber(circuit.phaseDeg, 1)}°`, oscX + oscW - 10, botY + 18);
 
       ctx.restore();
-      rafId = requestAnimationFrame(draw);
-    };
+    },
+    [circuit, mode, isDark]
+  );
 
-    rafId = requestAnimationFrame(draw);
-    return () => cancelAnimationFrame(rafId);
-  }, [circuit, mode, playing, reduceMotion, isDark]);
+  const { containerRef, canvasRef, redraw, resetClock } = useCanvasViewport({
+    playing: playing && !reduceMotion,
+    defaultWidth: 680,
+    defaultHeight: 420,
+    onFrame,
+  });
+
+  useEffect(() => {
+    redraw();
+  }, [circuit, mode, isDark, redraw]);
 
   return (
     <div className={`flex flex-col gap-3 rounded-2xl border p-3 ${isDark ? 'border-slate-800 bg-slate-950/70 text-slate-100' : 'border-slate-200 bg-white text-slate-900'}`}>
@@ -540,6 +523,7 @@ export const PhysicsCircuitEngine: React.FC<LabEngineProps> = ({
             onClick={() => {
               phaseRef.current = 0;
               electronOffsetRef.current = 0;
+              resetClock();
             }}
             className={`rounded-lg p-1.5 text-xs ${isDark ? 'bg-slate-800 hover:bg-slate-700' : 'bg-slate-100 hover:bg-slate-200'}`}
             title="Đặt lại pha"

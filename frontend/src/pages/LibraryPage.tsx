@@ -7,8 +7,6 @@ import {
   BookOpenCheck,
   Box,
   CheckCircle2,
-  ChevronLeft,
-  ChevronRight,
   Clock,
   Edit3,
   Eye,
@@ -34,10 +32,12 @@ import { MarkdownRichBlock } from '@/components/MarkdownRichBlock';
 import { InteractiveMindmap } from '@/components/InteractiveMindmap';
 import { SkeletonCardGrid } from '@/components/Skeleton';
 import { EmptyState } from '@/components/EmptyState';
+import { PaginationBar } from '@/components/PaginationBar';
 import { LabWorkspaceShell } from '@/components/labs/LabWorkspaceShell';
 import { useAuth } from '@/contexts/AuthContext';
 import { useToast } from '@/contexts/ToastContext';
-import { api, ApiError, getLibraryV2 } from '@/lib/api';
+import { usePagination } from '@/hooks/usePagination';
+import { api, ApiError, getLibraryV2, getMyLabProgress } from '@/lib/api';
 import {
   deleteCachedLibraryItem,
   getCachedLibraryItem,
@@ -47,9 +47,14 @@ import {
 } from '@/lib/indexedDb';
 import { normalizeVnKeywords } from '@/lib/wasm';
 import {
+  getLoadedManifestEntries,
   getSubjectCountsFromManifest,
+  inferSubjectFromLabId,
   loadLabById,
   loadLabsManifest,
+  loadSubjectManifest,
+  loadSubjectsManifest,
+  SUBJECT_DEFAULT_COUNTS,
 } from '@/labs-catalog/manifest';
 import {
   getAllCompletedLabIds,
@@ -211,10 +216,10 @@ function StudioSkeleton() {
   );
 }
 
-const LABS_PER_PAGE = 18;
+const INITIAL_PROGRESSIVE_SUBJECTS: readonly LabSubjectId[] = ['toan', 'vat_li'];
 
 export function LibraryPage() {
-  const { user } = useAuth();
+  const { user, isAuthenticated } = useAuth();
   const toast = useToast();
   const [searchParams, setSearchParams] = useSearchParams();
   const canModerate = user?.role === 'TEACHER' || user?.role === 'ADMIN';
@@ -229,68 +234,163 @@ export function LibraryPage() {
   });
 
   // ================================================================
-  // 1. Parametric 2D/3D Interactive Labs Catalog (>=450 items / 9 subjects)
+  // 1. Parametric 2D/3D Interactive Labs Catalog (lazy per-subject chunks)
   // ================================================================
   const [manifest, setManifest] = useState<LabManifestEntry[]>([]);
+  const [allSubjectsLoaded, setAllSubjectsLoaded] = useState(false);
   const [loadingManifest, setLoadingManifest] = useState(true);
   const [labSubject, setLabSubject] = useState<LabSubjectId | 'all'>(() => {
     const raw = new URLSearchParams(window.location.search).get('subject')?.trim().toLowerCase() || '';
     return SUBJECT_QUERY_ALIAS[raw] ?? 'all';
   });
   const [labGrade, setLabGrade] = useState<number | 'all'>('all');
+  const [labChapter, setLabChapter] = useState<string>('');
   const [labEngine, setLabEngine] = useState<LabEngineType | 'all'>('all');
   const [labDifficulty, setLabDifficulty] = useState<LabDifficulty | 'all'>('all');
+  const [labStatus, setLabStatus] = useState<'all' | 'completed' | 'uncompleted'>(() => {
+    const raw = new URLSearchParams(window.location.search).get('status')?.trim().toLowerCase();
+    return raw === 'completed' || raw === 'uncompleted' ? raw : 'all';
+  });
   const [labQuery, setLabQuery] = useState<string>(() => new URLSearchParams(window.location.search).get('q') || '');
   const [labOfflineOnly, setLabOfflineOnly] = useState(false);
-  const [labPage, setLabPage] = useState(1);
   const [savedLabIds, setSavedLabIds] = useState<Set<string>>(new Set());
   const [completedLabIds, setCompletedLabIds] = useState<Set<string>>(new Set());
   const [activeLabItem, setActiveLabItem] = useState<LabCatalogItem | null>(null);
   const [loadingLabItem, setLoadingLabItem] = useState(false);
-  const [searchElapsedMs, setSearchElapsedMs] = useState<number | null>(null);
 
+  // Sync saved & completed progress (IndexedDB + server GET /api/library/progress/mine)
   useEffect(() => {
     let alive = true;
-    setLoadingManifest(true);
-    Promise.all([loadLabsManifest(), getSavedLabIds(), getAllCompletedLabIds()])
-      .then(([entries, saved, completed]) => {
-        if (!alive) return;
-        setManifest(entries);
-        setSavedLabIds(saved);
-        setCompletedLabIds(completed);
-      })
-      .finally(() => {
-        if (alive) setLoadingManifest(false);
-      });
+    void Promise.all([
+      getSavedLabIds(),
+      getAllCompletedLabIds(),
+      isAuthenticated ? getMyLabProgress().catch(() => null) : Promise.resolve(null),
+    ]).then(([saved, localCompleted, serverProg]) => {
+      if (!alive) return;
+      setSavedLabIds(saved);
+      const merged = new Set<string>(localCompleted);
+      if (serverProg && Array.isArray(serverProg.completed_ids)) {
+        for (const cid of serverProg.completed_ids) merged.add(cid);
+      }
+      setCompletedLabIds(merged);
+    });
     return () => {
       alive = false;
     };
+  }, [isAuthenticated]);
+
+  // Listen for completions dispatched by LabQuickQuizCard (Community Sandbox & Legacy Studios)
+  useEffect(() => {
+    const onLabCompleted = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ labId?: string }>).detail;
+      const doneId = typeof detail?.labId === 'string' ? detail.labId.trim() : '';
+      if (!doneId) return;
+      setCompletedLabIds((prev) => {
+        if (prev.has(doneId)) return prev;
+        const next = new Set(prev);
+        next.add(doneId);
+        return next;
+      });
+      setItems((prev) =>
+        prev.map((m) =>
+          m.id === doneId || m.slug === doneId
+            ? { ...m, is_completed: true, quiz_passed: true }
+            : m
+        )
+      );
+    };
+    window.addEventListener('metalearn:lab-completed', onLabCompleted);
+    return () => window.removeEventListener('metalearn:lab-completed', onLabCompleted);
   }, []);
 
-  // Open specific lab from URL (?lab=...) or sync subject/q params
+  // Progressive lazy subject loading: NEVER eagerly downloads all 9 chunks on initial visit!
   useEffect(() => {
-    const labId = searchParams.get('lab');
-    const subjParam = searchParams.get('subject')?.trim().toLowerCase() || '';
-    const qParam = searchParams.get('q');
-    if (subjParam && SUBJECT_QUERY_ALIAS[subjParam]) {
-      setLabSubject(SUBJECT_QUERY_ALIAS[subjParam]);
-    }
-    if (qParam !== null && qParam !== labQuery) {
-      setLabQuery(qParam);
-    }
-    if (labId) {
-      setViewMode('interactive_labs');
-      setLoadingLabItem(true);
-      void loadLabById(labId, SUBJECT_QUERY_ALIAS[subjParam]).then((found) => {
-        setLoadingLabItem(false);
-        if (found) setActiveLabItem(found);
-      });
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [searchParams]);
+    let alive = true;
+    const needsFullCatalog =
+      labSubject === 'all' &&
+      (labQuery.trim().length > 0 ||
+        labOfflineOnly ||
+        labStatus !== 'all' ||
+        labGrade !== 'all' ||
+        labEngine !== 'all' ||
+        labDifficulty !== 'all');
 
-  const subjectCounts = useMemo(() => getSubjectCountsFromManifest(manifest), [manifest]);
+    const loadTask = async () => {
+      if (labSubject !== 'all') {
+        setLoadingManifest(manifest.every((m) => m.subject !== labSubject));
+        await loadSubjectManifest(labSubject);
+        if (alive) {
+          setManifest(getLoadedManifestEntries());
+          setLoadingManifest(false);
+        }
+        return;
+      }
+
+      if (needsFullCatalog && !allSubjectsLoaded) {
+        setLoadingManifest(true);
+        const all = await loadLabsManifest();
+        if (alive) {
+          setManifest(all);
+          setAllSubjectsLoaded(true);
+          setLoadingManifest(false);
+        }
+        return;
+      }
+
+      if (manifest.length === 0) {
+        setLoadingManifest(true);
+        await loadSubjectsManifest(INITIAL_PROGRESSIVE_SUBJECTS);
+        if (alive) {
+          setManifest(getLoadedManifestEntries());
+          setLoadingManifest(false);
+        }
+      }
+    };
+
+    void loadTask();
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [labSubject, labQuery, labOfflineOnly, labStatus, labGrade, labEngine, labDifficulty, allSubjectsLoaded]);
+
+  const hydrateAllSubjects = useCallback(async () => {
+    if (allSubjectsLoaded) return;
+    setLoadingManifest(true);
+    try {
+      const all = await loadLabsManifest();
+      setManifest(all);
+      setAllSubjectsLoaded(true);
+    } finally {
+      setLoadingManifest(false);
+    }
+  }, [allSubjectsLoaded]);
+
+  const subjectCounts = useMemo(() => {
+    const loaded = getSubjectCountsFromManifest(manifest);
+    const merged: Record<LabSubjectId, number> = { ...SUBJECT_DEFAULT_COUNTS };
+    for (const s of LAB_SUBJECTS) {
+      if (loaded[s.id] > 0) merged[s.id] = loaded[s.id];
+    }
+    return merged;
+  }, [manifest]);
+
+  const totalCatalogEstimate = useMemo(
+    () => LAB_SUBJECTS.reduce((sum, s) => sum + (subjectCounts[s.id] || 0), 0),
+    [subjectCounts]
+  );
+
   const manifestById = useMemo(() => new Map(manifest.map((e) => [e.id, e])), [manifest]);
+
+  const availableChaptersForSubject = useMemo(() => {
+    const set = new Set<string>();
+    for (const e of manifest) {
+      if (labSubject === 'all' || e.subject === labSubject) {
+        if (e.chapter) set.add(e.chapter);
+      }
+    }
+    return [...set].sort((a, b) => a.localeCompare(b, 'vi'));
+  }, [manifest, labSubject]);
 
   const availableEnginesForSubject = useMemo<LabEngineType[]>(() => {
     if (labSubject === 'all') {
@@ -299,20 +399,31 @@ export function LibraryPage() {
     return getLabSubjectMeta(labSubject).engines;
   }, [labSubject]);
 
-  // Reset engine filter if switching to a subject that doesn't use that engine
+  // Reset incompatible engine/chapter filter when switching subjects
   useEffect(() => {
     if (labEngine !== 'all' && !availableEnginesForSubject.includes(labEngine)) {
       setLabEngine('all');
     }
-  }, [labEngine, availableEnginesForSubject]);
+    if (labChapter && !availableChaptersForSubject.includes(labChapter)) {
+      setLabChapter('');
+    }
+  }, [labEngine, availableEnginesForSubject, labChapter, availableChaptersForSubject]);
 
-  useEffect(() => {
-    setLabPage(1);
-  }, [labSubject, labGrade, labEngine, labDifficulty, labQuery, labOfflineOnly]);
-
-  const filteredLabs = useMemo<LabManifestEntry[]>(() => {
-    if (manifest.length === 0) return [];
+  // Pure derived filter + timing (ZERO setState inside useMemo!)
+  const { filteredLabs, searchElapsedMs } = useMemo<{
+    filteredLabs: LabManifestEntry[];
+    searchElapsedMs: number | null;
+  }>(() => {
+    if (manifest.length === 0) return { filteredLabs: [], searchElapsedMs: null };
     const t0 = typeof performance !== 'undefined' ? performance.now() : 0;
+
+    const applyExtraFilters = (list: LabManifestEntry[]) =>
+      list.filter((item) => {
+        if (labChapter && item.chapter !== labChapter) return false;
+        if (labStatus === 'completed' && !completedLabIds.has(item.id)) return false;
+        if (labStatus === 'uncompleted' && completedLabIds.has(item.id)) return false;
+        return true;
+      });
 
     // Fast path: <10ms Rust WASM inverted fuzzy search when query is non-empty
     if (labQuery.trim().length > 0 && !labOfflineOnly) {
@@ -327,45 +438,61 @@ export function LibraryPage() {
         600,
       );
       if (wasmHit) {
-        const mapped = wasmHit.ids
-          .map((id) => manifestById.get(id))
-          .filter((x): x is LabManifestEntry => Boolean(x));
+        const mapped = applyExtraFilters(
+          wasmHit.ids
+            .map((id) => manifestById.get(id))
+            .filter((x): x is LabManifestEntry => Boolean(x))
+        );
         if (mapped.length > 0 || labQuery.trim().length >= 2) {
-          setSearchElapsedMs(Number((wasmHit.elapsedUs / 1000).toFixed(2)));
-          return mapped;
+          return {
+            filteredLabs: mapped,
+            searchElapsedMs: Number((wasmHit.elapsedUs / 1000).toFixed(2)),
+          };
         }
       }
     }
 
-    const out = localFuzzyFilterLabs(manifest, labQuery, {
-      subject: labSubject,
-      grade: labGrade,
-      engine_type: labEngine,
-      difficulty: labDifficulty,
-      offlineOnly: labOfflineOnly,
-      savedIds: savedLabIds,
-    });
-    if (typeof performance !== 'undefined') {
-      setSearchElapsedMs(Number((performance.now() - t0).toFixed(2)));
-    }
-    return out;
+    const out = applyExtraFilters(
+      localFuzzyFilterLabs(manifest, labQuery, {
+        subject: labSubject,
+        grade: labGrade,
+        engine_type: labEngine,
+        difficulty: labDifficulty,
+        offlineOnly: labOfflineOnly,
+        savedIds: savedLabIds,
+      })
+    );
+    const elapsed =
+      typeof performance !== 'undefined' ? Number((performance.now() - t0).toFixed(2)) : null;
+    return { filteredLabs: out, searchElapsedMs: elapsed };
   }, [
     manifest,
     manifestById,
     labQuery,
     labSubject,
     labGrade,
+    labChapter,
     labEngine,
     labDifficulty,
+    labStatus,
     labOfflineOnly,
     savedLabIds,
+    completedLabIds,
   ]);
 
-  const labTotalPages = Math.max(1, Math.ceil(filteredLabs.length / LABS_PER_PAGE));
+  const labPagination = usePagination({
+    totalItems: filteredLabs.length,
+    defaultLimit: 12,
+    isLoading: loadingManifest,
+    syncUrl: viewMode === 'interactive_labs',
+    pageParam: 'page',
+    limitParam: 'limit',
+  });
+
   const pagedLabs = useMemo(() => {
-    const start = (labPage - 1) * LABS_PER_PAGE;
-    return filteredLabs.slice(start, start + LABS_PER_PAGE);
-  }, [filteredLabs, labPage]);
+    const start = (labPagination.page - 1) * labPagination.limit;
+    return filteredLabs.slice(start, start + labPagination.limit);
+  }, [filteredLabs, labPagination.page, labPagination.limit]);
 
   const openInteractiveLab = useCallback(
     async (entry: LabManifestEntry) => {
@@ -409,10 +536,11 @@ export function LibraryPage() {
   const [items, setItems] = useState<LibraryManifestItem[]>([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
-  const limit = 12;
+  const [limit, setLimit] = useState(12);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [offlineIds, setOfflineIds] = useState<Set<string>>(new Set());
+  const [communityStatus, setCommunityStatus] = useState<'all' | 'completed' | 'uncompleted'>('all');
 
   const [activeStudio, setActiveStudio] = useState<StudioKey>(() => {
     const s = new URLSearchParams(window.location.search).get('studio');
@@ -466,6 +594,7 @@ export function LibraryPage() {
         subject: subject === 'Tất cả' ? undefined : subject,
         chapter: chapter.trim() || undefined,
         content_type: contentType || undefined,
+        status: communityStatus !== 'all' ? communityStatus : undefined,
         q: query.trim() || undefined,
         page,
         limit,
@@ -489,7 +618,7 @@ export function LibraryPage() {
     } finally {
       setLoading(false);
     }
-  }, [viewMode, educationLevel, gradeLevel, subject, chapter, contentType, query, page, limit, onlyVerified, includeHidden]);
+  }, [viewMode, educationLevel, gradeLevel, subject, chapter, contentType, communityStatus, query, page, limit, onlyVerified, includeHidden]);
 
   useEffect(() => {
     if (viewMode !== 'community') return;
@@ -505,7 +634,7 @@ export function LibraryPage() {
 
   useEffect(() => {
     setPage(1);
-  }, [educationLevel, gradeLevel, subject, chapter, contentType, query, onlyVerified, includeHidden]);
+  }, [educationLevel, gradeLevel, subject, chapter, contentType, communityStatus, query, onlyVerified, includeHidden]);
 
   useEffect(() => {
     if (!activeAsset && !loadingAsset && !flagTarget && !showEditor) return;
@@ -560,20 +689,61 @@ export function LibraryPage() {
     [toast, refreshOfflineIds, canModerate],
   );
 
+  // Unified URL deep-link handler: honors BOTH `?lab=<id>` AND legacy `?open=<id>`, plus `?studio=`, `?subject=`, `?q=`, `?status=`
   useEffect(() => {
-    const slug = searchParams.get('open');
+    const labId = searchParams.get('lab');
+    const openSlug = searchParams.get('open');
     const studio = searchParams.get('studio');
+    const subjParam = searchParams.get('subject')?.trim().toLowerCase() || '';
+    const qParam = searchParams.get('q');
+    const statusParam = searchParams.get('status')?.trim().toLowerCase() || '';
+
+    if (subjParam && SUBJECT_QUERY_ALIAS[subjParam]) {
+      setLabSubject(SUBJECT_QUERY_ALIAS[subjParam]);
+    }
+    if (qParam !== null && qParam !== labQuery) {
+      setLabQuery(qParam);
+    }
+    if (statusParam === 'completed' || statusParam === 'uncompleted') {
+      setLabStatus(statusParam);
+      setViewMode('interactive_labs');
+    }
     if (studio === '3d' || studio === 'algo' || studio === 'math' || studio === 'physics' || studio === 'chem' || studio === 'history') {
       setActiveStudio(studio);
       setViewMode('sandbox_studios');
     }
-    if (slug) {
-      setViewMode('community');
-      void openAsset(slug);
-      searchParams.delete('open');
-      setSearchParams(searchParams, { replace: true });
+
+    const targetLabId = labId || (openSlug && inferSubjectFromLabId(openSlug) ? openSlug : null);
+    if (targetLabId) {
+      setViewMode('interactive_labs');
+      setLoadingLabItem(true);
+      void loadLabById(targetLabId, SUBJECT_QUERY_ALIAS[subjParam]).then((found) => {
+        setLoadingLabItem(false);
+        if (found) {
+          setActiveLabItem(found);
+        } else {
+          setViewMode('community');
+          void openAsset(targetLabId);
+        }
+      });
+      return;
     }
-  }, [searchParams, setSearchParams, openAsset]);
+
+    if (openSlug) {
+      setLoadingLabItem(true);
+      void loadLabById(openSlug, SUBJECT_QUERY_ALIAS[subjParam]).then((found) => {
+        setLoadingLabItem(false);
+        if (found) {
+          setViewMode('interactive_labs');
+          setActiveLabItem(found);
+        } else {
+          setViewMode('community');
+          void openAsset(openSlug);
+        }
+      });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchParams, openAsset]);
 
   const handleUpvote = async (item: LibraryManifestItem) => {
     const prevList = items;
@@ -787,8 +957,10 @@ export function LibraryPage() {
   const hasLabFilters = Boolean(
     labSubject !== 'all' ||
       labGrade !== 'all' ||
+      labChapter !== '' ||
       labEngine !== 'all' ||
       labDifficulty !== 'all' ||
+      labStatus !== 'all' ||
       labQuery.trim() ||
       labOfflineOnly,
   );
@@ -799,6 +971,7 @@ export function LibraryPage() {
       subject !== 'Tất cả' ||
       chapter.trim() ||
       contentType ||
+      communityStatus !== 'all' ||
       query.trim() ||
       onlyVerified,
   );
@@ -850,22 +1023,22 @@ export function LibraryPage() {
             </p>
           </div>
 
-          <div className="inline-flex w-fit rounded-xl border border-line bg-surface-muted/60 p-1 text-xs font-semibold">
+          <div className="flex max-w-full items-center gap-1 overflow-x-auto rounded-xl border border-line bg-surface-muted/60 p-1 text-xs font-semibold scrollbar-none sm:inline-flex sm:w-fit">
             <button
               type="button"
               onClick={() => setViewMode('interactive_labs')}
-              className={`rounded-lg px-3 py-1.5 transition-colors ${
+              className={`shrink-0 whitespace-nowrap rounded-lg px-3 py-1.5 transition-colors ${
                 viewMode === 'interactive_labs'
                   ? 'bg-accent-600 text-white shadow-sm'
                   : 'text-ink-secondary hover:text-ink'
               }`}
             >
-              Kho Mô phỏng ({manifest.length})
+              Kho Mô phỏng ({totalCatalogEstimate})
             </button>
             <button
               type="button"
               onClick={() => setViewMode('sandbox_studios')}
-              className={`rounded-lg px-3 py-1.5 transition-colors ${
+              className={`shrink-0 whitespace-nowrap rounded-lg px-3 py-1.5 transition-colors ${
                 viewMode === 'sandbox_studios'
                   ? 'bg-accent-600 text-white shadow-sm'
                   : 'text-ink-secondary hover:text-ink'
@@ -876,7 +1049,7 @@ export function LibraryPage() {
             <button
               type="button"
               onClick={() => setViewMode('community')}
-              className={`rounded-lg px-3 py-1.5 transition-colors ${
+              className={`shrink-0 whitespace-nowrap rounded-lg px-3 py-1.5 transition-colors ${
                 viewMode === 'community'
                   ? 'bg-accent-600 text-white shadow-sm'
                   : 'text-ink-secondary hover:text-ink'
@@ -901,6 +1074,7 @@ export function LibraryPage() {
           <LabWorkspaceShell
             item={activeLabItem}
             isOfflineSaved={savedLabIds.has(activeLabItem.id)}
+            isInitiallyCompleted={completedLabIds.has(activeLabItem.id)}
             onOfflineChanged={(id, saved) => {
               setSavedLabIds((prev) => {
                 const next = new Set(prev);
@@ -944,7 +1118,7 @@ export function LibraryPage() {
                     labSubject === 'all' ? 'bg-white/20 text-white' : 'bg-surface-muted text-ink-muted'
                   }`}
                 >
-                  {manifest.length}
+                  {totalCatalogEstimate}
                 </span>
               </button>
 
@@ -984,20 +1158,26 @@ export function LibraryPage() {
 
             {/* Instant Search & Facet Filter Bar */}
             <div className="card space-y-3 p-3.5">
-              <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-6">
+              <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
                 <div className="relative sm:col-span-2">
                   <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-muted" />
                   <input
                     type="search"
                     value={labQuery}
-                    onChange={(e) => setLabQuery(e.target.value)}
+                    onChange={(e) => {
+                      setLabQuery(e.target.value);
+                      labPagination.setPage(1);
+                    }}
                     placeholder="Tìm nhanh thí nghiệm, định luật, tác phẩm, IPA..."
                     className="input pl-9 pr-8 text-xs"
                   />
                   {labQuery && (
                     <button
                       type="button"
-                      onClick={() => setLabQuery('')}
+                      onClick={() => {
+                        setLabQuery('');
+                        labPagination.setPage(1);
+                      }}
                       aria-label="Xóa từ khóa"
                       className="absolute right-2.5 top-1/2 -translate-y-1/2 text-ink-muted hover:text-ink"
                     >
@@ -1007,10 +1187,44 @@ export function LibraryPage() {
                 </div>
 
                 <select
+                  value={labChapter}
+                  onChange={(e) => {
+                    setLabChapter(e.target.value);
+                    labPagination.setPage(1);
+                  }}
+                  aria-label="Lọc theo chương"
+                  className="input text-xs"
+                >
+                  <option value="">Tất cả chương / chuyên đề</option>
+                  {availableChaptersForSubject.map((ch) => (
+                    <option key={ch} value={ch}>
+                      {ch}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  value={labStatus}
+                  onChange={(e) => {
+                    setLabStatus(e.target.value as 'all' | 'completed' | 'uncompleted');
+                    labPagination.setPage(1);
+                  }}
+                  aria-label="Lọc theo trạng thái hoàn thành"
+                  className="input text-xs"
+                >
+                  <option value="all">Mọi trạng thái</option>
+                  <option value="completed">Đã hoàn thành ({completedLabIds.size})</option>
+                  <option value="uncompleted">Chưa hoàn thành</option>
+                </select>
+              </div>
+
+              <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+                <select
                   value={labGrade}
-                  onChange={(e) =>
-                    setLabGrade(e.target.value === 'all' ? 'all' : Number(e.target.value))
-                  }
+                  onChange={(e) => {
+                    setLabGrade(e.target.value === 'all' ? 'all' : Number(e.target.value));
+                    labPagination.setPage(1);
+                  }}
                   aria-label="Lọc theo khối lớp"
                   className="input text-xs"
                 >
@@ -1024,7 +1238,10 @@ export function LibraryPage() {
 
                 <select
                   value={labEngine}
-                  onChange={(e) => setLabEngine(e.target.value as LabEngineType | 'all')}
+                  onChange={(e) => {
+                    setLabEngine(e.target.value as LabEngineType | 'all');
+                    labPagination.setPage(1);
+                  }}
                   aria-label="Lọc theo công cụ mô phỏng"
                   className="input text-xs"
                 >
@@ -1038,7 +1255,10 @@ export function LibraryPage() {
 
                 <select
                   value={labDifficulty}
-                  onChange={(e) => setLabDifficulty(e.target.value as LabDifficulty | 'all')}
+                  onChange={(e) => {
+                    setLabDifficulty(e.target.value as LabDifficulty | 'all');
+                    labPagination.setPage(1);
+                  }}
                   aria-label="Lọc theo mức độ"
                   className="input text-xs"
                 >
@@ -1052,7 +1272,10 @@ export function LibraryPage() {
                   <input
                     type="checkbox"
                     checked={labOfflineOnly}
-                    onChange={(e) => setLabOfflineOnly(e.target.checked)}
+                    onChange={(e) => {
+                      setLabOfflineOnly(e.target.checked);
+                      labPagination.setPage(1);
+                    }}
                     className="accent-accent-600"
                   />
                   <span>Đã lưu ngoại tuyến ({savedLabIds.size})</span>
@@ -1062,6 +1285,15 @@ export function LibraryPage() {
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-ink-muted">
                 <span>
                   Hiển thị <strong className="text-ink">{filteredLabs.length}</strong> mô phỏng
+                  {labSubject === 'all' && !allSubjectsLoaded && (
+                    <button
+                      type="button"
+                      onClick={() => void hydrateAllSubjects()}
+                      className="ml-2 font-semibold text-accent-600 hover:underline"
+                    >
+                      · Tải đủ cả 9 môn ({totalCatalogEstimate})
+                    </button>
+                  )}
                   {completedLabIds.size > 0 && (
                     <span className="ml-2 text-status-success">
                       · Đã hoàn thành {completedLabIds.size}
@@ -1077,10 +1309,13 @@ export function LibraryPage() {
                     onClick={() => {
                       setLabSubject('all');
                       setLabGrade('all');
+                      setLabChapter('');
                       setLabEngine('all');
                       setLabDifficulty('all');
+                      setLabStatus('all');
                       setLabQuery('');
                       setLabOfflineOnly(false);
+                      labPagination.setPage(1);
                     }}
                     className="inline-flex items-center gap-1 font-semibold text-accent-600 hover:underline"
                   >
@@ -1104,10 +1339,13 @@ export function LibraryPage() {
                     onClick={() => {
                       setLabSubject('all');
                       setLabGrade('all');
+                      setLabChapter('');
                       setLabEngine('all');
                       setLabDifficulty('all');
+                      setLabStatus('all');
                       setLabQuery('');
                       setLabOfflineOnly(false);
+                      labPagination.setPage(1);
                     }}
                     className="btn-accent text-xs"
                   >
@@ -1143,7 +1381,7 @@ export function LibraryPage() {
                                 {LAB_DIFFICULTY_LABELS[entry.difficulty]}
                               </span>
                             </div>
-                            <div className="flex items-center gap-1">
+                            <div className="flex items-center gap-1.5">
                               {isSaved && (
                                 <span
                                   className="text-status-success"
@@ -1153,8 +1391,8 @@ export function LibraryPage() {
                                 </span>
                               )}
                               {isDone && (
-                                <span className="text-amber-500" title="Đã hoàn thành">
-                                  <Award className="h-3.5 w-3.5" />
+                                <span className="badge-success px-2 py-0.5 text-[10px]">
+                                  <Award className="h-3 w-3" /> Đã hoàn thành
                                 </span>
                               )}
                             </div>
@@ -1192,31 +1430,17 @@ export function LibraryPage() {
                   })}
                 </div>
 
-                {/* Pagination */}
-                {labTotalPages > 1 && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 text-xs text-ink-muted">
-                    <span>
-                      Trang <strong className="text-ink">{labPage}</strong> / {labTotalPages} ({filteredLabs.length} mô phỏng)
-                    </span>
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        disabled={labPage <= 1}
-                        onClick={() => setLabPage((p) => Math.max(1, p - 1))}
-                        className="btn-secondary min-h-[34px] px-2.5 text-xs"
-                      >
-                        <ChevronLeft className="h-3.5 w-3.5" /> Trước
-                      </button>
-                      <button
-                        type="button"
-                        disabled={labPage >= labTotalPages}
-                        onClick={() => setLabPage((p) => Math.min(labTotalPages, p + 1))}
-                        className="btn-secondary min-h-[34px] px-2.5 text-xs"
-                      >
-                        Sau <ChevronRight className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  </div>
+                {/* URL-Synced PaginationBar (12 / 24 / 36) */}
+                {filteredLabs.length > 0 && (
+                  <PaginationBar
+                    page={labPagination.page}
+                    totalPages={labPagination.totalPages}
+                    totalItems={filteredLabs.length}
+                    limit={labPagination.limit}
+                    onPageChange={labPagination.setPage}
+                    onLimitChange={labPagination.setLimit}
+                    itemLabel="mô phỏng"
+                  />
                 )}
               </>
             )}
@@ -1306,6 +1530,7 @@ export function LibraryPage() {
                       setSubject('Tất cả');
                       setChapter('');
                       setContentType('');
+                      setCommunityStatus('all');
                       setQuery('');
                       setOnlyVerified(false);
                     }}
@@ -1397,12 +1622,28 @@ export function LibraryPage() {
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                <input
-                  className="input max-w-xs py-1.5 text-xs"
-                  placeholder="Lọc theo chuyên đề / chương..."
-                  value={chapter}
-                  onChange={(e) => setChapter(e.target.value)}
-                />
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    className="input max-w-xs py-1.5 text-xs"
+                    placeholder="Lọc theo chuyên đề / chương..."
+                    value={chapter}
+                    onChange={(e) => setChapter(e.target.value)}
+                  />
+                  {isAuthenticated && (
+                    <select
+                      className="input w-auto py-1.5 text-xs"
+                      value={communityStatus}
+                      onChange={(e) =>
+                        setCommunityStatus(e.target.value as 'all' | 'completed' | 'uncompleted')
+                      }
+                      aria-label="Lọc trạng thái học liệu cộng đồng"
+                    >
+                      <option value="all">Mọi trạng thái</option>
+                      <option value="completed">Đã hoàn thành</option>
+                      <option value="uncompleted">Chưa hoàn thành</option>
+                    </select>
+                  )}
+                </div>
                 <div className="flex flex-wrap items-center gap-3">
                   <label className="flex cursor-pointer items-center gap-1.5 text-ink-secondary">
                     <input
@@ -1459,6 +1700,11 @@ export function LibraryPage() {
                 <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
                   {items.map((item) => {
                     const isOfflineReady = offlineIds.has(item.id) || offlineIds.has(item.slug);
+                    const isCompleted = Boolean(
+                      item.is_completed ||
+                        completedLabIds.has(item.id) ||
+                        (item.slug && completedLabIds.has(item.slug))
+                    );
                     const isLesson = item.asset_type === 'LESSON';
                     const gVal = item.grade_level || item.grade;
                     return (
@@ -1477,11 +1723,18 @@ export function LibraryPage() {
                               <span className="badge-neutral">{item.subject}</span>
                               {gVal && <span className="badge-neutral">{gVal}</span>}
                             </div>
-                            {item.is_verified && (
-                              <span className="badge-success">
-                                <CheckCircle2 className="h-3 w-3" /> Đã xác thực
-                              </span>
-                            )}
+                            <div className="flex flex-wrap items-center gap-1">
+                              {isCompleted && (
+                                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-600 dark:text-emerald-400">
+                                  <CheckCircle2 className="h-3 w-3" /> Đã hoàn thành
+                                </span>
+                              )}
+                              {item.is_verified && (
+                                <span className="badge-success">
+                                  <CheckCircle2 className="h-3 w-3" /> Đã xác thực
+                                </span>
+                              )}
+                            </div>
                           </div>
                           <h3 className="mt-3 text-base font-semibold text-ink">{item.title}</h3>
                           {item.chapter && (
@@ -1574,30 +1827,19 @@ export function LibraryPage() {
                   })}
                 </div>
 
-                {totalPages > 1 && (
-                  <div className="flex items-center justify-between pt-2 text-xs text-ink-muted">
-                    <span>
-                      Trang {page}/{totalPages} ({total} học liệu)
-                    </span>
-                    <div className="flex gap-1.5">
-                      <button
-                        type="button"
-                        disabled={page <= 1}
-                        onClick={() => setPage((p) => Math.max(1, p - 1))}
-                        className="btn-secondary min-h-[34px] px-2.5 text-xs"
-                      >
-                        <ChevronLeft className="h-3.5 w-3.5" /> Trước
-                      </button>
-                      <button
-                        type="button"
-                        disabled={page >= totalPages}
-                        onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-                        className="btn-secondary min-h-[34px] px-2.5 text-xs"
-                      >
-                        Sau <ChevronRight className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  </div>
+                {total > 0 && (
+                  <PaginationBar
+                    page={page}
+                    totalPages={totalPages}
+                    totalItems={total}
+                    limit={limit}
+                    onPageChange={setPage}
+                    onLimitChange={(next) => {
+                      setLimit(next);
+                      setPage(1);
+                    }}
+                    itemLabel="học liệu"
+                  />
                 )}
               </>
             )}
@@ -1664,6 +1906,8 @@ export function LibraryPage() {
                       title={activeAsset.title}
                       source={activeAsset.is_verified ? 'verified' : 'ai'}
                       loading={loadingAsset}
+                      labId={activeAsset.slug || activeAsset.id}
+                      subject={activeAsset.subject}
                     />
                   )}
                 </>

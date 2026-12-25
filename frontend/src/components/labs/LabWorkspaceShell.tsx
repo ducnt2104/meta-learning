@@ -10,6 +10,8 @@ import {
   HelpCircle,
   LineChart as LineChartIcon,
   MessageSquare,
+  Pause,
+  Play,
   RotateCcw,
   Share2,
   Sliders,
@@ -36,7 +38,8 @@ import { useAudioOptional } from '@/contexts/AudioContext';
 import { useEconomy } from '@/contexts/EconomyContext';
 import { useTheme } from '@/contexts/ThemeContext';
 import { useToast } from '@/contexts/ToastContext';
-import { api, getAuthToken } from '@/lib/api';
+import { getAuthToken, saveLabProgress as saveLabProgressApi } from '@/lib/api';
+import { clamp } from './labMath';
 import { evalLabExpr, formatLabNumber } from '@/labs-catalog/expr';
 import {
   getLabProgress,
@@ -56,6 +59,7 @@ import { LAB_ENGINE_REGISTRY } from './engines';
 export interface LabWorkspaceShellProps {
   item: LabCatalogItem;
   isOfflineSaved: boolean;
+  isInitiallyCompleted?: boolean;
   onOfflineChanged?: (labId: string, saved: boolean) => void;
   onCompletedChanged?: (labId: string) => void;
   onClose?: () => void;
@@ -84,11 +88,12 @@ function evaluateStepCheck(check: LabStepCheck | undefined, params: Record<strin
 export const LabWorkspaceShell: React.FC<LabWorkspaceShellProps> = ({
   item,
   isOfflineSaved,
+  isInitiallyCompleted = false,
   onOfflineChanged,
   onCompletedChanged,
   onClose,
 }) => {
-  const { isDark, settings } = useTheme();
+  const { isDark, settings, effectiveReducedMotion } = useTheme();
   const audio = useAudioOptional();
   const { refreshWallet, triggerTaskCelebration } = useEconomy();
   const toast = useToast();
@@ -97,25 +102,62 @@ export const LabWorkspaceShell: React.FC<LabWorkspaceShellProps> = ({
   const defaultParams = useMemo(() => {
     const init: Record<string, number> = {};
     for (const p of item.preset_params) {
-      init[p.key] = p.default;
+      init[p.key] = clamp(p.default, p.min, p.max);
     }
     return init;
   }, [item]);
 
+  const paramBoundsMap = useMemo(() => {
+    const map = new Map<string, { min: number; max: number }>();
+    for (const p of item.preset_params) {
+      map.set(p.key, { min: p.min, max: p.max });
+    }
+    return map;
+  }, [item.preset_params]);
+
+  const presetScenarios = useMemo(() => {
+    const base: Record<string, number> = {};
+    const low: Record<string, number> = {};
+    const high: Record<string, number> = {};
+    for (const p of item.preset_params) {
+      base[p.key] = clamp(p.default, p.min, p.max);
+      if (p.kind === 'select' || p.kind === 'toggle') {
+        low[p.key] = clamp(p.default, p.min, p.max);
+        high[p.key] = clamp(p.default, p.min, p.max);
+      } else {
+        const span = p.max - p.min;
+        const step = p.step > 0 ? p.step : 1;
+        const snap = (v: number) =>
+          clamp(Math.round((v - p.min) / step) * step + p.min, p.min, p.max);
+        low[p.key] = snap(p.min + span * 0.25);
+        high[p.key] = snap(p.min + span * 0.78);
+      }
+    }
+    return [
+      { id: 'default', label: 'Chuẩn SGK', values: base },
+      { id: 'gentle', label: 'Biên độ thấp', values: low },
+      { id: 'extreme', label: 'Cường độ cao', values: high },
+    ];
+  }, [item.preset_params]);
+
   const [params, setParams] = useState<Record<string, number>>(defaultParams);
+  const [simPlaying, setSimPlaying] = useState(true);
+  const [simResetVersion, setSimResetVersion] = useState(0);
   const [manualStepIds, setManualStepIds] = useState<Set<string>>(new Set());
   const [quizAnswers, setQuizAnswers] = useState<Record<string, number>>({});
   const [quizSubmitted, setQuizSubmitted] = useState(false);
-  const [quizPassed, setQuizPassed] = useState(false);
+  const [quizPassed, setQuizPassed] = useState(isInitiallyCompleted);
   const [savingOffline, setSavingOffline] = useState(false);
   const [activeSideTab, setActiveSideTab] = useState<'steps' | 'formulas' | 'quiz'>('steps');
 
   // Reset state & load saved progress when item changes
   useEffect(() => {
     setParams(defaultParams);
+    setSimPlaying(true);
+    setSimResetVersion(0);
     setQuizAnswers({});
     setQuizSubmitted(false);
-    setQuizPassed(false);
+    setQuizPassed(isInitiallyCompleted);
     setManualStepIds(new Set());
     let alive = true;
     void getLabProgress(item.id).then((prog) => {
@@ -128,14 +170,21 @@ export const LabWorkspaceShell: React.FC<LabWorkspaceShellProps> = ({
     return () => {
       alive = false;
     };
-  }, [item.id, defaultParams]);
+  }, [item.id, defaultParams, isInitiallyCompleted]);
 
-  const setParam = useCallback((key: string, value: number) => {
-    setParams((prev) => (prev[key] === value ? prev : { ...prev, [key]: value }));
-  }, []);
+  const setParam = useCallback(
+    (key: string, value: number) => {
+      const bounds = paramBoundsMap.get(key);
+      const safeVal = bounds ? clamp(value, bounds.min, bounds.max) : Number.isFinite(value) ? value : 0;
+      setParams((prev) => (prev[key] === safeVal ? prev : { ...prev, [key]: safeVal }));
+    },
+    [paramBoundsMap]
+  );
 
   const resetParams = useCallback(() => {
     setParams(defaultParams);
+    setSimPlaying(true);
+    setSimResetVersion((v) => v + 1);
     audio?.playSfx('click');
   }, [defaultParams, audio]);
 
@@ -238,7 +287,6 @@ export const LabWorkspaceShell: React.FC<LabWorkspaceShellProps> = ({
       }
     }
     const allCorrect = correctCount === quizzes.length;
-    const scorePct = Math.round((correctCount / quizzes.length) * 100);
     setQuizSubmitted(true);
 
     if (allCorrect) {
@@ -256,28 +304,35 @@ export const LabWorkspaceShell: React.FC<LabWorkspaceShellProps> = ({
 
       if (getAuthToken()) {
         try {
-          const res = await api.post<{ awarded_mlc?: number; coins_awarded?: number }>(
-            '/api/library/progress',
-            {
-              lab_id: item.id,
-              subject: item.subject,
-              completed_steps: item.guided_experiment_steps.map((s) => s.id),
-              quiz_passed: true,
-              quiz_score: scorePct,
-            },
-          );
-          const mlc = res?.awarded_mlc ?? res?.coins_awarded ?? 0;
-          if (mlc > 0) {
-            toast.success(`Hoàn thành thí nghiệm! Nhận thưởng +${mlc} MLC.`);
+          const res = await saveLabProgressApi({
+            lab_id: item.id,
+            subject: item.subject,
+            completed_steps: item.guided_experiment_steps.map((_, idx) => idx),
+            quiz_passed: true,
+            quiz_score: correctCount,
+            quiz_total: quizzes.length,
+          });
+          const mlc = res?.mlc_awarded ?? res?.awarded_mlc ?? res?.coins_awarded ?? 0;
+          const exp = res?.exp_awarded ?? 0;
+          if (res?.rewarded || mlc > 0 || exp > 0) {
+            toast.success(
+              `Hoàn thành thí nghiệm! Nhận thưởng +${mlc || 30} MLC${exp > 0 ? ` và +${exp} EXP` : ''}.`
+            );
             await refreshWallet();
+          } else if (res?.already_rewarded) {
+            toast.success('Xuất sắc! Bạn đã ôn lại hoàn chỉnh bài kiểm tra của mô phỏng này.');
           } else {
             toast.success('Xuất sắc! Bạn đã hoàn thành bài kiểm tra nhanh của mô phỏng.');
           }
-        } catch {
-          toast.success('Xuất sắc! Tiến độ thí nghiệm đã được lưu trên thiết bị.');
+        } catch (err) {
+          toast.error(
+            err instanceof Error
+              ? `Đã lưu tiến độ trên máy, nhưng chưa đồng bộ máy chủ: ${err.message}`
+              : 'Đã lưu tiến độ trên thiết bị (chưa đồng bộ máy chủ).'
+          );
         }
       } else {
-        toast.success('Xuất sắc! Bạn đã vượt qua câu hỏi kiểm tra nhanh.');
+        toast.success('Xuất sắc! Bạn đã vượt qua câu hỏi kiểm tra nhanh (đăng nhập để nhận thưởng MLC & EXP).');
       }
     } else {
       audio?.playSfx('wrong');
@@ -304,7 +359,7 @@ export const LabWorkspaceShell: React.FC<LabWorkspaceShellProps> = ({
     }
   };
 
-  const handleShareToChat = () => {
+  const handleShareToChat = async () => {
     const shareUrl = `/library?lab=${encodeURIComponent(item.id)}&subject=${encodeURIComponent(item.subject)}`;
     const shareParams = new URLSearchParams({
       share_kind: 'lab',
@@ -312,8 +367,12 @@ export const LabWorkspaceShell: React.FC<LabWorkspaceShellProps> = ({
       share_title: item.title,
       share_url: shareUrl,
     });
-    if (typeof navigator !== 'undefined' && navigator.clipboard) {
-      void navigator.clipboard.writeText(`${window.location.origin}${shareUrl}`).catch(() => {});
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(`${window.location.origin}${shareUrl}`);
+      } catch {
+        // clipboard may be blocked in non-HTTPS contexts; navigation still proceeds cleanly
+      }
     }
     toast.success('Đang mở Phòng trò chuyện để chia sẻ thẻ mô phỏng...');
     navigate(`/chat?${shareParams.toString()}`);
@@ -369,7 +428,7 @@ export const LabWorkspaceShell: React.FC<LabWorkspaceShellProps> = ({
 
           <button
             type="button"
-            onClick={handleShareToChat}
+            onClick={() => void handleShareToChat()}
             className="btn-secondary min-h-[36px] px-3 py-1.5 text-xs font-semibold"
           >
             <MessageSquare className="h-3.5 w-3.5 text-accent-600" />
@@ -378,9 +437,19 @@ export const LabWorkspaceShell: React.FC<LabWorkspaceShellProps> = ({
 
           <button
             type="button"
+            onClick={() => setSimPlaying((p) => !p)}
+            className="btn-secondary min-h-[36px] px-2.5 py-1.5 text-xs font-semibold"
+            title={simPlaying ? 'Tạm dừng mô phỏng' : 'Tiếp tục mô phỏng'}
+          >
+            {simPlaying ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+            <span className="hidden sm:inline">{simPlaying ? 'Tạm dừng' : 'Chạy'}</span>
+          </button>
+
+          <button
+            type="button"
             onClick={resetParams}
             className="btn-ghost min-h-[36px] px-2.5 py-1.5 text-xs"
-            title="Đặt lại tham số mặc định"
+            title="Đặt lại tham số và đồng hồ mô phỏng"
           >
             <RotateCcw className="h-3.5 w-3.5" />
             <span className="hidden sm:inline">Đặt lại</span>
@@ -413,29 +482,45 @@ export const LabWorkspaceShell: React.FC<LabWorkspaceShellProps> = ({
               }
             >
               <EngineComponent
+                key={`${item.id}-${simResetVersion}`}
                 item={item}
                 params={params}
                 setParam={setParam}
-                reduceMotion={settings.reduceMotion || settings.lowSpecMode}
+                reduceMotion={!simPlaying || effectiveReducedMotion || settings.lowSpecMode}
                 isDark={isDark}
               />
             </Suspense>
           </div>
 
-          {/* Parametric Controls */}
+          {/* Parametric Controls & Preset Scenarios */}
           <div className="card space-y-3 p-4">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-ink-muted">
                 <Sliders className="h-3.5 w-3.5 text-accent-600" />
-                Tham số điều khiển trực tiếp
+                Tham số & Kịch bản mẫu
               </h3>
-              <button
-                type="button"
-                onClick={resetParams}
-                className="text-[11px] font-semibold text-accent-600 hover:underline"
-              >
-                Khôi phục mặc định
-              </button>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {presetScenarios.map((sc) => (
+                  <button
+                    key={sc.id}
+                    type="button"
+                    onClick={() => {
+                      setParams(sc.values);
+                      audio?.playSfx('click');
+                    }}
+                    className="rounded-lg border border-line bg-surface px-2 py-1 text-[11px] font-semibold text-ink-secondary hover:border-accent-500 hover:text-accent-600"
+                  >
+                    {sc.label}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={resetParams}
+                  className="text-[11px] font-semibold text-accent-600 hover:underline"
+                >
+                  Khôi phục mặc định
+                </button>
+              </div>
             </div>
 
             <div className="grid gap-3 sm:grid-cols-2">
@@ -797,7 +882,7 @@ export const LabWorkspaceShell: React.FC<LabWorkspaceShellProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={handleShareToChat}
+                  onClick={() => void handleShareToChat()}
                   className="btn-secondary py-2 text-xs font-semibold"
                 >
                   <Share2 className="h-3.5 w-3.5" />

@@ -537,6 +537,7 @@ pub async fn update_user(
     users
         .update_one(doc! { "id": &id }, doc! { "$set": set_doc })
         .await?;
+    state.cache.invalidate_user(&id).await;
 
     let updated = users
         .find_one(doc! { "id": &id })
@@ -584,6 +585,7 @@ pub async fn reset_user_password(
     if res.matched_count == 0 {
         return Err(AppError::not_found("Không tìm thấy người dùng."));
     }
+    state.cache.invalidate_user(&id).await;
     Ok(Json(serde_json::json!({
         "ok": true,
         "message": "Đã đặt lại mật khẩu thành công."
@@ -609,6 +611,7 @@ pub async fn delete_user(
     if res.deleted_count == 0 {
         return Err(AppError::not_found("Không tìm thấy người dùng."));
     }
+    state.cache.invalidate_user(&id).await;
     record_admin_audit(
         &db,
         &auth.user,

@@ -1,7 +1,9 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Dna, Flame, Grid, Pause, Play, Trees } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { Dna, Flame, Grid, Pause, Play, RotateCcw, Trees } from 'lucide-react';
 import type { LabEngineProps } from '@/labs-catalog/types';
 import { simComputeSync } from '@/labs-catalog/wasmBridge';
+import { useCanvasViewport, type CanvasFrameInfo } from '@/hooks/useCanvasViewport';
+import { clamp, safeDiv, safeMod } from '../labMath';
 
 type BioGenEcoMode = 'punnett' | 'hardy_weinberg' | 'ecosystem' | 'enzyme';
 
@@ -64,13 +66,13 @@ function buildPunnettFallback(p1: string, p2: string): PunnettResult {
       return { genotype: geno, phenotype: pheno };
     }),
   );
-  const total = g1.length * g2.length;
+  const total = Math.max(1, g1.length * g2.length);
   const phenotype_ratios = Array.from(counts.entries())
     .sort((x, y) => y[1] - x[1])
     .map(([phenotype, count]) => ({
       phenotype,
       count,
-      percent: Number(((count / total) * 100).toFixed(1)),
+      percent: Number((safeDiv(count, total, 0) * 100).toFixed(1)),
     }));
   return { row_gametes: g1, col_gametes: g2, grid, phenotype_ratios };
 }
@@ -99,6 +101,7 @@ const PARENT_OPTIONS = ['AA', 'Aa', 'aa', 'AaBb', 'AABb', 'Aabb', 'aabb'];
 export const BioGeneticsEcologyEngine: React.FC<LabEngineProps> = ({
   item,
   params,
+  setParam,
   reduceMotion,
   isDark,
 }) => {
@@ -120,30 +123,29 @@ export const BioGeneticsEcologyEngine: React.FC<LabEngineProps> = ({
   const [parent1, setParent1] = useState('AaBb');
   const [parent2, setParent2] = useState('AaBb');
   const [highlightPheno, setHighlightPheno] = useState<string | null>(null);
-  const [playing, setPlaying] = useState(true);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [playing, setPlaying] = useState(!reduceMotion);
 
   useEffect(() => {
     setMode(initialMode);
   }, [initialMode]);
 
   // Hardy-Weinberg params
-  const pFreq = Math.max(0.02, Math.min(0.98, pickParam(params, ['p', 'p_freq', 'allele_p', 'freq_A'], 0.6)));
+  const pFreq = clamp(pickParam(params, ['p', 'p_freq', 'allele_p', 'freq_A'], 0.6), 0.02, 0.98);
   const qFreq = 1 - pFreq;
-  const wRec = Math.max(0.1, Math.min(1.5, pickParam(params, ['w_aa', 'fitness_aa', 'selection'], 0.85)));
+  const wRec = clamp(pickParam(params, ['w_aa', 'fitness_aa', 'selection'], 0.85), 0.1, 1.5);
 
   // Lotka-Volterra params
-  const alpha = Math.max(0.1, pickParam(params, ['alpha', 'r_prey', 'birth_rate'], 1.1));
-  const beta = Math.max(0.02, pickParam(params, ['beta', 'predation', 'a'], 0.35));
-  const delta = Math.max(0.02, pickParam(params, ['delta', 'conversion', 'c'], 0.12));
-  const gamma = Math.max(0.08, pickParam(params, ['gamma', 'death_rate', 'd'], 0.42));
-  const prey0 = Math.max(2, pickParam(params, ['prey0', 'x0', 'n_prey'], 12));
-  const pred0 = Math.max(1, pickParam(params, ['pred0', 'y0', 'n_pred'], 4));
+  const alpha = clamp(pickParam(params, ['alpha', 'r_prey', 'birth_rate'], 1.1), 0.1, 5);
+  const beta = clamp(pickParam(params, ['beta', 'predation', 'a'], 0.35), 0.02, 3);
+  const delta = clamp(pickParam(params, ['delta', 'conversion', 'c'], 0.12), 0.02, 3);
+  const gamma = clamp(pickParam(params, ['gamma', 'death_rate', 'd'], 0.42), 0.08, 5);
+  const prey0 = clamp(pickParam(params, ['prey0', 'x0', 'n_prey'], 12), 2, 120);
+  const pred0 = clamp(pickParam(params, ['pred0', 'y0', 'n_pred'], 4), 1, 120);
 
   // Enzyme params
-  const vmax = Math.max(10, pickParam(params, ['vmax', 'Vmax', 'v_max'], 100));
-  const km = Math.max(1, pickParam(params, ['km', 'Km', 'k_m'], 12));
-  const inhConc = Math.max(0, pickParam(params, ['inhibitor', 'inhibitor_conc', 'I'], 8));
+  const vmax = clamp(pickParam(params, ['vmax', 'Vmax', 'v_max'], 100), 10, 500);
+  const km = clamp(pickParam(params, ['km', 'Km', 'k_m'], 12), 1, 120);
+  const inhConc = clamp(pickParam(params, ['inhibitor', 'inhibitor_conc', 'I'], 8), 0, 100);
 
   const punnettData = useMemo<PunnettResult>(() => {
     const wasm = simComputeSync<PunnettResult>('bio_genetics', {
@@ -176,7 +178,7 @@ export const BioGeneticsEcologyEngine: React.FC<LabEngineProps> = ({
       const rec = q * q;
       const wBar = Math.max(1e-6, aa + het + rec * wRec);
       hist.push({ generation: g, p: cur, freq_AA: aa, freq_Aa: het, freq_aa: rec });
-      cur = Math.max(0, Math.min(1, (aa + 0.5 * het) / wBar));
+      cur = clamp(safeDiv(aa + 0.5 * het, wBar, cur), 0, 1);
     }
     return hist;
   }, [pFreq, wRec]);
@@ -196,33 +198,18 @@ export const BioGeneticsEcologyEngine: React.FC<LabEngineProps> = ({
     return buildLotkaFallback(alpha, beta, delta, gamma, prey0, pred0);
   }, [alpha, beta, delta, gamma, prey0, pred0]);
 
-  // Canvas animation for Hardy-Weinberg, Ecosystem (Lotka-Volterra), and Enzyme Kinetics
-  useEffect(() => {
-    if (mode === 'punnett') return;
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
+  // Canvas animation for Hardy-Weinberg, Ecosystem (Lotka-Volterra), and Enzyme Kinetics via useCanvasViewport
+  const drawFrame = useCallback(
+    (ctx: CanvasRenderingContext2D, frame: CanvasFrameInfo) => {
+      if (mode === 'punnett') return;
+      const W = Math.max(320, frame.width);
+      const H = Math.max(290, frame.height);
+      const tick = frame.time * 39;
 
-    let rafId = 0;
-    let tick = 0;
-
-    const render = () => {
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const rect = canvas.getBoundingClientRect();
-      const W = Math.max(320, rect.width);
-      const H = Math.max(290, rect.height);
-      if (canvas.width !== Math.round(W * dpr) || canvas.height !== Math.round(H * dpr)) {
-        canvas.width = Math.round(W * dpr);
-        canvas.height = Math.round(H * dpr);
-      }
-      ctx.save();
-      ctx.scale(dpr, dpr);
       ctx.fillStyle = isDark ? '#020617' : '#f8fafc';
       ctx.fillRect(0, 0, W, H);
 
       if (mode === 'hardy_weinberg') {
-        // Left: Population Genotype Dot Field (100 individuals)
         const gridW = W * 0.42;
         const pad = 20;
         const fAA = pFreq * pFreq;
@@ -246,11 +233,10 @@ export const BioGeneticsEcologyEngine: React.FC<LabEngineProps> = ({
           ctx.fill();
         }
 
-        // Right: Multi-generation Selection Curve
         const gx0 = gridW + 30;
-        const gw = W - gx0 - 20;
+        const gw = Math.max(60, W - gx0 - 20);
         const gy0 = 42;
-        const gh = H - 84;
+        const gh = Math.max(60, H - 84);
         ctx.strokeStyle = isDark ? 'rgba(148,163,184,0.2)' : 'rgba(100,116,139,0.25)';
         ctx.strokeRect(gx0, gy0, gw, gh);
 
@@ -258,13 +244,14 @@ export const BioGeneticsEcologyEngine: React.FC<LabEngineProps> = ({
         ctx.font = '700 12px ui-sans-serif, system-ui';
         ctx.fillText(`Diễn biến 35 thế hệ (w_aa = ${wRec.toFixed(2)})`, gx0, 24);
 
+        const histDen = Math.max(1, hwHistory.length - 1);
         const drawLine = (key: 'freq_AA' | 'freq_Aa' | 'freq_aa', color: string) => {
           ctx.strokeStyle = color;
           ctx.lineWidth = 2.4;
           ctx.beginPath();
           hwHistory.forEach((h, idx) => {
-            const x = gx0 + (idx / Math.max(1, hwHistory.length - 1)) * gw;
-            const y = gy0 + gh - h[key] * gh;
+            const x = gx0 + safeDiv(idx, histDen, 0) * gw;
+            const y = gy0 + gh - clamp(h[key], 0, 1) * gh;
             if (idx === 0) ctx.moveTo(x, y);
             else ctx.lineTo(x, y);
           });
@@ -282,11 +269,11 @@ export const BioGeneticsEcologyEngine: React.FC<LabEngineProps> = ({
         ctx.fillStyle = '#f59e0b';
         ctx.fillText(`aa: ${(qFreq * qFreq * 100).toFixed(1)}%`, gx0 + 190, H - 14);
       } else if (mode === 'ecosystem') {
-        // Left: Animated Ecosystem Habitat with Prey (green circles) & Predators (rose triangles)
         const habW = W * 0.48 - 20;
         const habH = H - 36;
-        const curIdx = Math.floor(tick) % lvSeries.length;
-        const cur = lvSeries[curIdx] ?? lvSeries[0];
+        const seriesLen = Math.max(1, lvSeries.length);
+        const curIdx = Math.floor(safeMod(tick, seriesLen));
+        const cur = lvSeries[curIdx] ?? lvSeries[0] ?? { t: 0, prey: prey0, predator: pred0 };
 
         ctx.fillStyle = isDark ? '#052e16' : '#ecfdf5';
         ctx.strokeStyle = '#10b981';
@@ -300,16 +287,16 @@ export const BioGeneticsEcologyEngine: React.FC<LabEngineProps> = ({
         const predN = Math.min(26, Math.max(1, Math.round(cur.predator * 1.4)));
 
         for (let i = 0; i < preyN; i++) {
-          const px = 26 + ((Math.sin(i * 1.9 + tick * 0.04) * 0.5 + 0.5) * (habW - 24));
-          const py = 36 + ((Math.cos(i * 2.7 + tick * 0.03) * 0.5 + 0.5) * (habH - 44));
+          const px = 26 + ((Math.sin(i * 1.9 + tick * 0.04) * 0.5 + 0.5) * Math.max(10, habW - 24));
+          const py = 36 + ((Math.cos(i * 2.7 + tick * 0.03) * 0.5 + 0.5) * Math.max(10, habH - 44));
           ctx.fillStyle = '#22c55e';
           ctx.beginPath();
           ctx.arc(px, py, 5, 0, Math.PI * 2);
           ctx.fill();
         }
         for (let j = 0; j < predN; j++) {
-          const px = 26 + ((Math.cos(j * 3.1 + tick * 0.055) * 0.5 + 0.5) * (habW - 24));
-          const py = 36 + ((Math.sin(j * 2.3 + tick * 0.045) * 0.5 + 0.5) * (habH - 44));
+          const px = 26 + ((Math.cos(j * 3.1 + tick * 0.055) * 0.5 + 0.5) * Math.max(10, habW - 24));
+          const py = 36 + ((Math.sin(j * 2.3 + tick * 0.045) * 0.5 + 0.5) * Math.max(10, habH - 44));
           ctx.fillStyle = '#f43f5e';
           ctx.beginPath();
           ctx.moveTo(px, py - 6.5);
@@ -323,15 +310,15 @@ export const BioGeneticsEcologyEngine: React.FC<LabEngineProps> = ({
         ctx.font = '700 11px ui-monospace, monospace';
         ctx.fillText(`Con mồi: ${cur.prey.toFixed(1)} · Vật ăn thịt: ${cur.predator.toFixed(1)}`, 24, H - 26);
 
-        // Right: Live Lotka-Volterra Time Series + Moving Cursor
         const gx = habW + 32;
-        const gw = W - gx - 18;
+        const gw = Math.max(60, W - gx - 18);
         const gy = 34;
-        const gh = H - 68;
+        const gh = Math.max(60, H - 68);
         const maxPop = Math.max(
           10,
-          ...lvSeries.map((pt) => Math.max(pt.prey, pt.predator)),
+          ...lvSeries.map((pt) => Math.max(Number.isFinite(pt.prey) ? pt.prey : 0, Number.isFinite(pt.predator) ? pt.predator : 0)),
         );
+        const seriesDen = Math.max(1, lvSeries.length - 1);
 
         ctx.strokeStyle = isDark ? 'rgba(148,163,184,0.2)' : 'rgba(100,116,139,0.24)';
         ctx.strokeRect(gx, gy, gw, gh);
@@ -344,8 +331,8 @@ export const BioGeneticsEcologyEngine: React.FC<LabEngineProps> = ({
           ctx.lineWidth = 2.3;
           ctx.beginPath();
           lvSeries.forEach((pt, idx) => {
-            const x = gx + (idx / (lvSeries.length - 1)) * gw;
-            const y = gy + gh - (pt[key] / maxPop) * (gh - 8);
+            const x = gx + safeDiv(idx, seriesDen, 0) * gw;
+            const y = gy + gh - clamp(safeDiv(pt[key], maxPop, 0), 0, 1) * (gh - 8);
             if (idx === 0) ctx.moveTo(x, y);
             else ctx.lineTo(x, y);
           });
@@ -354,7 +341,7 @@ export const BioGeneticsEcologyEngine: React.FC<LabEngineProps> = ({
         plotCurve('prey', '#22c55e');
         plotCurve('predator', '#f43f5e');
 
-        const curX = gx + (curIdx / (lvSeries.length - 1)) * gw;
+        const curX = gx + safeDiv(curIdx, seriesDen, 0) * gw;
         ctx.strokeStyle = '#facc15';
         ctx.lineWidth = 1.5;
         ctx.beginPath();
@@ -362,12 +349,11 @@ export const BioGeneticsEcologyEngine: React.FC<LabEngineProps> = ({
         ctx.lineTo(curX, gy + gh);
         ctx.stroke();
       } else {
-        // ENZYME MICHAELIS-MENTEN CURVE + LOCK-AND-KEY ICON
         const gx = 48;
-        const gw = W - 70;
+        const gw = Math.max(80, W - 70);
         const gy = 36;
-        const gh = H - 78;
-        const sMax = km * 8;
+        const gh = Math.max(80, H - 78);
+        const sMax = Math.max(1, km * 8);
         const kmApp = km * (1 + inhConc / 10);
 
         ctx.strokeStyle = isDark ? 'rgba(148,163,184,0.25)' : 'rgba(100,116,139,0.3)';
@@ -376,7 +362,6 @@ export const BioGeneticsEcologyEngine: React.FC<LabEngineProps> = ({
         ctx.font = '700 12px ui-sans-serif, system-ui';
         ctx.fillText('Động học Enzyme Michaelis-Menten: V = Vmax·[S]/(Km + [S])', gx, 22);
 
-        // Vmax dashed asymptote
         ctx.setLineDash([5, 5]);
         ctx.strokeStyle = '#94a3b8';
         ctx.beginPath();
@@ -391,9 +376,9 @@ export const BioGeneticsEcologyEngine: React.FC<LabEngineProps> = ({
           ctx.beginPath();
           for (let i = 0; i <= 80; i++) {
             const s = (sMax * i) / 80;
-            const v = (vmax * s) / (kVal + s);
-            const x = gx + (s / sMax) * gw;
-            const y = gy + gh - (v / (vmax * 1.1)) * gh;
+            const v = safeDiv(vmax * s, kVal + s, 0);
+            const x = gx + safeDiv(s, sMax, 0) * gw;
+            const y = gy + gh - clamp(safeDiv(v, vmax * 1.1, 0), 0, 1) * gh;
             if (i === 0) ctx.moveTo(x, y);
             else ctx.lineTo(x, y);
           }
@@ -410,19 +395,35 @@ export const BioGeneticsEcologyEngine: React.FC<LabEngineProps> = ({
           ctx.fillText(`Ức chế cạnh tranh (Km'=${kmApp.toFixed(1)})`, gx + 190, H - 16);
         }
       }
+    },
+    [mode, isDark, pFreq, qFreq, wRec, hwHistory, lvSeries, prey0, pred0, vmax, km, inhConc],
+  );
 
-      ctx.restore();
-      if (playing && !reduceMotion && mode === 'ecosystem') {
-        tick += 0.65;
-        rafId = window.requestAnimationFrame(render);
-      }
-    };
+  const viewport = useCanvasViewport({
+    playing: mode === 'ecosystem' && playing && !reduceMotion,
+    defaultWidth: 640,
+    defaultHeight: 350,
+    onFrame: mode === 'punnett' ? undefined : drawFrame,
+  });
+  const effectiveReduce = reduceMotion || viewport.effectiveReducedMotion;
 
-    render();
-    return () => {
-      if (rafId) window.cancelAnimationFrame(rafId);
-    };
-  }, [mode, isDark, reduceMotion, playing, pFreq, qFreq, wRec, hwHistory, lvSeries, vmax, km, inhConc]);
+  useEffect(() => {
+    if (mode !== 'punnett') {
+      viewport.redraw();
+    }
+  }, [mode, drawFrame, viewport.redraw]);
+
+  const handleLocalReset = () => {
+    setMode(initialMode);
+    setParent1('AaBb');
+    setParent2('AaBb');
+    setHighlightPheno(null);
+    setPlaying(!effectiveReduce);
+    for (const p of item.preset_params) {
+      setParam(p.key, p.default);
+    }
+    viewport.resetClock();
+  };
 
   return (
     <div
@@ -462,51 +463,64 @@ export const BioGeneticsEcologyEngine: React.FC<LabEngineProps> = ({
           ))}
         </div>
 
-        {mode === 'punnett' && (
-          <div className="flex items-center gap-1.5">
-            <select
-              value={parent1}
-              onChange={(e) => setParent1(e.target.value)}
-              className={`px-2 py-1 rounded-lg border font-mono text-[11px] ${
-                isDark ? 'bg-slate-800 border-slate-700' : 'bg-white border-slate-300'
-              }`}
-            >
-              {PARENT_OPTIONS.map((g) => (
-                <option key={g} value={g}>
-                  P₁: {g}
-                </option>
-              ))}
-            </select>
-            <span>×</span>
-            <select
-              value={parent2}
-              onChange={(e) => setParent2(e.target.value)}
-              className={`px-2 py-1 rounded-lg border font-mono text-[11px] ${
-                isDark ? 'bg-slate-800 border-slate-700' : 'bg-white border-slate-300'
-              }`}
-            >
-              {PARENT_OPTIONS.map((g) => (
-                <option key={g} value={g}>
-                  P₂: {g}
-                </option>
-              ))}
-            </select>
-          </div>
-        )}
+        <div className="flex flex-wrap items-center gap-1.5">
+          {mode === 'punnett' && (
+            <div className="flex items-center gap-1.5">
+              <select
+                value={parent1}
+                onChange={(e) => setParent1(e.target.value)}
+                className={`px-2 py-1 rounded-lg border font-mono text-[11px] ${
+                  isDark ? 'bg-slate-800 border-slate-700' : 'bg-white border-slate-300'
+                }`}
+              >
+                {PARENT_OPTIONS.map((g) => (
+                  <option key={g} value={g}>
+                    P₁: {g}
+                  </option>
+                ))}
+              </select>
+              <span>×</span>
+              <select
+                value={parent2}
+                onChange={(e) => setParent2(e.target.value)}
+                className={`px-2 py-1 rounded-lg border font-mono text-[11px] ${
+                  isDark ? 'bg-slate-800 border-slate-700' : 'bg-white border-slate-300'
+                }`}
+              >
+                {PARENT_OPTIONS.map((g) => (
+                  <option key={g} value={g}>
+                    P₂: {g}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
 
-        {mode === 'ecosystem' && (
+          {mode === 'ecosystem' && (
+            <button
+              type="button"
+              onClick={() => setPlaying((p) => !p)}
+              disabled={effectiveReduce}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border ${
+                isDark ? 'border-slate-700 hover:bg-slate-800' : 'border-slate-300 hover:bg-slate-100'
+              } disabled:opacity-40`}
+            >
+              {playing && !effectiveReduce ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+              {playing ? 'Tạm dừng' : 'Chạy'}
+            </button>
+          )}
+
           <button
             type="button"
-            onClick={() => setPlaying((p) => !p)}
-            disabled={reduceMotion}
-            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border ${
+            onClick={handleLocalReset}
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border ${
               isDark ? 'border-slate-700 hover:bg-slate-800' : 'border-slate-300 hover:bg-slate-100'
             }`}
+            title="Đặt lại mô phỏng di truyền – sinh thái"
           >
-            {playing && !reduceMotion ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-            {playing ? 'Tạm dừng' : 'Chạy'}
+            <RotateCcw className="w-3.5 h-3.5" /> Đặt lại
           </button>
-        )}
+        </div>
       </div>
 
       {/* Body Stage */}
@@ -591,8 +605,8 @@ export const BioGeneticsEcologyEngine: React.FC<LabEngineProps> = ({
           </div>
         </div>
       ) : (
-        <div className="relative h-[330px] sm:h-[360px] w-full">
-          <canvas ref={canvasRef} className="w-full h-full block" />
+        <div ref={viewport.containerRef} className="relative h-[330px] sm:h-[360px] w-full">
+          <canvas ref={viewport.canvasRef} className="w-full h-full block" />
         </div>
       )}
     </div>

@@ -1,15 +1,18 @@
-use crate::auth::AuthUser;
-use crate::catalog_registry;
+use crate::auth::{AuthUser, OptionalAuthUser};
+use crate::catalog_registry::{self, CatalogFilterOptions};
 use crate::error::{AppError, AppResult};
+use crate::http_cache::{json_response_with_etag, CachePolicy};
 use crate::models::now_iso;
 use crate::models_v3::{
     CoinLedgerEntry, EquippedLoadout, LoadoutPreset, SyncOutboxMutation, UserWalletDoc,
 };
+use crate::pagination::compute_total_pages;
+use crate::routes::profile_radar::{apply_bonus_pct_i64, compute_pet_buffs_for_wallet};
 use crate::state::AppState;
 use axum::body::Bytes;
-use axum::extract::{Query, State};
-use axum::http::{header, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::extract::{Path, Query, State};
+use axum::http::HeaderMap;
+use axum::response::Response;
 use axum::Json;
 use dashmap::DashMap;
 use futures_util::TryStreamExt;
@@ -31,6 +34,7 @@ pub const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
 pub const MAX_ITEM_ID_LEN: usize = 128;
 pub const MAX_PURCHASE_PRICE: i64 = 10_000;
 pub const MAX_PRESETS: usize = 12;
+pub const MAX_NEW_PRESETS: usize = 5;
 pub const MAX_STICKERS: usize = 16;
 pub const MAX_HANDBOOK_CHAPTERS: usize = 64;
 pub const MAX_CUSTOM_AVATAR_BYTES: usize = 256 * 1024; // 256 KB
@@ -624,9 +628,11 @@ fn app_error_parts(err: &AppError) -> (&'static str, String, Option<String>) {
         | AppError::Forbidden { code, message }
         | AppError::NotFound { code, message }
         | AppError::Conflict { code, message }
+        | AppError::Gone { code, message }
         | AppError::TooManyRequests { code, message }
         | AppError::ServiceUnavailable { code, message }
         | AppError::Internal { code, message } => (*code, message.clone(), None),
+        AppError::SlowMode { message, .. } => ("SLOW_MODE", message.clone(), None),
         AppError::ItemNotOwned { item_id, message } => {
             ("ITEM_NOT_OWNED", message.clone(), Some(item_id.clone()))
         }
@@ -738,6 +744,12 @@ pub struct LedgerListResponse {
     pub total: u64,
     pub page: u64,
     pub limit: u64,
+    #[serde(rename = "totalPages")]
+    pub total_pages_camel: u64,
+    pub total_pages: u64,
+    #[serde(rename = "hasMore")]
+    pub has_more_camel: bool,
+    pub has_more: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -746,9 +758,18 @@ pub struct SyncOutboxRequest {
     pub mutations: Vec<SyncOutboxMutation>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 pub struct CatalogQuery {
+    #[serde(alias = "megaGroup")]
+    pub mega_group: Option<String>,
     pub category: Option<String>,
+    pub rarity: Option<String>,
+    pub style: Option<String>,
+    pub status: Option<String>,
+    pub q: Option<String>,
+    pub sort: Option<String>,
+    pub page: Option<u64>,
+    pub limit: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -913,9 +934,11 @@ async fn process_earn(
         });
     }
 
-    // 2. Authoritative amount & rule validation
-    let (awarded, streak_multiplier, milestone_id) =
+    // 2. Authoritative amount & rule validation (+ real equipped Pet MLC buff!)
+    let (base_awarded, streak_multiplier, milestone_id) =
         compute_authoritative_reward(&reason, req.amount, wallet.daily_streak, &req.metadata)?;
+    let pet_buffs = compute_pet_buffs_for_wallet(Some(&wallet));
+    let awarded = apply_bonus_pct_i64(base_awarded, pet_buffs.mlc_bonus_pct);
 
     // 3. Anti-spam cooldown check (2s between identical reason awards)
     let now_ms = chrono::Utc::now().timestamp_millis();
@@ -1599,48 +1622,370 @@ async fn process_equip(
 // HTTP ROUTE HANDLERS (8 CANONICAL /api/economy/* ENDPOINTS)
 // =========================================================================
 
-/// `GET /api/economy/catalog` — Authoritative server-side shop & theme catalog (Moka cached).
+/// `GET /api/economy/catalog` — Authoritative server-side shop & theme catalog (1,080 items, Moka cached + ETag 304).
+/// Per-user `status` filters (`owned|unowned|equipped`) bypass public cache and emit `private, no-cache`.
 pub async fn get_catalog(
     State(state): State<AppState>,
+    opt_auth: OptionalAuthUser,
+    headers: HeaderMap,
     Query(q): Query<CatalogQuery>,
-) -> Response {
-    let key = q
+) -> AppResult<Response> {
+    let status_norm = q
+        .status
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "all");
+    let is_personalized = matches!(
+        status_norm.as_deref(),
+        Some("owned") | Some("unowned") | Some("equipped")
+    );
+
+    if is_personalized {
+        let (owned_items, equipped_ids) = if let Some(ref user) = opt_auth.0 {
+            let db = state.db.get().await?;
+            let wallet = get_or_init_wallet(&db, &user.id).await?;
+            let eq = collect_equipped_ids(&wallet.equipped);
+            (wallet.owned_items, eq)
+        } else {
+            (Vec::new(), HashSet::new())
+        };
+        let payload = catalog_registry::build_catalog_payload_filtered(&CatalogFilterOptions {
+            mega_group: q.mega_group.as_deref(),
+            category: q.category.as_deref(),
+            rarity: q.rarity.as_deref(),
+            style: q.style.as_deref(),
+            status: status_norm.as_deref(),
+            query: q.q.as_deref(),
+            sort: q.sort.as_deref(),
+            page: q.page,
+            limit: q.limit,
+            owned_items: Some(&owned_items),
+            equipped_ids: Some(&equipped_ids),
+        });
+        return Ok(json_response_with_etag(
+            &headers,
+            &payload,
+            CachePolicy::PRIVATE_REVALIDATE,
+            Some("BYPASS"),
+        ));
+    }
+
+    let mg_key = q
+        .mega_group
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let cat_key = q
         .category
         .as_deref()
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "all".to_string());
-    let (payload, hit) = if let Some(cached) = state.cache.shop_catalog.get(&key).await {
+    let rarity_key = q
+        .rarity
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let style_key = q
+        .style
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let q_key = q
+        .q
+        .as_deref()
+        .map(crate::matching::normalize_vn)
+        .unwrap_or_default();
+    let sort_key = q
+        .sort
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let cache_key = format!(
+        "mg={mg_key}|c={cat_key}|r={rarity_key}|st={style_key}|q={q_key}|s={sort_key}|p={:?}|l={:?}",
+        q.page, q.limit
+    );
+    let (payload, hit) = if let Some(cached) = state.cache.shop_catalog.get(&cache_key).await {
         state.cache.record_hit();
         (cached, true)
     } else {
         state.cache.record_miss();
-        let built = catalog_registry::build_catalog_payload(q.category.as_deref());
-        state.cache.shop_catalog.insert(key, built.clone()).await;
+        let built = catalog_registry::build_catalog_payload_filtered(&CatalogFilterOptions {
+            mega_group: q.mega_group.as_deref(),
+            category: q.category.as_deref(),
+            rarity: q.rarity.as_deref(),
+            style: q.style.as_deref(),
+            status: None,
+            query: q.q.as_deref(),
+            sort: q.sort.as_deref(),
+            page: q.page,
+            limit: q.limit,
+            owned_items: None,
+            equipped_ids: None,
+        });
+        state.cache.shop_catalog.insert(cache_key, built.clone()).await;
         (built, false)
     };
-    (
-        StatusCode::OK,
-        [
-            (header::CACHE_CONTROL, "public, max-age=300"),
-            (
-                header::HeaderName::from_static("x-cache"),
-                if hit { "HIT" } else { "MISS" },
-            ),
-        ],
-        Json(payload),
-    )
-        .into_response()
+    Ok(json_response_with_etag(
+        &headers,
+        &payload,
+        CachePolicy::PUBLIC_CATALOG,
+        Some(if hit { "HIT" } else { "MISS" }),
+    ))
 }
 
-/// `GET /api/economy/wallet`
+fn collect_equipped_ids(eq: &EquippedLoadout) -> HashSet<String> {
+    let mut set = HashSet::new();
+    for s in [
+        &eq.title,
+        &eq.badge,
+        &eq.ui_effect,
+        &eq.sound_pack,
+        &eq.background,
+        &eq.task_effect,
+        &eq.cursor_trail,
+        &eq.click_effect,
+        &eq.avatar,
+        &eq.avatar_frame,
+        &eq.theme,
+        &eq.animated_theme,
+        &eq.banner,
+        &eq.chat_bubble,
+        &eq.pet_id,
+        &eq.bgm_pack,
+    ] {
+        if !s.trim().is_empty() {
+            set.insert(s.trim().to_string());
+        }
+    }
+    for st in &eq.stickers {
+        if !st.trim().is_empty() {
+            set.insert(st.trim().to_string());
+        }
+    }
+    set
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpsertPresetRequest {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub equipped: Option<EquippedLoadout>,
+}
+
+/// `GET /api/economy/presets`
+pub async fn list_presets(
+    State(state): State<AppState>,
+    auth: AuthUser,
+) -> AppResult<Json<serde_json::Value>> {
+    let db = state.db.get().await?;
+    let wallet = get_or_init_wallet(&db, &auth.user.id).await?;
+    let legacy_count = wallet.presets.len();
+    Ok(Json(json!({
+        "presets": wallet.presets,
+        "max_presets": MAX_NEW_PRESETS,
+        "maxPresets": MAX_NEW_PRESETS,
+        "legacy_count": legacy_count,
+    })))
+}
+
+/// `POST /api/economy/presets` — Save current (or provided) loadout as a named preset (cap 5 new presets).
+pub async fn create_preset(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(req): Json<UpsertPresetRequest>,
+) -> AppResult<Json<serde_json::Value>> {
+    let db = state.db.get().await?;
+    let wallet = get_or_init_wallet(&db, &auth.user.id).await?;
+    if wallet.presets.len() >= MAX_NEW_PRESETS {
+        return Err(AppError::validation(
+            "MAX_PRESETS_REACHED",
+            format!("Bạn chỉ có thể lưu tối đa {MAX_NEW_PRESETS} bộ phối. Hãy cập nhật hoặc xóa bớt một bộ cũ."),
+        ));
+    }
+    let clean_eq = sanitize_equipped_loadout(req.equipped.as_ref().unwrap_or(&wallet.equipped))?;
+    validate_loadout_ownership(&wallet, &clean_eq)?;
+    let name: String = req
+        .name
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(80)
+        .collect();
+    let preset = LoadoutPreset {
+        id: Uuid::new_v4().to_string(),
+        name: if name.is_empty() {
+            format!("Bộ phối #{}", wallet.presets.len() + 1)
+        } else {
+            name
+        },
+        equipped: clean_eq,
+        created_at: now_iso(),
+    };
+    let bson_preset = to_bson(&preset)
+        .map_err(|_| AppError::internal("Không thể mã hóa bộ phối."))?;
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let updated = db
+        .collection::<UserWalletDoc>("user_wallets")
+        .find_one_and_update(
+            doc! { "user_id": &auth.user.id },
+            doc! {
+                "$push": { "presets": bson_preset },
+                "$set": { "updated_at": now_iso(), "updated_at_ms": now_ms },
+                "$inc": { "version": 1_i64 },
+            },
+        )
+        .return_document(ReturnDocument::After)
+        .await?
+        .ok_or_else(|| AppError::not_found("Không tìm thấy ví."))?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "preset": preset,
+        "presets": updated.presets,
+        "max_presets": MAX_NEW_PRESETS,
+    })))
+}
+
+/// `PUT /api/economy/presets/{id}` — Rename or overwrite an existing loadout preset.
+pub async fn update_preset(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(preset_id): Path<String>,
+    Json(req): Json<UpsertPresetRequest>,
+) -> AppResult<Json<serde_json::Value>> {
+    let db = state.db.get().await?;
+    let mut wallet = get_or_init_wallet(&db, &auth.user.id).await?;
+    let Some(pos) = wallet.presets.iter().position(|p| p.id == preset_id.trim()) else {
+        return Err(AppError::not_found("Không tìm thấy bộ phối này."));
+    };
+    if let Some(ref incoming_eq) = req.equipped {
+        let clean_eq = sanitize_equipped_loadout(incoming_eq)?;
+        validate_loadout_ownership(&wallet, &clean_eq)?;
+        wallet.presets[pos].equipped = clean_eq;
+    }
+    let name: String = req
+        .name
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(80)
+        .collect();
+    if !name.is_empty() {
+        wallet.presets[pos].name = name;
+    }
+    let saved = wallet.presets[pos].clone();
+    let bson_presets = to_bson(&wallet.presets)
+        .map_err(|_| AppError::internal("Không thể mã hóa danh sách bộ phối."))?;
+    db.collection::<UserWalletDoc>("user_wallets")
+        .update_one(
+            doc! { "user_id": &auth.user.id },
+            doc! {
+                "$set": {
+                    "presets": bson_presets,
+                    "updated_at": now_iso(),
+                    "updated_at_ms": chrono::Utc::now().timestamp_millis(),
+                },
+                "$inc": { "version": 1_i64 },
+            },
+        )
+        .await?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "preset": saved,
+        "presets": wallet.presets,
+    })))
+}
+
+/// `DELETE /api/economy/presets/{id}`
+pub async fn delete_preset(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(preset_id): Path<String>,
+) -> AppResult<Json<serde_json::Value>> {
+    let db = state.db.get().await?;
+    let pid = preset_id.trim();
+    let updated = db
+        .collection::<UserWalletDoc>("user_wallets")
+        .find_one_and_update(
+            doc! { "user_id": &auth.user.id },
+            doc! {
+                "$pull": { "presets": { "id": pid } },
+                "$set": {
+                    "updated_at": now_iso(),
+                    "updated_at_ms": chrono::Utc::now().timestamp_millis(),
+                },
+                "$inc": { "version": 1_i64 },
+            },
+        )
+        .return_document(ReturnDocument::After)
+        .await?
+        .ok_or_else(|| AppError::not_found("Không tìm thấy ví."))?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "presets": updated.presets,
+    })))
+}
+
+/// `POST /api/economy/presets/{id}/equip` — 1-click apply saved loadout preset.
+pub async fn equip_preset_by_id(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(preset_id): Path<String>,
+) -> AppResult<Json<EquipResponse>> {
+    let db = state.db.get().await?;
+    let wallet = get_or_init_wallet(&db, &auth.user.id).await?;
+    let preset = wallet
+        .presets
+        .iter()
+        .find(|p| p.id == preset_id.trim())
+        .ok_or_else(|| AppError::not_found("Không tìm thấy bộ phối này."))?
+        .clone();
+    validate_loadout_ownership(&wallet, &preset.equipped)?;
+    let bson_eq = to_bson(&preset.equipped)
+        .map_err(|_| AppError::internal("Không thể mã hóa cấu hình trang bị."))?;
+    let updated = db
+        .collection::<UserWalletDoc>("user_wallets")
+        .find_one_and_update(
+            doc! { "user_id": &auth.user.id },
+            doc! {
+                "$set": {
+                    "equipped": bson_eq,
+                    "updated_at": now_iso(),
+                    "updated_at_ms": chrono::Utc::now().timestamp_millis(),
+                },
+                "$inc": { "version": 1_i64 },
+            },
+        )
+        .return_document(ReturnDocument::After)
+        .await?
+        .ok_or_else(|| AppError::not_found("Không tìm thấy ví."))?;
+
+    Ok(Json(EquipResponse {
+        ok: true,
+        applied: true,
+        conflict_resolved: false,
+        wallet: updated,
+    }))
+}
+
+/// `GET /api/economy/wallet` (with Weak ETag + `private, no-cache`)
 pub async fn get_wallet(
     State(state): State<AppState>,
     auth: AuthUser,
-) -> AppResult<Json<UserWalletDoc>> {
+    headers: HeaderMap,
+) -> AppResult<Response> {
     let db = state.db.get().await?;
     let wallet = get_or_init_wallet(&db, &auth.user.id).await?;
-    Ok(Json(wallet))
+    Ok(json_response_with_etag(
+        &headers,
+        &wallet,
+        CachePolicy::PRIVATE_REVALIDATE,
+        None,
+    ))
 }
 
 /// `POST /api/economy/earn`
@@ -1725,11 +2070,18 @@ pub async fn list_ledger(
     );
 
     let items = cursor_res?.try_collect::<Vec<CoinLedgerEntry>>().await?;
+    let total = total_res?;
+    let total_pages = compute_total_pages(total, limit);
+    let has_more = page < total_pages;
     Ok(Json(LedgerListResponse {
         items,
-        total: total_res?,
+        total,
         page,
         limit,
+        total_pages_camel: total_pages,
+        total_pages,
+        has_more_camel: has_more,
+        has_more,
     }))
 }
 
@@ -1927,6 +2279,8 @@ pub async fn sync_outbox(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
     use mongodb::bson::{from_document, to_document};
 
     fn sample_wallet(balance: i64, owned: Vec<&str>) -> UserWalletDoc {

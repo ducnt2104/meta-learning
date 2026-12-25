@@ -6,6 +6,8 @@ import { Atom, Magnet, Pause, Play, RotateCcw, Zap } from 'lucide-react';
 import type { LabEngineProps } from '@/labs-catalog/types';
 import { formatLabNumber } from '@/labs-catalog/expr';
 import { simComputeSync } from '@/labs-catalog/wasmBridge';
+import { attachWebGLContextLossGuard, useCanvasViewport } from '@/hooks/useCanvasViewport';
+import { rk4Step, safeDiv, safeSqrt, sanitizeFinite } from '../labMath';
 
 type EmMode = 'lorentz_3d' | 'biot_savart' | 'coulomb';
 
@@ -246,6 +248,21 @@ export const PhysicsEMField3DEngine: React.FC<LabEngineProps> = ({
   const [playing, setPlaying] = useState(!reduceMotion);
   const [autoSpin, setAutoSpin] = useState(!reduceMotion);
   const [camKey, setCamKey] = useState(0);
+  const [contextLost, setContextLost] = useState(false);
+  const cleanupGlRef = useRef<(() => void) | null>(null);
+
+  const viewport = useCanvasViewport({
+    playing: (playing || autoSpin) && !reduceMotion,
+    defaultWidth: 680,
+    defaultHeight: 420,
+  });
+
+  useEffect(() => {
+    return () => {
+      cleanupGlRef.current?.();
+      cleanupGlRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     setMode(initialMode);
@@ -301,34 +318,44 @@ export const PhysicsEMField3DEngine: React.FC<LabEngineProps> = ({
 
     const arrows: FieldArrow[] = [];
     let trajectory: Array<[number, number, number]> = [];
-    let cyclotronR = (mass * Math.abs(vx0)) / (Math.abs(safeQ * safeBz));
-    let cyclotronW = (Math.abs(safeQ) * Math.abs(safeBz)) / mass;
-    const bCenterUt = wasm?.b_center_ut ?? (0.2 * Math.PI * currentA) / loopR;
+    let cyclotronR = safeDiv(mass * Math.abs(vx0), Math.abs(safeQ * safeBz), 0);
+    let cyclotronW = safeDiv(Math.abs(safeQ) * Math.abs(safeBz), mass, 0);
+    const bCenterUt = sanitizeFinite(wasm?.b_center_ut ?? safeDiv(0.2 * Math.PI * currentA, loopR, 0), 0);
 
     if (mode === 'lorentz_3d') {
       if (wasm?.trajectory && wasm.trajectory.length > 5) {
         // Normalize trajectory cleanly into viewport
-        const raw = wasm.trajectory.map((pt) => [pt.x, pt.z, pt.y] as [number, number, number]);
+        const raw = wasm.trajectory.map((pt) => [
+          sanitizeFinite(pt.x, 0),
+          sanitizeFinite(pt.z, 0),
+          sanitizeFinite(pt.y, 0),
+        ] as [number, number, number]);
         const maxC = Math.max(2.5, ...raw.flatMap((pt) => [Math.abs(pt[0]), Math.abs(pt[1]), Math.abs(pt[2])]));
-        const sc = 2.6 / maxC;
-        trajectory = raw.map((pt) => [pt[0] * sc, (pt[1] - raw[raw.length - 1][1] * 0.5) * sc, pt[2] * sc]);
-        cyclotronR = wasm.cyclotron_radius ?? cyclotronR;
-        cyclotronW = wasm.cyclotron_omega ?? cyclotronW;
+        const sc = safeDiv(2.6, maxC, 1);
+        const midY = raw[raw.length - 1][1] * 0.5;
+        trajectory = raw.map((pt) => [pt[0] * sc, (pt[1] - midY) * sc, pt[2] * sc]);
+        cyclotronR = sanitizeFinite(wasm.cyclotron_radius ?? cyclotronR, cyclotronR);
+        cyclotronW = sanitizeFinite(wasm.cyclotron_omega ?? cyclotronW, cyclotronW);
       } else {
-        // Exact TS RK4 Lorentz helix
+        // Genuine 4th-order RK4 Lorentz helix (preserves cyclotron radius & kinetic energy)
         let s = [0, 0, 0, vx0, 0, vz0];
-        const qm = safeQ / mass;
+        const qm = safeDiv(safeQ, mass, 1);
         const dt = 0.032;
+        const lorentzDeriv = (st: readonly number[]): readonly number[] => [
+          st[3],
+          st[4],
+          st[5],
+          qm * (st[4] * safeBz),
+          qm * (ey - st[3] * safeBz),
+          0,
+        ];
         const raw: Array<[number, number, number]> = [];
         for (let i = 0; i < 220; i++) {
           raw.push([s[0], s[2], s[1]]);
-          const ax = qm * (s[4] * safeBz);
-          const ay = qm * (ey - s[3] * safeBz);
-          const az = 0;
-          s = [s[0] + s[3] * dt, s[1] + s[4] * dt, s[2] + s[5] * dt, s[3] + ax * dt, s[4] + ay * dt, s[5] + az * dt];
+          s = rk4Step(s, dt, lorentzDeriv);
         }
         const maxC = Math.max(2.5, ...raw.flatMap((pt) => [Math.abs(pt[0]), Math.abs(pt[1]), Math.abs(pt[2])]));
-        const sc = 2.6 / maxC;
+        const sc = safeDiv(2.6, maxC, 1);
         const midY = raw[raw.length - 1][1] * 0.5;
         trajectory = raw.map((pt) => [pt[0] * sc, (pt[1] - midY) * sc, pt[2] * sc]);
       }
@@ -340,7 +367,7 @@ export const PhysicsEMField3DEngine: React.FC<LabEngineProps> = ({
           for (const y of [-1.4, 0.2, 1.8]) {
             arrows.push({
               pos: [x, y, z],
-              dir: [0, Math.sign(safeBz), 0],
+              dir: [0, Math.sign(safeBz) || 1, 0],
               mag: Math.abs(safeBz),
             });
           }
@@ -349,11 +376,14 @@ export const PhysicsEMField3DEngine: React.FC<LabEngineProps> = ({
     } else if (mode === 'biot_savart') {
       if (wasm?.vectors && wasm.vectors.length > 0) {
         for (const v of wasm.vectors) {
-          const mag = v.mag_ut ?? Math.hypot(v.bx ?? 0, v.by ?? 0, v.bz ?? 0);
+          const bx = sanitizeFinite(v.bx ?? 0, 0);
+          const by = sanitizeFinite(v.by ?? 0, 0);
+          const bzVal = sanitizeFinite(v.bz ?? 0, 0);
+          const mag = sanitizeFinite(v.mag_ut ?? Math.hypot(bx, by, bzVal), 0);
           if (mag > 0.01) {
             arrows.push({
-              pos: [v.x, v.y, v.z],
-              dir: [v.bx ?? 0, v.by ?? 0, v.bz ?? 0],
+              pos: [sanitizeFinite(v.x, 0), sanitizeFinite(v.y, 0), sanitizeFinite(v.z, 0)],
+              dir: [bx, by, bzVal],
               mag,
             });
           }
@@ -368,13 +398,13 @@ export const PhysicsEMField3DEngine: React.FC<LabEngineProps> = ({
               let by = 0;
               let bzVal = 0;
               if (sourceKind === 'wire') {
-                bx = (-y / (r * r)) * currentA;
-                by = (x / (r * r)) * currentA;
+                bx = safeDiv(-y, r * r, 0) * currentA;
+                by = safeDiv(x, r * r, 0) * currentA;
               } else {
                 const dist = Math.hypot(r - loopR, z) + 0.5;
-                bzVal = (currentA * loopR * loopR) / Math.pow(r * r + z * z + loopR * loopR, 1.5);
-                bx = (x * z * currentA) / (dist ** 3 * 3);
-                by = (y * z * currentA) / (dist ** 3 * 3);
+                bzVal = safeDiv(currentA * loopR * loopR, Math.pow(r * r + z * z + loopR * loopR, 1.5), 0);
+                bx = safeDiv(x * z * currentA, dist ** 3 * 3, 0);
+                by = safeDiv(y * z * currentA, dist ** 3 * 3, 0);
               }
               const mag = Math.hypot(bx, by, bzVal);
               if (mag > 0.02) arrows.push({ pos: [x, y, z], dir: [bx, by, bzVal], mag });
@@ -392,11 +422,11 @@ export const PhysicsEMField3DEngine: React.FC<LabEngineProps> = ({
           for (const z of zs) {
             const r1Sq = Math.max(0.35, (x + 1.4) ** 2 + y * y + z * z);
             const r2Sq = Math.max(0.35, (x - 1.4) ** 2 + y * y + z * z);
-            const r1 = Math.sqrt(r1Sq);
-            const r2 = Math.sqrt(r2Sq);
-            const ex = (safeQ * (x + 1.4)) / (r1Sq * r1) - (safeQ * (x - 1.4)) / (r2Sq * r2);
-            const eyVal = (safeQ * y) / (r1Sq * r1) - (safeQ * y) / (r2Sq * r2);
-            const ez = (safeQ * z) / (r1Sq * r1) - (safeQ * z) / (r2Sq * r2);
+            const r1 = safeSqrt(r1Sq);
+            const r2 = safeSqrt(r2Sq);
+            const ex = safeDiv(safeQ * (x + 1.4), r1Sq * r1, 0) - safeDiv(safeQ * (x - 1.4), r2Sq * r2, 0);
+            const eyVal = safeDiv(safeQ * y, r1Sq * r1, 0) - safeDiv(safeQ * y, r2Sq * r2, 0);
+            const ez = safeDiv(safeQ * z, r1Sq * r1, 0) - safeDiv(safeQ * z, r2Sq * r2, 0);
             const mag = Math.hypot(ex, eyVal, ez);
             if (mag > 0.05) arrows.push({ pos: [x, y, z], dir: [ex, eyVal, ez], mag });
           }
@@ -470,38 +500,87 @@ export const PhysicsEMField3DEngine: React.FC<LabEngineProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => setCamKey((k) => k + 1)}
+            onClick={() => {
+              setMode(initialMode);
+              setPlaying(!reduceMotion);
+              setAutoSpin(!reduceMotion);
+              setContextLost(false);
+              setCamKey((k) => k + 1);
+            }}
             className={`rounded-lg p-1.5 text-xs ${isDark ? 'bg-slate-800 hover:bg-slate-700' : 'bg-slate-100 hover:bg-slate-200'}`}
-            title="Đặt lại camera"
+            title="Đặt lại camera & trường 3D"
           >
             <RotateCcw className="h-3.5 w-3.5" />
           </button>
         </div>
       </div>
 
-      <div className="relative h-[360px] sm:h-[420px] w-full overflow-hidden rounded-xl border border-sky-500/20">
-        <Canvas key={camKey} dpr={[1, 2]} camera={{ position: [5.2, 3.8, 5.4], fov: 44 }}>
-          <color attach="background" args={[isDark ? '#070d19' : '#eef2ff']} />
-          <ambientLight intensity={0.75} />
-          <directionalLight position={[6, 8, 6]} intensity={1.1} />
-          <pointLight position={[-4, -4, 4]} intensity={0.6} color="#38bdf8" />
-          <gridHelper
-            args={[8, 10, isDark ? '#334155' : '#cbd5e1', isDark ? '#1e293b' : '#e2e8f0']}
-            position={[0, -2.5, 0]}
-          />
-          <EmScene3D
-            mode={mode}
-            arrows={em.arrows}
-            trajectory={em.trajectory}
-            sourceKind={sourceKind}
-            loopR={em.loopR}
-            chargeQ={em.safeQ}
-            bVec={[0, Math.sign(em.safeBz), 0]}
-            playing={playing && !reduceMotion}
-            autoSpin={autoSpin && !reduceMotion}
-          />
-          <OrbitControls makeDefault enableDamping dampingFactor={0.08} minDistance={2.8} maxDistance={14} />
-        </Canvas>
+      <div
+        ref={viewport.containerRef}
+        className="relative h-[360px] sm:h-[420px] w-full overflow-hidden rounded-xl border border-sky-500/20"
+      >
+        {contextLost ? (
+          <div className="flex h-full w-full flex-col items-center justify-center gap-2 bg-slate-950/90 p-4 text-center text-xs text-slate-300">
+            <p className="font-semibold">Ngữ cảnh đồ họa 3D tạm gián đoạn</p>
+            <button
+              type="button"
+              onClick={() => {
+                setContextLost(false);
+                setCamKey((k) => k + 1);
+              }}
+              className="rounded-lg bg-sky-600 px-3 py-1.5 font-semibold text-white hover:bg-sky-500"
+            >
+              Khôi phục khung hình 3D
+            </button>
+          </div>
+        ) : (
+          <Canvas
+            key={camKey}
+            frameloop={viewport.frameloop}
+            dpr={[1, viewport.dpr]}
+            camera={{ position: [5.2, 3.8, 5.4], fov: 44 }}
+            onCreated={({ gl, scene }) => {
+              cleanupGlRef.current?.();
+              const detachLoss = attachWebGLContextLossGuard(
+                gl.domElement,
+                () => setContextLost(true),
+                () => setContextLost(false)
+              );
+              cleanupGlRef.current = () => {
+                detachLoss();
+                scene.traverse((obj) => {
+                  const mesh = obj as THREE.Mesh;
+                  if (mesh.geometry) mesh.geometry.dispose();
+                  if (mesh.material) {
+                    const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+                    mats.forEach((m) => m.dispose());
+                  }
+                });
+              };
+            }}
+          >
+            <color attach="background" args={[isDark ? '#070d19' : '#eef2ff']} />
+            <ambientLight intensity={0.75} />
+            <directionalLight position={[6, 8, 6]} intensity={1.1} />
+            <pointLight position={[-4, -4, 4]} intensity={0.6} color="#38bdf8" />
+            <gridHelper
+              args={[8, 10, isDark ? '#334155' : '#cbd5e1', isDark ? '#1e293b' : '#e2e8f0']}
+              position={[0, -2.5, 0]}
+            />
+            <EmScene3D
+              mode={mode}
+              arrows={em.arrows}
+              trajectory={em.trajectory}
+              sourceKind={sourceKind}
+              loopR={em.loopR}
+              chargeQ={em.safeQ}
+              bVec={[0, Math.sign(em.safeBz) || 1, 0]}
+              playing={playing && viewport.isAnimating}
+              autoSpin={autoSpin && viewport.isAnimating}
+            />
+            <OrbitControls makeDefault enableDamping dampingFactor={0.08} minDistance={2.8} maxDistance={14} />
+          </Canvas>
+        )}
         <div className="pointer-events-none absolute bottom-2 left-2 rounded-lg bg-slate-900/80 px-2.5 py-1 text-[11px] text-slate-200 backdrop-blur">
           Kéo xoay trường 3D · Màu mũi tên biểu thị cường độ trường (Xanh → Vàng → Đỏ)
         </div>

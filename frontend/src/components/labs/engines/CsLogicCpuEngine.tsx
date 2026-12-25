@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { Cpu, Pause, Play, RotateCcw, StepForward, ToggleLeft } from 'lucide-react';
 import type { LabEngineProps } from '@/labs-catalog/types';
 import { simComputeSync } from '@/labs-catalog/wasmBridge';
+import { useTheme } from '@/contexts/ThemeContext';
 
 type LogicCpuMode = 'gates' | 'cpu_pipeline';
 type CircuitPresetId = 'full_adder' | 'half_adder' | 'mux_2to1';
@@ -115,6 +116,15 @@ function evalCircuitFallback(preset: CircuitPreset, values: Record<string, boole
   return { signals, truth_table };
 }
 
+const DEFAULT_INPUT_BITS: Record<string, boolean> = {
+  A: true,
+  B: false,
+  Cin: true,
+  D0: true,
+  D1: false,
+  S: false,
+};
+
 export const CsLogicCpuEngine: React.FC<LabEngineProps> = ({
   item,
   params,
@@ -123,6 +133,9 @@ export const CsLogicCpuEngine: React.FC<LabEngineProps> = ({
   isDark,
   onEngineEvent,
 }) => {
+  const { effectiveReducedMotion } = useTheme();
+  const effectiveReduce = reduceMotion || effectiveReducedMotion;
+
   const initial = useMemo<{ mode: LogicCpuMode; preset: CircuitPresetId }>(() => {
     const s = `${item.scene} ${item.title}`.toLowerCase();
     if (s.includes('cpu') || s.includes('pipeline') || s.includes('von_neumann') || s.includes('fetch') || s.includes('vi xử lý')) {
@@ -135,14 +148,7 @@ export const CsLogicCpuEngine: React.FC<LabEngineProps> = ({
 
   const [mode, setMode] = useState<LogicCpuMode>(initial.mode);
   const [presetId, setPresetId] = useState<CircuitPresetId>(initial.preset);
-  const [inputBits, setInputBits] = useState<Record<string, boolean>>({
-    A: true,
-    B: false,
-    Cin: true,
-    D0: true,
-    D1: false,
-    S: false,
-  });
+  const [inputBits, setInputBits] = useState<Record<string, boolean>>({ ...DEFAULT_INPUT_BITS });
 
   // CPU Pipeline state
   const [cycle, setCycle] = useState(1);
@@ -191,12 +197,29 @@ export const CsLogicCpuEngine: React.FC<LabEngineProps> = ({
   };
 
   useEffect(() => {
-    if (mode !== 'cpu_pipeline' || !cpuPlaying || reduceMotion) return;
+    if (effectiveReduce && cpuPlaying) {
+      setCpuPlaying(false);
+    }
+  }, [effectiveReduce, cpuPlaying]);
+
+  useEffect(() => {
+    if (mode !== 'cpu_pipeline' || !cpuPlaying || effectiveReduce) return;
     const id = window.setInterval(() => {
       setCycle((c) => (c >= 9 ? 1 : c + 1));
     }, 950);
     return () => window.clearInterval(id);
-  }, [mode, cpuPlaying, reduceMotion]);
+  }, [mode, cpuPlaying, effectiveReduce]);
+
+  const handleLocalReset = () => {
+    setMode(initial.mode);
+    setPresetId(initial.preset);
+    setInputBits({ ...DEFAULT_INPUT_BITS });
+    setCpuPlaying(false);
+    setCycle(1);
+    for (const p of item.preset_params) {
+      setParam(p.key, p.default);
+    }
+  };
 
   // Input anchor coordinates on SVG
   const nodeCoords = useMemo(() => {
@@ -252,28 +275,41 @@ export const CsLogicCpuEngine: React.FC<LabEngineProps> = ({
         </div>
 
         {mode === 'gates' ? (
-          <select
-            value={presetId}
-            onChange={(e) => setPresetId(e.target.value as CircuitPresetId)}
-            className={`px-2 py-1 rounded-lg border text-[11px] ${
-              isDark ? 'bg-slate-800 border-slate-700' : 'bg-white border-slate-300'
-            }`}
-          >
-            {Object.values(CIRCUITS).map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.label}
-              </option>
-            ))}
-          </select>
+          <div className="flex items-center gap-1.5">
+            <select
+              value={presetId}
+              onChange={(e) => setPresetId(e.target.value as CircuitPresetId)}
+              className={`px-2 py-1 rounded-lg border text-[11px] ${
+                isDark ? 'bg-slate-800 border-slate-700' : 'bg-white border-slate-300'
+              }`}
+            >
+              {Object.values(CIRCUITS).map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.label}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              onClick={handleLocalReset}
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border ${
+                isDark ? 'border-slate-700 hover:bg-slate-800' : 'border-slate-300 hover:bg-slate-100'
+              }`}
+              title="Đặt lại mạch cổng logic"
+            >
+              <RotateCcw className="w-3.5 h-3.5" /> Đặt lại
+            </button>
+          </div>
         ) : (
           <div className="flex items-center gap-1.5">
             <button
               type="button"
+              disabled={effectiveReduce}
               onClick={() => setCpuPlaying((p) => !p)}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-cyan-500 text-slate-950 font-semibold"
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-cyan-500 text-slate-950 font-semibold disabled:opacity-40"
             >
-              {cpuPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-              {cpuPlaying ? 'Dừng xung' : 'Chạy Clock'}
+              {cpuPlaying && !effectiveReduce ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+              {cpuPlaying && !effectiveReduce ? 'Dừng xung' : 'Chạy Clock'}
             </button>
             <button
               type="button"
@@ -286,15 +322,13 @@ export const CsLogicCpuEngine: React.FC<LabEngineProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => {
-                setCpuPlaying(false);
-                setCycle(1);
-              }}
-              className={`p-1.5 rounded-lg border ${
+              onClick={handleLocalReset}
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border ${
                 isDark ? 'border-slate-700 hover:bg-slate-800' : 'border-slate-300 hover:bg-slate-100'
               }`}
+              title="Đặt lại CPU Pipeline"
             >
-              <RotateCcw className="w-3.5 h-3.5" />
+              <RotateCcw className="w-3.5 h-3.5" /> Đặt lại
             </button>
           </div>
         )}

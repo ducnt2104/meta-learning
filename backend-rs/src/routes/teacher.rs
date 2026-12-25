@@ -5,7 +5,7 @@ use crate::auth::{
 };
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    default_medium, now_iso, ClassAssignment, ClassPost, ClassSubmission, Classroom, Exam,
+    default_medium, now_iso, ClassAssignment, ClassPost, ClassSubmission, Classroom,
     QuestionBankItem, Role, Submission, User, UserPublic,
 };
 use crate::routes::admin::{BulkUserError, BulkUsersResponse};
@@ -29,6 +29,12 @@ pub struct CreateClassRequest {
     #[serde(default)]
     pub description: String,
     #[serde(default)]
+    pub school_year: Option<String>,
+    #[serde(default)]
+    pub is_public: bool,
+    #[serde(default)]
+    pub join_mode: Option<crate::models::ClassJoinMode>,
+    #[serde(default)]
     pub custom_slug: Option<String>,
     #[serde(default)]
     pub join_code: Option<String>,
@@ -46,6 +52,9 @@ pub struct UpdateClassRequest {
     pub subject: Option<String>,
     pub grade: Option<String>,
     pub description: Option<String>,
+    pub school_year: Option<String>,
+    pub is_public: Option<bool>,
+    pub join_mode: Option<crate::models::ClassJoinMode>,
     pub custom_slug: Option<String>,
     pub join_code: Option<String>,
     pub cover_image: Option<String>,
@@ -78,9 +87,15 @@ pub async fn list_classes(
     let db = state.db.get().await?;
     let col = db.collection::<Classroom>("classes");
     let filter = match auth.user.role {
-        Role::Admin => doc! {},
-        Role::Teacher => doc! { "$or": [{ "teacher_id": &auth.user.id }, { "co_teacher_ids": &auth.user.id }] },
-        Role::Student => doc! { "student_ids": &auth.user.id },
+        Role::Admin => doc! { "is_disbanded": { "$ne": true } },
+        Role::Teacher => doc! {
+            "is_disbanded": { "$ne": true },
+            "$or": [{ "teacher_id": &auth.user.id }, { "co_teacher_ids": &auth.user.id }]
+        },
+        Role::Student => doc! {
+            "is_disbanded": { "$ne": true },
+            "student_ids": &auth.user.id
+        },
     };
     let list = col
         .find(filter)
@@ -152,15 +167,19 @@ pub async fn create_class(
         theme_color: req.theme_color.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
         show_leaderboard: req.show_leaderboard.unwrap_or(true),
         student_ids: vec![],
-        school_year: String::new(),
-        join_mode: crate::models::ClassJoinMode::AutoJoin,
+        school_year: req.school_year.unwrap_or_default().trim().to_string(),
+        join_mode: req.join_mode.unwrap_or(crate::models::ClassJoinMode::AutoJoin),
         co_teacher_ids: vec![],
         pending_student_ids: vec![],
         banned_student_ids: vec![],
+        is_public: req.is_public,
+        is_disbanded: false,
+        disbanded_at: None,
         created_at: now.clone(),
         updated_at: now,
     };
     col.insert_one(&classroom).await?;
+    state.cache.invalidate_public_classes().await;
     Ok(Json(classroom))
 }
 
@@ -241,6 +260,12 @@ pub async fn update_class(
     if !can_manage_class(&existing, &auth.user) {
         return Err(AppError::forbidden("FORBIDDEN", "Bạn không sở hữu lớp học này."));
     }
+    if existing.is_disbanded {
+        return Err(AppError::gone(
+            "CLASS_DISBANDED",
+            "Lớp học này đã giải tán.",
+        ));
+    }
 
     let mut set_doc = doc! { "updated_at": now_iso() };
     if let Some(name) = req.name {
@@ -257,6 +282,17 @@ pub async fn update_class(
     }
     if let Some(description) = req.description {
         set_doc.insert("description", description.trim());
+    }
+    if let Some(sy) = req.school_year {
+        set_doc.insert("school_year", sy.trim());
+    }
+    if let Some(is_pub) = req.is_public {
+        set_doc.insert("is_public", is_pub);
+    }
+    if let Some(jm) = req.join_mode {
+        if let Ok(b) = mongodb::bson::to_bson(&jm) {
+            set_doc.insert("join_mode", b);
+        }
     }
     if let Some(cover) = req.cover_image {
         let trimmed = cover.trim();
@@ -341,6 +377,7 @@ pub async fn delete_class(
         .collection::<ClassSubmission>("class_submissions")
         .delete_many(doc! { "class_id": &id })
         .await;
+    state.cache.invalidate_public_classes().await;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
@@ -369,6 +406,13 @@ pub async fn join_class(
         .await?
         .ok_or_else(|| AppError::not_found("Không tìm thấy lớp học với mã này."))?;
 
+    if existing.is_disbanded {
+        return Err(AppError::gone(
+            "CLASS_DISBANDED",
+            "Lớp học này đã giải tán và không còn nhận thành viên mới.",
+        ));
+    }
+
     if existing.banned_student_ids.iter().any(|id| id == &auth.user.id) {
         return Err(AppError::forbidden(
             "CLASS_BANNED",
@@ -376,18 +420,77 @@ pub async fn join_class(
         ));
     }
 
+    if existing.join_mode == crate::models::ClassJoinMode::InviteOnly
+        && !existing.student_ids.iter().any(|id| id == &auth.user.id)
+        && existing.teacher_id != auth.user.id
+        && !existing.co_teacher_ids.iter().any(|id| id == &auth.user.id)
+    {
+        return Err(AppError::forbidden(
+            "INVITE_ONLY",
+            "Lớp học này chỉ nhận học sinh theo lời mời trực tiếp từ giáo viên.",
+        ));
+    }
+
     if existing.join_mode == crate::models::ClassJoinMode::ApprovalRequired
         && !existing.student_ids.iter().any(|id| id == &auth.user.id)
         && existing.teacher_id != auth.user.id
+        && !existing.co_teacher_ids.iter().any(|id| id == &auth.user.id)
     {
+        let now = now_iso();
+        let now_ms = chrono::Utc::now().timestamp_millis();
         col.update_one(
             doc! { "id": &existing.id },
             doc! {
                 "$addToSet": { "pending_student_ids": &auth.user.id },
-                "$set": { "updated_at": now_iso() }
+                "$set": { "updated_at": &now }
             },
         )
         .await?;
+
+        // Sync PENDING_APPROVAL into unified membership_requests collection if not already open
+        let req_col = db.collection::<crate::models_v3::MembershipRequestDoc>("membership_requests");
+        let existing_req = req_col
+            .find_one(doc! {
+                "target_kind": "CLASS",
+                "target_id": &existing.id,
+                "user_id": &auth.user.id,
+                "status": "PENDING_APPROVAL",
+                "expires_at_ms": { "$gt": now_ms },
+            })
+            .await?;
+        if existing_req.is_none() {
+            let mreq = crate::models_v3::MembershipRequestDoc {
+                id: Uuid::new_v4().to_string(),
+                target_kind: "CLASS".to_string(),
+                target_id: existing.id.clone(),
+                target_name: existing.name.clone(),
+                inviter_id: auth.user.id.clone(),
+                inviter_name: auth.user.full_name.clone(),
+                user_id: auth.user.id.clone(),
+                user_name: auth.user.full_name.clone(),
+                direction: "REQUEST".to_string(),
+                status: "PENDING_APPROVAL".to_string(),
+                message: None,
+                decided_by: None,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+                expires_at_ms: now_ms + crate::routes::community::REQUEST_TTL_MS,
+            };
+            let _ = req_col.insert_one(&mreq).await;
+            let mut mgrs = vec![existing.teacher_id.clone()];
+            mgrs.extend(existing.co_teacher_ids.clone());
+            state.realtime.push_users(
+                &mgrs,
+                crate::realtime::RealtimeEvent::new(
+                    "community:request_created",
+                    None,
+                    serde_json::json!({ "request": mreq }),
+                ),
+            );
+        }
+
         crate::routes::classroom::push_notifications(
             &db,
             std::slice::from_ref(&existing.teacher_id),
@@ -412,6 +515,7 @@ pub async fn join_class(
         },
     )
     .await?;
+    state.cache.invalidate_public_classes().await;
 
     let updated = col
         .find_one(doc! { "id": &existing.id })
@@ -435,6 +539,12 @@ pub async fn remove_student(
     if !can_manage_class(&existing, &auth.user) {
         return Err(AppError::forbidden("FORBIDDEN", "Bạn không sở hữu lớp học này."));
     }
+    if existing.is_disbanded {
+        return Err(AppError::gone(
+            "CLASS_DISBANDED",
+            "Lớp học này đã giải tán.",
+        ));
+    }
     col.update_one(
         doc! { "id": &class_id },
         doc! {
@@ -443,6 +553,7 @@ pub async fn remove_student(
         },
     )
     .await?;
+    state.cache.invalidate_public_classes().await;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
@@ -488,6 +599,7 @@ pub async fn reset_student_password(
             doc! { "$set": { "password_hash": hash_password(&req.new_password)?, "updated_at": now_iso() } },
         )
         .await?;
+    state.cache.invalidate_user(&student_id).await;
 
     Ok(Json(serde_json::json!({ "ok": true, "message": "Đã đặt lại mật khẩu học sinh." })))
 }
@@ -838,18 +950,19 @@ pub async fn get_teacher_stats(
     };
 
     let exam_filter = if auth.user.role == Role::Admin {
-        doc! {}
+        doc! { "deleted_at": null }
     } else {
-        doc! { "creator_id": &auth.user.id }
+        doc! { "creator_id": &auth.user.id, "deleted_at": null }
     };
     let exam_ids: Vec<String> = db
-        .collection::<Exam>("exams")
-        .find(exam_filter.clone())
+        .collection::<mongodb::bson::Document>("exams")
+        .find(exam_filter)
+        .projection(doc! { "id": 1, "_id": 0 })
         .await?
-        .try_collect::<Vec<Exam>>()
+        .try_collect::<Vec<mongodb::bson::Document>>()
         .await?
         .into_iter()
-        .map(|e| e.id)
+        .filter_map(|d| d.get_str("id").ok().map(str::to_string))
         .collect();
     let total_exams = exam_ids.len() as u64;
 
@@ -983,6 +1096,12 @@ pub async fn create_class_student(
             "Bạn chỉ có thể tạo học sinh cho lớp học do mình quản lý.",
         ));
     }
+    if classroom.is_disbanded {
+        return Err(AppError::gone(
+            "CLASS_DISBANDED",
+            "Lớp học này đã giải tán.",
+        ));
+    }
 
     let username = normalize_username(&req.username);
     if username.len() < 3 || username.len() > 40 {
@@ -1047,6 +1166,7 @@ pub async fn create_class_student(
             },
         )
         .await?;
+    state.cache.invalidate_public_classes().await;
 
     Ok(Json(UserPublic::from(student)))
 }
@@ -1073,6 +1193,12 @@ pub async fn bulk_create_class_students(
         return Err(AppError::forbidden(
             "FORBIDDEN",
             "Bạn chỉ có thể nhập học sinh vào lớp học do mình quản lý.",
+        ));
+    }
+    if classroom.is_disbanded {
+        return Err(AppError::gone(
+            "CLASS_DISBANDED",
+            "Lớp học này đã giải tán.",
         ));
     }
 
@@ -1180,6 +1306,7 @@ pub async fn bulk_create_class_students(
                 },
             )
             .await?;
+        state.cache.invalidate_public_classes().await;
     }
 
     Ok(Json(BulkUsersResponse {
@@ -1246,6 +1373,7 @@ pub async fn update_my_student(
     users
         .update_one(doc! { "id": &student_id }, doc! { "$set": set_doc })
         .await?;
+    state.cache.invalidate_user(&student_id).await;
     let updated = users
         .find_one(doc! { "id": &student_id })
         .await?
@@ -1289,5 +1417,6 @@ pub async fn reset_my_student_password(
             doc! { "$set": { "password_hash": hash_password(&req.new_password)?, "updated_at": now_iso() } },
         )
         .await?;
+    state.cache.invalidate_user(&student_id).await;
     Ok(Json(serde_json::json!({ "ok": true, "message": "Đã đặt lại mật khẩu học sinh." })))
 }

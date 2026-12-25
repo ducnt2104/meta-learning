@@ -8,7 +8,7 @@ import React, {
   useState,
 } from 'react';
 import { useAuth } from '@/contexts/AuthContext';
-import { api, getAuthToken, getInbox } from '@/lib/api';
+import { api, getAuthToken, getCommunityRequests, getInbox } from '@/lib/api';
 import { realtimeWs, type RealtimeConnectionStatus } from '@/lib/ws';
 
 export interface NotificationItem {
@@ -26,10 +26,12 @@ interface NotificationContextValue {
   unreadCount: number;
   unreadMailCount: number;
   unclaimedMailCount: number;
+  pendingCommunityRequestCount: number;
   wsStatus: RealtimeConnectionStatus;
   loading: boolean;
   refresh: (options?: { force?: boolean }) => Promise<void>;
   refreshInboxBadges: () => Promise<void>;
+  refreshCommunityBadges: () => Promise<void>;
   markRead: (id: string) => Promise<void>;
   markAllRead: () => Promise<void>;
   pushNotification: (item: NotificationItem) => void;
@@ -46,6 +48,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
   const [unreadCount, setUnreadCount] = useState(0);
   const [unreadMailCount, setUnreadMailCount] = useState(0);
   const [unclaimedMailCount, setUnclaimedMailCount] = useState(0);
+  const [pendingCommunityRequestCount, setPendingCommunityRequestCount] = useState(0);
   const [wsStatus, setWsStatus] = useState<RealtimeConnectionStatus>(() => realtimeWs.getStatus());
   const [loading, setLoading] = useState(false);
 
@@ -62,6 +65,18 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
       }
     } catch {
       // Quietly keep previous state when offline or endpoint absent
+    }
+  }, [isAuthenticated]);
+
+  const refreshCommunityBadges = useCallback(async () => {
+    if (!isAuthenticated) return;
+    try {
+      const res = await getCommunityRequests({ scope: 'all', page: 1, limit: 1 });
+      setPendingCommunityRequestCount(
+        typeof res.pending_count === 'number' ? res.pending_count : 0
+      );
+    } catch {
+      // Quietly keep previous state when offline
     }
   }, [isAuthenticated]);
 
@@ -128,6 +143,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
       setUnreadCount(0);
       setUnreadMailCount(0);
       setUnclaimedMailCount(0);
+      setPendingCommunityRequestCount(0);
       lastFetchedMsRef.current = 0;
       return () => {
         unsubStatus();
@@ -140,6 +156,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
     // Exactly 1 initial deduplicated fetch on login
     void refresh({ force: true });
     void refreshInboxBadges();
+    void refreshCommunityBadges();
 
     const unsubNotif = realtimeWs.on<NotificationItem>('notification:new', (payload) => {
       if (payload && payload.id) {
@@ -173,6 +190,20 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
       }
     });
 
+    const unsubReqCreated = realtimeWs.on<Record<string, unknown>>(
+      'community:request_created',
+      () => {
+        void refreshCommunityBadges();
+      }
+    );
+
+    const unsubReqUpdated = realtimeWs.on<Record<string, unknown>>(
+      'community:request_updated',
+      () => {
+        void refreshCommunityBadges();
+      }
+    );
+
     // Fallback slow poll ONLY if WS has stayed disconnected for >60s
     const fallbackTimer = window.setInterval(() => {
       if (
@@ -182,6 +213,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
       ) {
         void refresh();
         void refreshInboxBadges();
+        void refreshCommunityBadges();
       }
     }, DISCONNECTED_FALLBACK_POLL_MS);
 
@@ -196,10 +228,19 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
       unsubStatus();
       unsubNotif();
       unsubMail();
+      unsubReqCreated();
+      unsubReqUpdated();
       window.clearInterval(fallbackTimer);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [isAuthenticated, user?.id, refresh, refreshInboxBadges, pushNotification]);
+  }, [
+    isAuthenticated,
+    user?.id,
+    refresh,
+    refreshInboxBadges,
+    refreshCommunityBadges,
+    pushNotification,
+  ]);
 
   const markRead = useCallback(async (id: string) => {
     let decremented = false;
@@ -238,10 +279,12 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
       unreadCount,
       unreadMailCount,
       unclaimedMailCount,
+      pendingCommunityRequestCount,
       wsStatus,
       loading,
       refresh,
       refreshInboxBadges,
+      refreshCommunityBadges,
       markRead,
       markAllRead,
       pushNotification,
@@ -251,10 +294,12 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
       unreadCount,
       unreadMailCount,
       unclaimedMailCount,
+      pendingCommunityRequestCount,
       wsStatus,
       loading,
       refresh,
       refreshInboxBadges,
+      refreshCommunityBadges,
       markRead,
       markAllRead,
       pushNotification,

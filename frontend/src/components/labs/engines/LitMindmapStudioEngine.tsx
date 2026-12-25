@@ -1,10 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { BookOpen, Feather, Network, Sparkles, TrendingUp } from 'lucide-react';
+import { BookOpen, Download, Feather, Network, RotateCcw, Sparkles, TrendingUp } from 'lucide-react';
 import type { LabCatalogItem, LabEngineProps } from '@/labs-catalog/types';
 
 type LitMode = 'narrative_arc' | 'character_web' | 'poem_rhythm' | 'rhetoric_analyzer';
 
-interface ArcNode {
+export interface ArcNode {
   id: string;
   stage: string;
   title: string;
@@ -13,7 +13,7 @@ interface ArcNode {
   quote: string;
 }
 
-interface CharNode {
+export interface CharNode {
   id: string;
   name: string;
   role: string;
@@ -23,27 +23,90 @@ interface CharNode {
   color: string;
 }
 
-interface CharEdge {
+export interface CharEdge {
   from: string;
   to: string;
   relation: string;
 }
 
-interface PoemLine {
+export interface PoemLine {
   words: Array<{ text: string; tone: 'B' | 'T'; rhyme?: boolean; caesuraAfter?: boolean }>;
 }
 
-interface RhetoricSpan {
+export interface RhetoricSpan {
   id: string;
   phrase: string;
   device: string;
   effect: string;
 }
 
-function buildLitProfile(item: LabCatalogItem) {
-  const s = `${item.id} ${item.title}`.toLowerCase();
+export interface LitProfile {
+  arcNodes: ArcNode[];
+  charNodes: CharNode[];
+  charEdges: CharEdge[];
+  poemLines: PoemLine[];
+  rhetorics: RhetoricSpan[];
+}
 
-  const arcNodes: ArcNode[] = s.includes('chí phèo')
+/** Classifies a Vietnamese syllable into Bằng ('B') or Trắc ('T') tone. */
+function classifyViTone(rawWord: string): 'B' | 'T' {
+  const clean = rawWord.replace(/^[^\p{L}]+|[^\p{L}]+$/gu, '').toLowerCase();
+  if (!clean) return 'B';
+  // Check NFD combining diacritics: acute (\u0301), hook above (\u0309), tilde (\u0303), dot below (\u0323) => Trắc
+  const nfd = clean.normalize('NFD');
+  if (/[\u0301\u0309\u0303\u0323]/.test(nfd)) return 'T';
+  // Closed stop codas (c, ch, p, t) are always Trắc in Vietnamese prosody
+  if (/(ch|[cpt])$/.test(clean)) return 'T';
+  return 'B';
+}
+
+function buildPoemLineFromText(line: string, caesuraPositions: number[] = []): PoemLine {
+  const tokens = line
+    .trim()
+    .split(/\s+/)
+    .filter((w) => w.length > 0);
+  return {
+    words: tokens.map((text, idx) => ({
+      text,
+      tone: classifyViTone(text),
+      rhyme: idx === tokens.length - 1,
+      caesuraAfter: caesuraPositions.includes(idx),
+    })),
+  };
+}
+
+function isTayTienWork(item: LabCatalogItem): boolean {
+  const haystack = `${item.id} ${item.title}`.toLowerCase();
+  return (
+    haystack.includes('tây tiến') ||
+    haystack.includes('tay-tien') ||
+    haystack.includes('tay tien') ||
+    haystack.includes('quang dũng')
+  );
+}
+
+function extractShortWorkTitle(title: string): string {
+  const split = title.split(/[—–-]/)[0]?.trim();
+  return split && split.length >= 3 ? split : title.trim();
+}
+
+export function buildLitProfile(item: LabCatalogItem): LitProfile {
+  const s = `${item.id} ${item.title}`.toLowerCase();
+  const shortTitle = extractShortWorkTitle(item.title);
+  const tayTien = isTayTienWork(item);
+  const isTruyenKieu = s.includes('truyện kiều') || s.includes('truyen-kieu') || s.includes('nguyễn du');
+  const isChiPheo = s.includes('chí phèo') || s.includes('chi-pheo');
+  const isVoNhat = s.includes('vợ nhặt') || s.includes('vo-nhat');
+
+  // Check if item defines a select param with narrative stage options
+  const stageSelectParam = item.preset_params.find(
+    (p) => p.kind === 'select' && Array.isArray(p.options) && p.options.length >= 3,
+  );
+
+  const stageNames = ['Trình bày', 'Thắt nút', 'Phát triển', 'Cao trào', 'Mở nút'];
+  const defaultTensions = [26, 56, 76, 94, 48];
+
+  const arcNodes: ArcNode[] = isChiPheo
     ? [
         { id: '1', stage: 'Trình bày', title: 'Tiếng chửi & Xuất thân lương thiện', tension: 25, detail: 'Chí Phèo xuất hiện với tiếng chửi cả làng Vũ Đại; hồi ức về anh canh điền hiền lành bị Bá Kiến đẩy vào tù.', quote: '“Hắn vừa đi vừa chửi…”' },
         { id: '2', stage: 'Thắt nút', title: 'Tha hóa thành “con quỷ dữ”', tension: 55, detail: 'Ra tù, Chí Phèo rạch mặt ăn vạ, trở thành tay sai đâm thuê chém mướn cho Bá Kiến.', quote: '“Cả làng Vũ Đại không ai dây vào hắn.”' },
@@ -51,7 +114,7 @@ function buildLitProfile(item: LabCatalogItem) {
         { id: '4', stage: 'Cao trào', title: 'Bị từ chối & Đâm chết Bá Kiến', tension: 96, detail: 'Bà cô Thị Nở ngăn cản; Chí nhận ra kẻ cướp đi nhân hình nhân tính mình chính là Bá Kiến và tự sát.', quote: '“Ai cho tao lương thiện?”' },
         { id: '5', stage: 'Mở nút', title: 'Cái lò gạch cũ', tension: 42, detail: 'Thị Nở nhìn xuống bụng thoáng nghĩ đến cái lò gạch cũ — vòng luẩn quẩn bi kịch chưa có lối thoát.', quote: '“Đột nhiên thị thấy thoáng hiện ra một cái lò gạch cũ bỏ không…”' },
       ]
-    : s.includes('vợ nhặt')
+    : isVoNhat
       ? [
           { id: '1', stage: 'Trình bày', title: 'Bối cảnh nạn đói 1945', tension: 32, detail: 'Xóm ngụ cư xác xơ, cái chết bủa vây; Tràng làm nghề đẩy xe bò thuê nghèo khó.', quote: '“Người chết như ngả rạ.”' },
           { id: '2', stage: 'Thắt nút', title: '“Nhặt” vợ qua bốn bát bánh đúc', tension: 60, detail: 'Chỉ bằng vài câu hò đùa và bốn bát bánh đúc, người đàn bà theo không Tràng về làm vợ.', quote: '“Này nói đùa chứ có về với tớ thì ra khuân hàng lên xe rồi cùng về.”' },
@@ -59,15 +122,34 @@ function buildLitProfile(item: LabCatalogItem) {
           { id: '4', stage: 'Cao trào', title: 'Bữa cơm ngày đói & Nồi chè khoán', tension: 88, detail: 'Bữa cơm đón dâu chỉ có rau chuối, muối và nồi cháo cám đắng chát nhưng thấm đẫm tình người.', quote: '“Miệng bà lão nghẹn bứ, nước mắt rỉ ra…”' },
           { id: '5', stage: 'Mở nút', title: 'Đám người đói & Lá cờ đỏ', tension: 58, detail: 'Trong óc Tràng hiện lên hình ảnh người đi phá kho thóc Nhật và lá cờ đỏ bay phấp phới.', quote: '“Ánh sáng cách mạng mở ra niềm tin tương lai.”' },
         ]
-      : [
-          { id: '1', stage: 'Trình bày', title: 'Bối cảnh & Không gian nghệ thuật', tension: 24, detail: item.summary, quote: `Tác phẩm trọng tâm: ${item.title}` },
-          { id: '2', stage: 'Thắt nút', title: 'Mâu thuẫn & Tình huống trung tâm', tension: 56, detail: item.guided_experiment_steps[0]?.instruction ?? 'Thiết lập xung đột nghệ thuật thúc đẩy mạch cảm xúc và cốt truyện.', quote: 'Tình huống bộc lộ chiều sâu số phận và tính cách.' },
-          { id: '3', stage: 'Phát triển', title: 'Diễn biến tâm lí & Hình tượng', tension: 76, detail: item.guided_experiment_steps[1]?.instruction ?? 'Mở rộng hệ thống chi tiết nghệ thuật, bút pháp miêu tả và đối lập.', quote: 'Nghệ thuật khắc họa tinh tế chuyển biến nội tâm.' },
-          { id: '4', stage: 'Cao trào', title: 'Điểm bùng nổ tư tưởng – cảm xúc', tension: 95, detail: 'Khoảnh khắc hội tụ giá trị hiện thực và giá trị nhân đạo sâu sắc nhất của tác phẩm.', quote: 'Đỉnh cao bi kịch hoặc thăng hoa trữ tình.' },
-          { id: '5', stage: 'Mở nút', title: 'Dư âm & Thông điệp nhân văn', tension: 46, detail: item.guided_experiment_steps[2]?.instruction ?? 'Khép lại mạch truyện nhưng mở ra chiều sâu suy ngẫm cho người đọc.', quote: `Chương: ${item.chapter}` },
-        ];
+      : tayTien
+        ? [
+            { id: '1', stage: 'Khởi cảm', title: 'Nỗi nhớ chơi vơi về Sông Mã – Tây Bắc', tension: 35, detail: 'Tiếng gọi Sông Mã và Tây Tiến mở ra dòng hồi ức tha thiết về núi rừng hùng vĩ, khắc nghiệt.', quote: '“Sông Mã xa rồi Tây Tiến ơi!”' },
+            { id: '2', stage: 'Hành quân', title: 'Chặng đường gập ghềnh & đêm liên hoan', tension: 68, detail: 'Đối lập giữa dốc núi hiểm trở, thác dữ với đêm hội đuốc hoa và cảnh sông nước Châu Mộc thơ mộng.', quote: '“Dốc lên khúc khuỷu dốc thăm thẳm”' },
+            { id: '3', stage: 'Chân dung', title: 'Tượng đài người lính Tây Tiến oai hùng', tension: 92, detail: 'Ngoại hình tiều tụy vì sốt rét nhưng khí phách dữ oai hùm, tâm hồn hào hoa lãng mạn.', quote: '“Tây Tiến đoàn binh không mọc tóc”' },
+            { id: '4', stage: 'Bi tráng', title: 'Sự hi sinh cao cả & Sông Mã độc hành', tension: 96, detail: 'Cái chết được nâng tầm sử thi bằng bút pháp bi tráng: áo bào thay chiếu, sông Mã gầm khúc độc hành.', quote: '“Áo bào thay chiếu anh về đất”' },
+            { id: '5', stage: 'Lời thề', title: 'Hồn về Sầm Nứa chẳng về xuôi', tension: 58, detail: 'Khép lại bài thơ bằng lời thề gắn bó trọn đời với đồng đội và miền Tây Bắc.', quote: '“Tây Tiến người đi không hẹn ước”' },
+          ]
+        : stageSelectParam && stageSelectParam.options
+          ? stageSelectParam.options.slice(0, 5).map((opt, idx) => ({
+              id: String(idx + 1),
+              stage: stageNames[idx] ?? `Chặng ${idx + 1}`,
+              title: opt.label.replace(/^\d+\.\s*/, ''),
+              tension: defaultTensions[idx] ?? 60,
+              detail:
+                item.guided_experiment_steps[idx]?.instruction ??
+                `${shortTitle}: Phân tích trọng tâm chặng "${opt.label}" trong chương ${item.chapter}.`,
+              quote: `Chặng ${idx + 1} · ${shortTitle}`,
+            }))
+          : [
+              { id: '1', stage: 'Trình bày', title: `Bối cảnh: ${shortTitle}`, tension: 24, detail: item.summary, quote: `Tác phẩm trọng tâm: ${shortTitle}` },
+              { id: '2', stage: 'Thắt nút', title: 'Mâu thuẫn & Tình huống trung tâm', tension: 56, detail: item.guided_experiment_steps[0]?.instruction ?? `Thiết lập tình huống trung tâm của "${shortTitle}".`, quote: `Chương: ${item.chapter}` },
+              { id: '3', stage: 'Phát triển', title: 'Diễn biến tâm lí & Hình tượng', tension: 76, detail: item.guided_experiment_steps[1]?.instruction ?? `Triển khai hệ thống chi tiết nghệ thuật trong "${shortTitle}".`, quote: `Từ khóa: ${item.tags.slice(0, 3).join(' · ') || shortTitle}` },
+              { id: '4', stage: 'Cao trào', title: 'Điểm bùng nổ tư tưởng – cảm xúc', tension: 95, detail: item.guided_experiment_steps[2]?.instruction ?? `Khoảnh khắc hội tụ giá trị hiện thực và nhân đạo trong "${shortTitle}".`, quote: `Chủ đề cốt lõi: ${item.chapter}` },
+              { id: '5', stage: 'Mở nút', title: 'Dư âm & Thông điệp nhân văn', tension: 46, detail: item.interactive_micro_quiz[0]?.explanation ?? `Khép lại mạch nghệ thuật của "${shortTitle}" và mở rộng suy ngẫm.`, quote: `Ngữ văn lớp ${item.grade}` },
+            ];
 
-  const charNodes: CharNode[] = s.includes('truyện kiều')
+  const charNodes: CharNode[] = isTruyenKieu
     ? [
         { id: 'c1', name: 'Thúy Kiều', role: 'Nhân vật trung tâm', traits: 'Tài sắc vẹn toàn, giàu đức hi sinh, 15 năm lưu lạc nhưng giữ trọn tâm hồn nhân hậu.', x: 290, y: 120, color: '#a855f7' },
         { id: 'c2', name: 'Kim Trọng', role: 'Mối tình đầu lí tưởng', traits: 'Thư sinh tài hoa, thủy chung, biểu tượng tình yêu tự do trong sáng.', x: 115, y: 60, color: '#38bdf8' },
@@ -75,95 +157,195 @@ function buildLitProfile(item: LabCatalogItem) {
         { id: 'c4', name: 'Thế lực hắc ám', role: 'Mã Giám Sinh · Tú Bà · Sở Khanh', traits: 'Đại diện đồng tiền tàn nhẫn chà đạp nhân phẩm con người.', x: 130, y: 205, color: '#ef4444' },
         { id: 'c5', name: 'Hoạn Thư', role: 'Tương phản phức tạp', traits: 'Sắc sảo, ghen tuông thâm độc nhưng biết phục tài Kiều.', x: 465, y: 205, color: '#ec4899' },
       ]
-    : [
-        { id: 'c1', name: 'Nhân vật trung tâm', role: 'Hình tượng chủ đạo', traits: `Kết tinh tư tưởng nhân đạo và hiện thực trong "${item.title}".`, x: 290, y: 125, color: '#a855f7' },
-        { id: 'c2', name: 'Lực lượng đối lập', role: 'Mâu thuẫn xã hội', traits: 'Tạo nên áp lực, thử thách làm nổi bật vẻ đẹp và bi kịch của nhân vật chính.', x: 115, y: 70, color: '#ef4444' },
-        { id: 'c3', name: 'Người đồng cảm', role: 'Điểm tựa tinh thần', traits: 'Đánh thức khát vọng yêu thương, ánh sáng nhân tính giữa hoàn cảnh khắc nghiệt.', x: 470, y: 70, color: '#10b981' },
-        { id: 'c4', name: 'Không gian – Thời đại', role: 'Bối cảnh lịch sử', traits: `Bối cảnh chương "${item.chapter}" định hình số phận các nhân vật.`, x: 135, y: 205, color: '#38bdf8' },
-        { id: 'c5', name: 'Người kể / Tác giả', role: 'Điểm nhìn nghệ thuật', traits: 'Giọng điệu đồng cảm, triết lí và nâng niu vẻ đẹp con người.', x: 460, y: 205, color: '#f59e0b' },
-      ];
+    : tayTien
+      ? [
+          { id: 'c1', name: 'Người lính Tây Tiến', role: 'Hình tượng trung tâm', traits: 'Hào hoa, lãng mạn, ngang tàng và sẵn sàng hi sinh vì Tổ quốc.', x: 290, y: 120, color: '#a855f7' },
+          { id: 'c2', name: 'Núi rừng Tây Bắc', role: 'Không gian hùng vĩ', traits: 'Dốc thăm thẳm, thác gầm, cọp trêu người — thử thách ý chí chiến sĩ.', x: 115, y: 65, color: '#ef4444' },
+          { id: 'c3', name: 'Đêm hội & Châu Mộc', role: 'Vẻ đẹp thơ mộng', traits: 'Đuốc hoa, khèn điệu nàng e ấp, hoa đong đưa trên dòng nước lũ.', x: 470, y: 65, color: '#10b981' },
+          { id: 'c4', name: 'Sông Mã', role: 'Nhân chứng sử thi', traits: 'Mở đầu bằng tiếng gọi tha thiết và khép lại bằng khúc độc hành bi tráng.', x: 130, y: 205, color: '#38bdf8' },
+          { id: 'c5', name: 'Quang Dũng', role: 'Cái tôi trữ tình', traits: 'Bút pháp lãng mạn kết hợp bi tráng, giàu chất nhạc và chất họa.', x: 465, y: 205, color: '#f59e0b' },
+        ]
+      : [
+          { id: 'c1', name: shortTitle.slice(0, 22), role: 'Hình tượng chủ đạo', traits: `Kết tinh tư tưởng nghệ thuật và nhân văn trong "${item.title}".`, x: 290, y: 125, color: '#a855f7' },
+          { id: 'c2', name: item.tags[0] ? `Trục: ${item.tags[0]}` : 'Lực lượng đối lập', role: 'Mâu thuẫn – Xung đột', traits: `Tạo áp lực và thử thách làm nổi bật chiều sâu nhân vật trong "${shortTitle}".`, x: 115, y: 70, color: '#ef4444' },
+          { id: 'c3', name: item.tags[1] ? `Giá trị: ${item.tags[1]}` : 'Điểm tựa nhân văn', role: 'Ánh sáng tư tưởng', traits: 'Khơi gợi khát vọng sống, lòng nhân ái và sức mạnh tinh thần giữa hoàn cảnh.', x: 470, y: 70, color: '#10b981' },
+          { id: 'c4', name: 'Không gian – Thời đại', role: item.chapter.slice(0, 22), traits: `Bối cảnh chương "${item.chapter}" (Lớp ${item.grade}) định hình số phận và thông điệp.`, x: 135, y: 205, color: '#38bdf8' },
+          { id: 'c5', name: 'Điểm nhìn tác giả', role: 'Giọng điệu nghệ thuật', traits: item.summary, x: 460, y: 205, color: '#f59e0b' },
+        ];
 
   const charEdges: CharEdge[] = [
-    { from: 'c1', to: 'c2', relation: s.includes('truyện kiều') ? 'Tình yêu khắc cốt' : 'Xung đột trực diện' },
-    { from: 'c1', to: 'c3', relation: s.includes('truyện kiều') ? 'Tri kỉ – Công lí' : 'Sẻ chia – Thức tỉnh' },
-    { from: 'c1', to: 'c4', relation: s.includes('truyện kiều') ? 'Chà đạp & Đẩy đọa' : 'Chi phối hoàn cảnh' },
-    { from: 'c1', to: 'c5', relation: s.includes('truyện kiều') ? 'Ghen tuông – Khoan dung' : 'Nâng niu – Khắc họa' },
+    { from: 'c1', to: 'c2', relation: isTruyenKieu ? 'Tình yêu khắc cốt' : tayTien ? 'Thử thách ý chí' : 'Xung đột & Tương tác' },
+    { from: 'c1', to: 'c3', relation: isTruyenKieu ? 'Tri kỉ – Công lí' : tayTien ? 'Lãng mạn – Hào hoa' : 'Nâng đỡ – Thức tỉnh' },
+    { from: 'c1', to: 'c4', relation: isTruyenKieu ? 'Chà đạp & Đẩy đọa' : tayTien ? 'Gắn bó sử thi' : 'Chi phối bối cảnh' },
+    { from: 'c1', to: 'c5', relation: isTruyenKieu ? 'Ghen tuông – Khoan dung' : tayTien ? 'Khắc họa bi tráng' : 'Điểm nhìn – Giọng điệu' },
   ];
 
-  // Classic Luc Bat poetic meter example with B/T tones and rhyme
-  const poemLines: PoemLine[] = [
-    {
-      words: [
-        { text: 'Trăm', tone: 'B' },
-        { text: 'năm', tone: 'B', caesuraAfter: true },
-        { text: 'trong', tone: 'B' },
-        { text: 'cõi', tone: 'T', caesuraAfter: true },
-        { text: 'người', tone: 'B' },
-        { text: 'ta', tone: 'B', rhyme: true },
-      ],
-    },
-    {
-      words: [
-        { text: 'Chữ', tone: 'T' },
-        { text: 'tài', tone: 'B', caesuraAfter: true },
-        { text: 'chữ', tone: 'T' },
-        { text: 'mệnh', tone: 'T', caesuraAfter: true },
-        { text: 'khéo', tone: 'T' },
-        { text: 'là', tone: 'B', rhyme: true, caesuraAfter: true },
-        { text: 'ghét', tone: 'T' },
-        { text: 'nhau', tone: 'B' },
-      ],
-    },
-    {
-      words: [
-        { text: 'Trải', tone: 'T' },
-        { text: 'qua', tone: 'B', caesuraAfter: true },
-        { text: 'một', tone: 'T' },
-        { text: 'cuộc', tone: 'T', caesuraAfter: true },
-        { text: 'bể', tone: 'T' },
-        { text: 'dâu', tone: 'B', rhyme: true },
-      ],
-    },
-    {
-      words: [
-        { text: 'Những', tone: 'T' },
-        { text: 'điều', tone: 'B', caesuraAfter: true },
-        { text: 'trông', tone: 'B' },
-        { text: 'thấy', tone: 'T', caesuraAfter: true },
-        { text: 'mà', tone: 'B' },
-        { text: 'đau', tone: 'B', rhyme: true, caesuraAfter: true },
-        { text: 'đớn', tone: 'T' },
-        { text: 'lòng', tone: 'B' },
-      ],
-    },
-  ];
+  // Work-specific poetic / textual rhythm & tone lines (never leaks Tây Tiến or Kiều into unrelated works)
+  const poemLines: PoemLine[] = tayTien
+    ? [
+        buildPoemLineFromText('Dốc lên khúc khuỷu dốc thăm thẳm', [1, 3]),
+        buildPoemLineFromText('Heo hút cồn mây súng ngửi trời', [1, 3]),
+        buildPoemLineFromText('Ngàn thước lên cao ngàn thước xuống', [3]),
+        buildPoemLineFromText('Nhà ai Pha Luông mưa xa khơi', [1, 3]),
+      ]
+    : isTruyenKieu || s.includes('lục bát')
+      ? [
+          {
+            words: [
+              { text: 'Trăm', tone: 'B' },
+              { text: 'năm', tone: 'B', caesuraAfter: true },
+              { text: 'trong', tone: 'B' },
+              { text: 'cõi', tone: 'T', caesuraAfter: true },
+              { text: 'người', tone: 'B' },
+              { text: 'ta', tone: 'B', rhyme: true },
+            ],
+          },
+          {
+            words: [
+              { text: 'Chữ', tone: 'T' },
+              { text: 'tài', tone: 'B', caesuraAfter: true },
+              { text: 'chữ', tone: 'T' },
+              { text: 'mệnh', tone: 'T', caesuraAfter: true },
+              { text: 'khéo', tone: 'T' },
+              { text: 'là', tone: 'B', rhyme: true, caesuraAfter: true },
+              { text: 'ghét', tone: 'T' },
+              { text: 'nhau', tone: 'B' },
+            ],
+          },
+          {
+            words: [
+              { text: 'Trải', tone: 'T' },
+              { text: 'qua', tone: 'B', caesuraAfter: true },
+              { text: 'một', tone: 'T' },
+              { text: 'cuộc', tone: 'T', caesuraAfter: true },
+              { text: 'bể', tone: 'T' },
+              { text: 'dâu', tone: 'B', rhyme: true },
+            ],
+          },
+          {
+            words: [
+              { text: 'Những', tone: 'T' },
+              { text: 'điều', tone: 'B', caesuraAfter: true },
+              { text: 'trông', tone: 'B' },
+              { text: 'thấy', tone: 'T', caesuraAfter: true },
+              { text: 'mà', tone: 'B' },
+              { text: 'đau', tone: 'B', rhyme: true, caesuraAfter: true },
+              { text: 'đớn', tone: 'T' },
+              { text: 'lòng', tone: 'B' },
+            ],
+          },
+        ]
+      : [
+          buildPoemLineFromText(shortTitle, [1, 3]),
+          buildPoemLineFromText(
+            item.summary.split(/[.,;]/)[0]?.split(/\s+/).slice(0, 8).join(' ') || item.chapter,
+            [2, 5],
+          ),
+          buildPoemLineFromText(
+            item.chapter.split(/[—–-]/).join(' ').split(/\s+/).slice(0, 7).join(' '),
+            [1, 3],
+          ),
+        ];
 
-  const rhetorics: RhetoricSpan[] = [
-    {
-      id: 'r1',
-      phrase: 'Dốc lên khúc khuỷu dốc thăm thẳm',
-      device: 'Điệp từ + Từ láy giàu thanh trắc',
-      effect: 'Tái hiện địa hình Tây Bắc hiểm trở, gập ghềnh, tôn lên ý chí kiên cường của người lính Tây Tiến.',
-    },
-    {
-      id: 'r2',
-      phrase: 'Heo hút cồn mây súng ngửi trời',
-      device: 'Đảo ngữ + Nhân hóa tinh nghịch',
-      effect: 'Gợi độ cao chót vót chạm mây, đồng thời toát lên chất lãng mạn hào hoa, lạc quan tuổi trẻ.',
-    },
-    {
-      id: 'r3',
-      phrase: 'Ngàn thước lên cao, ngàn thước xuống',
-      device: 'Tiểu đối + Điệp cấu trúc',
-      effect: 'Cắt câu thơ làm đôi sắc nét, khắc họa độ dốc dựng đứng đầy thách thức của núi rừng.',
-    },
-    {
-      id: 'r4',
-      phrase: 'Nhà ai Pha Luông mưa xa khơi',
-      device: 'Toàn thanh bằng (B-B-B-B-B-B-B)',
-      effect: 'Tạo độ mở mênh mông, êm dịu sau chuỗi thanh trắc gân guốc, mang lại cảm giác bình yên sâu lắng.',
-    },
-  ];
+  // Work-specific rhetoric spans — Tây Tiến spans ONLY appear when active work IS Tây Tiến!
+  const rhetorics: RhetoricSpan[] = tayTien
+    ? [
+        {
+          id: 'r1',
+          phrase: 'Dốc lên khúc khuỷu dốc thăm thẳm',
+          device: 'Điệp từ + Từ láy giàu thanh trắc',
+          effect: 'Tái hiện địa hình Tây Bắc hiểm trở, gập ghềnh, tôn lên ý chí kiên cường của người lính Tây Tiến.',
+        },
+        {
+          id: 'r2',
+          phrase: 'Heo hút cồn mây súng ngửi trời',
+          device: 'Đảo ngữ + Nhân hóa tinh nghịch',
+          effect: 'Gợi độ cao chót vót chạm mây, đồng thời toát lên chất lãng mạn hào hoa, lạc quan tuổi trẻ.',
+        },
+        {
+          id: 'r3',
+          phrase: 'Ngàn thước lên cao, ngàn thước xuống',
+          device: 'Tiểu đối + Điệp cấu trúc',
+          effect: 'Cắt câu thơ làm đôi sắc nét, khắc họa độ dốc dựng đứng đầy thách thức của núi rừng.',
+        },
+        {
+          id: 'r4',
+          phrase: 'Nhà ai Pha Luông mưa xa khơi',
+          device: 'Toàn thanh bằng (B-B-B-B-B-B-B)',
+          effect: 'Tạo độ mở mênh mông, êm dịu sau chuỗi thanh trắc gân guốc, mang lại cảm giác bình yên sâu lắng.',
+        },
+      ]
+    : isChiPheo
+      ? [
+          {
+            id: 'r1',
+            phrase: 'Hắn vừa đi vừa chửi... Chửi cả làng Vũ Đại',
+            device: 'Mở đầu trực tiếp + Điệp động từ “chửi”',
+            effect: 'Khắc họa tiếng kêu tuyệt vọng của con người bị xã hội cự tuyệt quyền làm người.',
+          },
+          {
+            id: 'r2',
+            phrase: 'Bát cháo hành bốc khói thơm phức',
+            device: 'Chi tiết nghệ thuật biểu tượng giàu giá trị nhân đạo',
+            effect: 'Tượng trưng cho tình thương mộc mạc lần đầu tiên đánh thức bản chất lương thiện của Chí Phèo.',
+          },
+          {
+            id: 'r3',
+            phrase: 'Ai cho tao lương thiện?',
+            device: 'Câu hỏi tu từ xoáy sâu bi kịch',
+            effect: 'Tố cáo xã hội thực dân phong kiến đẩy người nông dân lương thiện vào bước đường cùng.',
+          },
+        ]
+      : isVoNhat
+        ? [
+            {
+              id: 'r1',
+              phrase: 'Người chết như ngả rạ',
+              device: 'So sánh gợi hình + Bút pháp hiện thực nghiêm ngặt',
+              effect: 'Tái hiện khung cảnh thê thảm của nạn đói năm 1945 làm nền tương phản cho khát vọng sống.',
+            },
+            {
+              id: 'r2',
+              phrase: 'Nồi chè khoán — cháo cám đắng chát nghẹn cổ',
+              device: 'Chi tiết đối lập giữa lời nói trìu mến và thực tại đói khổ',
+              effect: 'Tô đậm tấm lòng nhân hậu, giàu đức hi sinh của bà cụ Tứ và tình người trong hoạn nạn.',
+            },
+            {
+              id: 'r3',
+              phrase: 'Đám người đói và lá cờ đỏ bay phấp phới',
+              device: 'Hình ảnh biểu tượng kết thúc mở',
+              effect: 'Thắp lên niềm tin đổi đời và hướng đi cách mạng phía trước cho người lao động nghèo.',
+            },
+          ]
+        : [
+            {
+              id: 'r1',
+              phrase: `${shortTitle} — ${item.chapter}`,
+              device: 'Trục chủ đề & Không gian nghệ thuật',
+              effect: item.summary,
+            },
+            ...item.guided_experiment_steps.slice(0, 2).map((st, idx) => ({
+              id: `r${idx + 2}`,
+              phrase: st.instruction,
+              device:
+                item.preset_params[idx]?.label
+                  ? `Thông số khảo sát: ${item.preset_params[idx].label}`
+                  : `Lớp nghĩa nghệ thuật #${idx + 1}`,
+              effect:
+                st.hint ??
+                `Làm rõ cấu trúc biểu đạt và hiệu quả thẩm mĩ đặc trưng trong "${shortTitle}".`,
+            })),
+            ...(item.interactive_micro_quiz[0]
+              ? [
+                  {
+                    id: 'r4',
+                    phrase: item.interactive_micro_quiz[0].question,
+                    device: `Trọng tâm tư tưởng (${item.tags.slice(0, 2).join(', ') || item.chapter})`,
+                    effect: item.interactive_micro_quiz[0].explanation,
+                  },
+                ]
+              : []),
+          ];
 
   return { arcNodes, charNodes, charEdges, poemLines, rhetorics };
 }
@@ -171,6 +353,7 @@ function buildLitProfile(item: LabCatalogItem) {
 export const LitMindmapStudioEngine: React.FC<LabEngineProps> = ({
   item,
   params,
+  setParam,
   isDark,
   onEngineEvent,
 }) => {
@@ -192,12 +375,68 @@ export const LitMindmapStudioEngine: React.FC<LabEngineProps> = ({
   const [selectedCharId, setSelectedCharId] = useState('c1');
   const [selectedRhetId, setSelectedRhetId] = useState('r1');
   const [showCaesura, setShowCaesura] = useState(true);
+  const [exportNote, setExportNote] = useState<string | null>(null);
 
   useEffect(() => {
     setMode(initialMode);
-    setSelectedArcId('1');
-    setSelectedCharId('c1');
-  }, [initialMode, item.id]);
+    setSelectedArcId(profile.arcNodes[0]?.id ?? '1');
+    setSelectedCharId(profile.charNodes[0]?.id ?? 'c1');
+    setSelectedRhetId(profile.rhetorics[0]?.id ?? 'r1');
+    setExportNote(null);
+  }, [initialMode, item.id, profile.arcNodes, profile.charNodes, profile.rhetorics]);
+
+  const handleLocalReset = () => {
+    setMode(initialMode);
+    setSelectedArcId(profile.arcNodes[0]?.id ?? '1');
+    setSelectedCharId(profile.charNodes[0]?.id ?? 'c1');
+    setSelectedRhetId(profile.rhetorics[0]?.id ?? 'r1');
+    setShowCaesura(true);
+    setExportNote(null);
+    for (const p of item.preset_params) {
+      setParam(p.key, p.default);
+    }
+  };
+
+  const handleExportOutline = () => {
+    const lines = [
+      `# ${item.title}`,
+      `- **Chương:** ${item.chapter} (Lớp ${item.grade})`,
+      `- **Tóm tắt:** ${item.summary}`,
+      '',
+      '## 1. Biểu đồ cốt truyện / Tiến trình cảm xúc',
+      ...profile.arcNodes.map((n) => `- **${n.stage} — ${n.title}** (Cao trào ${n.tension}%): ${n.detail}`),
+      '',
+      '## 2. Sơ đồ nhân vật & Hình tượng',
+      ...profile.charNodes.map((c) => `- **${c.name}** (${c.role}): ${c.traits}`),
+      '',
+      '## 3. Phân tích nghệ thuật & Biện pháp tu từ',
+      ...profile.rhetorics.map((r) => `- “${r.phrase}” → *${r.device}*: ${r.effect}`),
+    ];
+    const md = lines.join('\n');
+    try {
+      const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${item.id || 'mindmap-ngu-van'}.md`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      setExportNote('Đã xuất tệp .md!');
+    } catch (err) {
+      console.warn('Mindmap file download fallback:', err);
+      if (typeof navigator !== 'undefined' && navigator.clipboard) {
+        void navigator.clipboard.writeText(md).then(
+          () => setExportNote('Đã sao chép dàn ý!'),
+          () => setExportNote('Không thể xuất tệp trên trình duyệt này.'),
+        );
+      } else {
+        setExportNote('Trình duyệt không hỗ trợ tải tệp.');
+      }
+    }
+    onEngineEvent?.('mindmap_exported', { labId: item.id });
+  };
 
   // React to numeric stage slider if provided in catalog params
   useEffect(() => {
@@ -257,9 +496,34 @@ export const LitMindmapStudioEngine: React.FC<LabEngineProps> = ({
             </button>
           ))}
         </div>
-        <span className="text-[11px] font-medium opacity-75 inline-flex items-center gap-1">
-          <BookOpen className="w-3.5 h-3.5 text-purple-400" /> {item.title}
-        </span>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {exportNote && (
+            <span className="text-[11px] font-semibold text-emerald-400">{exportNote}</span>
+          )}
+          <button
+            type="button"
+            onClick={handleExportOutline}
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border ${
+              isDark ? 'border-slate-700 hover:bg-slate-800' : 'border-slate-300 hover:bg-slate-100'
+            }`}
+            title="Xuất sơ đồ dàn ý Markdown"
+          >
+            <Download className="w-3.5 h-3.5" /> Xuất dàn ý
+          </button>
+          <button
+            type="button"
+            onClick={handleLocalReset}
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border ${
+              isDark ? 'border-slate-700 hover:bg-slate-800' : 'border-slate-300 hover:bg-slate-100'
+            }`}
+            title="Đặt lại sơ đồ Ngữ văn"
+          >
+            <RotateCcw className="w-3.5 h-3.5" /> Đặt lại
+          </button>
+          <span className="text-[11px] font-medium opacity-75 hidden sm:inline-flex items-center gap-1 max-w-[180px] truncate">
+            <BookOpen className="w-3.5 h-3.5 text-purple-400 shrink-0" /> {item.title}
+          </span>
+        </div>
       </div>
 
       {/* Main Interactive Literary Canvas */}

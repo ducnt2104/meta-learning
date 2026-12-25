@@ -5,13 +5,17 @@
 //! - Persistent Dashboard Widget Layout (`PUT /api/auth/dashboard-layout`)
 
 use crate::auth::AuthUser;
+use crate::catalog_registry;
 use crate::economy_tx::{run_mlc_transaction, MlcTxSpec};
 use crate::error::{AppError, AppResult};
+use crate::http_cache::{json_response_with_etag, CachePolicy};
 use crate::models::{now_iso, FocusSession, MistakeNotebookEntry, Submission, User};
 use crate::models_v3::{LabProgressDoc, UserWalletDoc};
 use crate::routes::quests::record_quest_action;
 use crate::state::AppState;
 use axum::extract::{Path, State};
+use axum::http::HeaderMap;
+use axum::response::Response;
 use axum::Json;
 use futures_util::TryStreamExt;
 use mongodb::bson::doc;
@@ -21,11 +25,176 @@ use std::collections::{BTreeMap, HashMap};
 use uuid::Uuid;
 
 // =========================================================================
-// 1. LAB PROGRESS & MICRO-QUIZ COMPLETION (`POST /api/library/progress`)
+// 0. NONLINEAR RPG LEVEL CURVE & REAL PET GAMEPLAY BUFFS (SINGLE SOURCE)
 // =========================================================================
+
+const RPG_BASE_STEP_EXP: u64 = 250;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RpgLevelInfo {
+    pub level: u64,
+    pub exp: u64,
+    #[serde(rename = "levelExpStart")]
+    pub level_exp_start_camel: u64,
+    pub level_exp_start: u64,
+    #[serde(rename = "nextLevelExp")]
+    pub next_level_exp_camel: u64,
+    pub next_level_exp: u64,
+    #[serde(rename = "expInLevel")]
+    pub exp_in_level_camel: u64,
+    pub exp_in_level: u64,
+    #[serde(rename = "expNeededInLevel")]
+    pub exp_needed_in_level_camel: u64,
+    pub exp_needed_in_level: u64,
+    #[serde(rename = "progressPct")]
+    pub progress_pct_camel: f64,
+    pub progress_pct: f64,
+}
+
+/// Exact parity with `frontend/src/lib/format.ts::computeRpgLevel`.
+/// Level L starts at `125 * L * (L - 1)` EXP; `10_003_940 EXP -> Lv.283`.
+pub fn compute_rpg_level(exp: u64) -> RpgLevelInfo {
+    let level = ((((1.0 + (8.0 * (exp as f64)) / (RPG_BASE_STEP_EXP as f64)).sqrt()) - 1.0) / 2.0)
+        .floor()
+        .max(0.0) as u64
+        + 1;
+    let level_exp_start = (RPG_BASE_STEP_EXP.saturating_mul(level).saturating_mul(level.saturating_sub(1))) / 2;
+    let next_level_exp = (RPG_BASE_STEP_EXP.saturating_mul(level.saturating_add(1)).saturating_mul(level)) / 2;
+    let exp_in_level = exp.saturating_sub(level_exp_start);
+    let exp_needed_in_level = next_level_exp
+        .saturating_sub(level_exp_start)
+        .max(RPG_BASE_STEP_EXP);
+    let progress_pct = (((exp_in_level as f64) / (exp_needed_in_level as f64)) * 1000.0)
+        .round()
+        .clamp(0.0, 1000.0)
+        / 10.0;
+
+    RpgLevelInfo {
+        level,
+        exp,
+        level_exp_start_camel: level_exp_start,
+        level_exp_start,
+        next_level_exp_camel: next_level_exp,
+        next_level_exp,
+        exp_in_level_camel: exp_in_level,
+        exp_in_level,
+        exp_needed_in_level_camel: exp_needed_in_level,
+        exp_needed_in_level,
+        progress_pct_camel: progress_pct,
+        progress_pct,
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PetBuffs {
+    pub pet_id: String,
+    pub stage: u8,
+    pub rarity: String,
+    #[serde(rename = "mlcBonusPct")]
+    pub mlc_bonus_pct_camel: u32,
+    pub mlc_bonus_pct: u32,
+    #[serde(rename = "expBonusPct")]
+    pub exp_bonus_pct_camel: u32,
+    pub exp_bonus_pct: u32,
+    #[serde(rename = "streakShield")]
+    pub streak_shield_camel: bool,
+    pub streak_shield: bool,
+    #[serde(rename = "wrongReviewReminder")]
+    pub wrong_review_reminder_camel: bool,
+    pub wrong_review_reminder: bool,
+}
+
+pub fn compute_pet_buffs(pet_id: &str, stage: u8) -> PetBuffs {
+    let trimmed = pet_id.trim();
+    if trimmed.is_empty() {
+        return PetBuffs::default();
+    }
+    let st = stage.clamp(1, 4);
+    let rarity = catalog_registry::lookup_item(trimmed)
+        .map(|it| it.rarity)
+        .unwrap_or("common");
+    let (mlc_pct, exp_pct, streak_shield) = match rarity {
+        "mythic" | "unique" => (10 + (st as u32) * 6, 15 + (st as u32) * 8, true),
+        "legendary" => (6 + (st as u32) * 5, 10 + (st as u32) * 6, st >= 2),
+        "epic" => (4 + (st as u32) * 4, 6 + (st as u32) * 5, st >= 4),
+        "rare" => (2 + (st as u32) * 3, 4 + (st as u32) * 4, false),
+        _ => ((st as u32) * 2, (st as u32) * 3, false),
+    };
+    let wrong_reminder = st >= 2
+        || trimmed.contains("cu_")
+        || trimmed.contains("meo")
+        || trimmed.contains("robot")
+        || trimmed.contains("soc");
+
+    PetBuffs {
+        pet_id: trimmed.to_string(),
+        stage: st,
+        rarity: rarity.to_string(),
+        mlc_bonus_pct_camel: mlc_pct,
+        mlc_bonus_pct: mlc_pct,
+        exp_bonus_pct_camel: exp_pct,
+        exp_bonus_pct: exp_pct,
+        streak_shield_camel: streak_shield,
+        streak_shield,
+        wrong_review_reminder_camel: wrong_reminder,
+        wrong_review_reminder: wrong_reminder,
+    }
+}
+
+pub fn compute_pet_buffs_for_wallet(wallet: Option<&UserWalletDoc>) -> PetBuffs {
+    let Some(w) = wallet else {
+        return PetBuffs::default();
+    };
+    let pet_id = if !w.equipped.pet_id.trim().is_empty() {
+        w.equipped.pet_id.trim()
+    } else if let Some(ref ps) = w.pet_state {
+        ps.pet_id.trim()
+    } else {
+        ""
+    };
+    if pet_id.is_empty() {
+        return PetBuffs::default();
+    }
+    let stage = w
+        .pet_state
+        .as_ref()
+        .filter(|ps| ps.pet_id == pet_id || w.equipped.pet_id.is_empty())
+        .map(|ps| ps.stage.clamp(1, 4))
+        .unwrap_or(1);
+    compute_pet_buffs(pet_id, stage)
+}
+
+pub fn apply_bonus_pct_i64(base: i64, pct: u32) -> i64 {
+    if base <= 0 || pct == 0 {
+        return base;
+    }
+    ((base as f64) * (1.0 + (pct as f64) / 100.0)).round() as i64
+}
+
+pub fn apply_bonus_pct_u64(base: u64, pct: u32) -> u64 {
+    if base == 0 || pct == 0 {
+        return base;
+    }
+    ((base as f64) * (1.0 + (pct as f64) / 100.0)).round() as u64
+}
+
+// =========================================================================
+// 1. LAB PROGRESS & MICRO-QUIZ COMPLETION (`POST /api/library/progress`, `GET /api/library/progress/mine`)
+// =========================================================================
+
+/// Validates a lab slug/ID for both `shared_library` IDs and client-side `labs-catalog` / legacy slugs.
+pub fn is_valid_lab_slug(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 120
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'/'))
+}
 
 #[derive(Deserialize)]
 pub struct LabProgressRequest {
+    #[serde(alias = "lab_id")]
     pub lab_slug: String,
     #[serde(default)]
     pub subject: String,
@@ -35,19 +204,106 @@ pub struct LabProgressRequest {
     pub quiz_passed: bool,
     #[serde(default)]
     pub quiz_score: u32,
+    #[serde(default)]
+    pub quiz_total: u32,
 }
 
-/// `POST /api/library/progress` — Saves interactive lab experiment progress, awards 30 MLC once per lab on quiz pass, and tracks daily/weekly lab quests.
+#[derive(Debug, Clone, Serialize)]
+pub struct LabProgressSummary {
+    pub lab_id: String,
+    pub completed: bool,
+    pub quiz_passed: bool,
+    pub quiz_score: u32,
+    pub quiz_total: u32,
+    pub runs_count: u32,
+    pub updated_at: String,
+}
+
+/// `GET /api/library/progress/mine` — Returns caller's completed lab IDs, per-lab summary map,
+/// and cumulative EXP/MLC earned from Interactive Lab quick verification quizzes.
+pub async fn get_my_lab_progress(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    headers: HeaderMap,
+) -> AppResult<Response> {
+    let db = state.db.get().await?;
+    let docs = db
+        .collection::<LabProgressDoc>("lab_progress")
+        .find(doc! { "user_id": &auth.user.id })
+        .sort(doc! { "updated_at_ms": -1 })
+        .limit(500)
+        .await?
+        .try_collect::<Vec<LabProgressDoc>>()
+        .await?;
+
+    let mut completed_ids: Vec<String> = Vec::new();
+    let mut progress_by_id: HashMap<String, LabProgressSummary> = HashMap::new();
+    let mut total_exp_earned = 0u64;
+    let mut total_mlc_earned = 0u64;
+
+    for p in docs {
+        let completed = p.quiz_passed;
+        if completed {
+            completed_ids.push(p.lab_slug.clone());
+        }
+        let exp_for_row = if p.exp_earned > 0 {
+            p.exp_earned
+        } else if p.reward_claimed {
+            40
+        } else {
+            0
+        };
+        let mlc_for_row = if p.mlc_earned > 0 {
+            p.mlc_earned
+        } else if p.reward_claimed {
+            30
+        } else {
+            0
+        };
+        total_exp_earned = total_exp_earned.saturating_add(exp_for_row);
+        total_mlc_earned = total_mlc_earned.saturating_add(mlc_for_row);
+
+        progress_by_id.insert(
+            p.lab_slug.clone(),
+            LabProgressSummary {
+                lab_id: p.lab_slug,
+                completed,
+                quiz_passed: p.quiz_passed,
+                quiz_score: p.quiz_score,
+                quiz_total: p.quiz_total,
+                runs_count: p.runs_count.max(1),
+                updated_at: p.updated_at,
+            },
+        );
+    }
+
+    let payload = json!({
+        "completed_ids": completed_ids,
+        "progress_by_id": progress_by_id,
+        "completed_count": completed_ids.len(),
+        "total_exp_earned": total_exp_earned,
+        "total_mlc_earned": total_mlc_earned,
+    });
+    Ok(json_response_with_etag(
+        &headers,
+        &payload,
+        CachePolicy::PRIVATE_REVALIDATE,
+        None,
+    ))
+}
+
+/// `POST /api/library/progress` — Saves interactive lab experiment progress, awards 30 MLC + 40 EXP
+/// (+ Pet buff %) idempotently once per lab on first `quiz_passed == true`, and tracks lab quests.
 pub async fn save_lab_progress(
     State(state): State<AppState>,
     auth: AuthUser,
     Json(req): Json<LabProgressRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
     let slug = req.lab_slug.trim();
-    if slug.is_empty() || slug.len() > 160 {
+    if !is_valid_lab_slug(slug) {
         return Err(AppError::validation(
             "INVALID_LAB_SLUG",
-            "Mã mô phỏng không hợp lệ.",
+            "Mã mô phỏng không hợp lệ (chỉ chấp nhận ký tự an toàn và tối đa 120 ký tự).",
         ));
     }
 
@@ -69,10 +325,63 @@ pub async fn save_lab_progress(
     merged_steps.sort_unstable();
 
     let already_rewarded = existing.as_ref().map(|e| e.reward_claimed).unwrap_or(false);
-    let now_quiz_passed = existing.as_ref().map(|e| e.quiz_passed).unwrap_or(false) || req.quiz_passed;
+    let now_quiz_passed =
+        existing.as_ref().map(|e| e.quiz_passed).unwrap_or(false) || req.quiz_passed;
     let should_award = now_quiz_passed && !already_rewarded;
     let now = now_iso();
     let now_ms = chrono::Utc::now().timestamp_millis();
+
+    let mut mlc_awarded = 0i64;
+    let mut exp_awarded = 0u64;
+    let mut rewarded_now = false;
+    let mut wallet_opt = None;
+
+    if should_award {
+        let existing_wallet = db
+            .collection::<UserWalletDoc>("user_wallets")
+            .find_one(doc! { "user_id": &auth.user.id })
+            .await
+            .ok()
+            .flatten();
+        let buffs = compute_pet_buffs_for_wallet(existing_wallet.as_ref());
+        let boosted_mlc = apply_bonus_pct_i64(30, buffs.mlc_bonus_pct);
+        let boosted_exp = apply_bonus_pct_u64(40, buffs.exp_bonus_pct);
+        let outcome = run_mlc_transaction(
+            &db,
+            MlcTxSpec {
+                user_id: auth.user.id.clone(),
+                idempotency_key: format!("lab_complete:{}:{}", auth.user.id, slug),
+                kind: "lab_complete".to_string(),
+                delta_mlc: boosted_mlc,
+                delta_exp: boosted_exp,
+                metadata: json!({
+                    "lab_slug": slug,
+                    "subject": req.subject.trim(),
+                    "pet_mlc_bonus_pct": buffs.mlc_bonus_pct,
+                    "pet_exp_bonus_pct": buffs.exp_bonus_pct,
+                }),
+                ..Default::default()
+            },
+        )
+        .await?;
+        if !outcome.duplicate {
+            mlc_awarded = boosted_mlc;
+            exp_awarded = boosted_exp;
+            rewarded_now = true;
+        }
+        wallet_opt = Some(outcome.wallet);
+    }
+
+    let prev_exp = existing.as_ref().map(|e| e.exp_earned).unwrap_or(0);
+    let prev_mlc = existing.as_ref().map(|e| e.mlc_earned).unwrap_or(0);
+    let next_runs = existing
+        .as_ref()
+        .map(|e| e.runs_count.saturating_add(1))
+        .unwrap_or(1);
+    let next_quiz_total = existing
+        .as_ref()
+        .map(|e| e.quiz_total.max(req.quiz_total))
+        .unwrap_or(req.quiz_total);
 
     let progress_doc = LabProgressDoc {
         id: existing
@@ -88,7 +397,11 @@ pub async fn save_lab_progress(
             .as_ref()
             .map(|e| e.quiz_score.max(req.quiz_score))
             .unwrap_or(req.quiz_score),
+        quiz_total: next_quiz_total,
+        runs_count: next_runs,
         reward_claimed: already_rewarded || should_award,
+        exp_earned: prev_exp.max(exp_awarded),
+        mlc_earned: prev_mlc.max(mlc_awarded.max(0) as u64),
         updated_at: now,
         updated_at_ms: now_ms,
     };
@@ -100,35 +413,19 @@ pub async fn save_lab_progress(
     .upsert(true)
     .await?;
 
-    let mut mlc_awarded = 0i64;
-    let mut wallet_opt = None;
-    if should_award {
-        let outcome = run_mlc_transaction(
-            &db,
-            MlcTxSpec {
-                user_id: auth.user.id.clone(),
-                idempotency_key: format!("lab_complete:{}:{}", auth.user.id, slug),
-                kind: "lab_complete".to_string(),
-                delta_mlc: 30,
-                delta_exp: 40,
-                metadata: json!({ "lab_slug": slug, "subject": progress_doc.subject }),
-                ..Default::default()
-            },
-        )
-        .await?;
-        if !outcome.duplicate {
-            mlc_awarded = 30;
-        }
-        wallet_opt = Some(outcome.wallet);
-    }
-
     // Increment daily/weekly lab quest progress
     let _ = record_quest_action(&db, &state.realtime, &auth.user.id, "lab_run", 1).await;
 
     Ok(Json(json!({
         "ok": true,
-        "progress": progress_doc,
+        "lab_id": slug,
+        "completed": now_quiz_passed,
+        "quiz_passed": now_quiz_passed,
+        "rewarded": rewarded_now,
+        "already_rewarded": already_rewarded,
         "mlc_awarded": mlc_awarded,
+        "exp_awarded": exp_awarded,
+        "progress": progress_doc,
         "wallet": wallet_opt,
     })))
 }
@@ -420,7 +717,8 @@ pub async fn get_knowledge_radar(
 pub async fn get_public_profile(
     State(state): State<AppState>,
     Path(user_id): Path<String>,
-) -> AppResult<Json<serde_json::Value>> {
+    headers: HeaderMap,
+) -> AppResult<Response> {
     let db = state.db.get().await?;
     let uid = user_id.trim();
     let user = db
@@ -513,17 +811,25 @@ pub async fn get_public_profile(
         .map(|f| f.effective_focus_seconds / 60)
         .sum();
     let labs_completed = labs.iter().filter(|l| l.quiz_passed).count();
-    let xp = wallet_opt
-        .as_ref()
-        .map(|w| w.exp.max(w.total_earned.max(0) as u64))
-        .unwrap_or(0);
-    let level = (xp / 250) + 1;
+    // Decoupled from MLC `total_earned` — prevents Admin MLC grants from inflating level to Lv.40016!
+    let xp = wallet_opt.as_ref().map(|w| w.exp).unwrap_or(0);
+    let level_info = compute_rpg_level(xp);
+    let pet_buffs = compute_pet_buffs_for_wallet(wallet_opt.as_ref());
     let equipped = wallet_opt
         .as_ref()
         .map(|w| w.equipped.clone())
         .unwrap_or_default();
+    let pet_id = if !equipped.pet_id.trim().is_empty() {
+        Some(equipped.pet_id.clone())
+    } else {
+        wallet_opt
+            .as_ref()
+            .and_then(|w| w.pet_state.as_ref())
+            .map(|p| p.pet_id.clone())
+            .filter(|s| !s.is_empty())
+    };
 
-    Ok(Json(json!({
+    let payload = json!({
         "id": user.id,
         "username": user.username,
         "full_name": user.full_name,
@@ -532,13 +838,18 @@ pub async fn get_public_profile(
         "grade_level": user.grade_level,
         "school_name": user.school_name,
         "online": state.realtime.is_online(&user.id),
-        "level": level,
+        "level": level_info.level,
         "xp": xp,
         "exp": xp,
+        "levelInfo": &level_info,
+        "level_info": &level_info,
         "joined_at": user.created_at,
         "created_at": user.created_at,
         "equipped": equipped,
+        "pet_id": pet_id,
         "pet_state": wallet_opt.as_ref().and_then(|w| w.pet_state.as_ref()),
+        "petBuffs": &pet_buffs,
+        "pet_buffs": &pet_buffs,
         "daily_streak": wallet_opt.as_ref().map(|w| w.daily_streak).unwrap_or(0),
         "total_exams_completed": subs.len(),
         "total_labs_completed": labs_completed,
@@ -552,7 +863,13 @@ pub async fn get_public_profile(
         },
         "activity_heatmap": heatmap_points,
         "heatmap": heatmap_points,
-    })))
+    });
+    Ok(json_response_with_etag(
+        &headers,
+        &payload,
+        CachePolicy::PUBLIC_PROFILE,
+        None,
+    ))
 }
 
 // =========================================================================
@@ -612,6 +929,7 @@ pub async fn update_dashboard_layout(
             },
         )
         .await?;
+    state.cache.invalidate_user(&auth.user.id).await;
     Ok(Json(json!({
         "ok": true,
         "layout": {
@@ -660,7 +978,11 @@ mod tests {
             completed_steps: vec![0, 1, 2],
             quiz_passed: true,
             quiz_score: 100,
+            quiz_total: 3,
+            runs_count: 1,
             reward_claimed: true,
+            exp_earned: 40,
+            mlc_earned: 30,
             updated_at: now_iso(),
             updated_at_ms: now_ms,
         }];
@@ -686,5 +1008,67 @@ mod tests {
         .unwrap();
         assert_eq!(parsed_layout.order, vec!["daily_pet", "knowledge_radar"]);
         assert_eq!(parsed_layout.hidden, vec!["mini_audio"]);
+    }
+
+    #[test]
+    fn rpg_level_curve_matches_frontend_and_pet_buffs_scale_with_stage_and_rarity() {
+        assert_eq!(compute_rpg_level(0).level, 1);
+        assert_eq!(compute_rpg_level(249).level, 1);
+        assert_eq!(compute_rpg_level(250).level, 2);
+        let high = compute_rpg_level(10_003_940);
+        assert_eq!(high.level, 283);
+        assert!(high.progress_pct >= 0.0 && high.progress_pct <= 100.0);
+
+        let common_s1 = compute_pet_buffs("pet_cu_tri_thuc", 1);
+        assert_eq!(common_s1.mlc_bonus_pct, 2);
+        assert_eq!(common_s1.exp_bonus_pct, 3);
+        assert!(common_s1.wrong_review_reminder);
+
+        let mythic_s4 = compute_pet_buffs("pet_linh_thu_thien_ha", 4);
+        assert_eq!(mythic_s4.mlc_bonus_pct, 34);
+        assert_eq!(mythic_s4.exp_bonus_pct, 47);
+        assert!(mythic_s4.streak_shield);
+        assert!(mythic_s4.wrong_review_reminder);
+
+        assert_eq!(apply_bonus_pct_i64(100, 15), 115);
+        assert_eq!(apply_bonus_pct_u64(40, 25), 50);
+    }
+
+    #[test]
+    fn lab_slug_validation_and_legacy_progress_deserialization() {
+        assert!(is_valid_lab_slug("vat-li-con-lac"));
+        assert!(is_valid_lab_slug("legacy-physics"));
+        assert!(is_valid_lab_slug("legacy-3d"));
+        assert!(is_valid_lab_slug("math/fn_2d:v1.2"));
+        assert!(!is_valid_lab_slug(""));
+        assert!(!is_valid_lab_slug("   "));
+        assert!(!is_valid_lab_slug("bad slug with spaces"));
+        assert!(!is_valid_lab_slug(&"a".repeat(121)));
+
+        let legacy_lp: LabProgressDoc = serde_json::from_value(json!({
+            "id": "lp-old",
+            "user_id": "u1",
+            "lab_slug": "legacy-physics",
+            "quiz_passed": true,
+            "reward_claimed": true,
+            "updated_at": "2026-01-01T00:00:00Z",
+            "updated_at_ms": 1000
+        }))
+        .unwrap();
+        assert_eq!(legacy_lp.quiz_total, 0);
+        assert_eq!(legacy_lp.runs_count, 0);
+        assert_eq!(legacy_lp.exp_earned, 0);
+        assert_eq!(legacy_lp.mlc_earned, 0);
+
+        let req_alias: LabProgressRequest = serde_json::from_value(json!({
+            "lab_id": "legacy-3d",
+            "subject": "Toán học",
+            "quiz_passed": true,
+            "quiz_score": 3,
+            "quiz_total": 3
+        }))
+        .unwrap();
+        assert_eq!(req_alias.lab_slug, "legacy-3d");
+        assert_eq!(req_alias.quiz_total, 3);
     }
 }

@@ -2,8 +2,6 @@ import { useEffect, useRef, useState } from 'react';
 import { useLocation } from 'react-router-dom';
 import {
   BookMarked,
-  ChevronLeft,
-  ChevronRight,
   Compass,
   MessageSquarePlus,
   SlidersHorizontal,
@@ -19,34 +17,27 @@ interface FloatingQuickHubProps {
   onOpenSettings?: () => void;
   zenMode?: boolean;
   onToggleZen?: () => void;
+  /** Render as an inline compact topbar button (zero floating overlap across 360px–1920px). */
+  variant?: 'topbar' | 'mobile-icon';
 }
 
 const HUB_HIDDEN_PATHS = new Set(['/login', '/register', '/forgot-password']);
-const HUB_TUCKED_KEY = 'metalearn_quick_hub_tucked_v1';
 
 /**
- * Single collapsible right-edge Quick Hub replacing scattered overlapping FABs
- * (Handbook FAB, Feedback FAB, Mobile Pomodoro pill).
- * Anchored cleanly on the right edge (`right-0`) at mid-lower edge so it NEVER covers
- * card action CTAs (e.g. "Hỏi AI giải thích"), toasts, or mobile bottom navigation.
+ * Topbar-docked Quick Hub replacing the old right-edge floating orange pill
+ * that overlapped `/profile` pet progress bars and `/shop` sort dropdowns.
  */
 export function FloatingQuickHub({
   onOpenSettings,
   zenMode = false,
   onToggleZen,
+  variant = 'topbar',
 }: FloatingQuickHubProps) {
   const { pathname } = useLocation();
   const [open, setOpen] = useState(false);
   const [showFocusPanel, setShowFocusPanel] = useState(false);
-  const [tucked, setTucked] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem(HUB_TUCKED_KEY) === '1';
-    } catch {
-      return false;
-    }
-  });
 
-  const panelRef = useRef<HTMLDivElement | null>(null);
+  const containerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     setOpen(false);
@@ -55,7 +46,7 @@ export function FloatingQuickHub({
   useEffect(() => {
     if (!open) return;
     const onPointerDown = (e: MouseEvent) => {
-      if (panelRef.current && !panelRef.current.contains(e.target as Node)) {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
         setOpen(false);
       }
     };
@@ -74,56 +65,70 @@ export function FloatingQuickHub({
     return null;
   }
 
-  const toggleTucked = (next: boolean) => {
-    setTucked(next);
-    if (next) setOpen(false);
-    try {
-      localStorage.setItem(HUB_TUCKED_KEY, next ? '1' : '0');
-    } catch {
-      // ignore storage errors
-    }
-  };
-
   return (
-    <div
-      ref={panelRef}
-      data-no-print="true"
-      className="no-print fixed bottom-[84px] right-0 z-[55] flex flex-col items-end gap-2 lg:bottom-20"
-    >
+    <div ref={containerRef} data-no-print="true" className="no-print relative shrink-0">
+      {variant === 'mobile-icon' ? (
+        <button
+          type="button"
+          data-tour-id="floating-handbook-btn"
+          onClick={() => setOpen((v) => !v)}
+          className={`flex h-10 w-10 items-center justify-center rounded-lg transition-colors ${
+            open
+              ? 'bg-accent-600 text-white'
+              : 'text-ink-secondary hover:bg-surface-muted hover:text-ink'
+          }`}
+          aria-label="Mở tiện ích nhanh & Sổ tay"
+          aria-expanded={open}
+          title="Tiện ích nhanh & Sổ tay"
+        >
+          {open ? <X className="h-4 w-4" /> : <Compass className="h-4 w-4" />}
+        </button>
+      ) : (
+        <button
+          type="button"
+          data-tour-id="floating-handbook-btn"
+          onClick={() => setOpen((v) => !v)}
+          className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium transition-colors ${
+            open
+              ? 'border-accent-600 bg-accent-600 text-white'
+              : 'border-line bg-surface text-ink-secondary hover:border-line-strong hover:bg-surface-muted hover:text-ink'
+          }`}
+          aria-label="Mở tiện ích nhanh & Sổ tay"
+          aria-expanded={open}
+          title="Tiện ích nhanh & Sổ tay"
+        >
+          {open ? (
+            <X className="h-3.5 w-3.5 shrink-0" />
+          ) : (
+            <Compass className="h-3.5 w-3.5 shrink-0 text-accent-600" />
+          )}
+          <span>Tiện ích</span>
+        </button>
+      )}
+
       {open && (
         <div
           role="dialog"
           aria-modal="false"
           aria-label="Trung tâm tiện ích nhanh"
-          className="mr-3 w-[272px] max-w-[calc(100vw-24px)] overflow-hidden rounded-2xl border border-line bg-surface p-2.5 text-ink shadow-2xl"
+          className="fixed right-3 top-[60px] z-[65] w-[280px] max-w-[calc(100vw-24px)] overflow-hidden rounded-2xl border border-line bg-surface p-2.5 text-ink shadow-2xl sm:absolute sm:right-0 sm:top-full sm:mt-2"
         >
-          <div className="mb-2 flex items-center justify-between border-b border-line pb-2 px-1">
+          <div className="mb-2 flex items-center justify-between border-b border-line px-1 pb-2">
             <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-ink">
               <Compass className="h-3.5 w-3.5 text-accent-600" />
               Tiện ích nhanh
             </span>
-            <div className="flex items-center gap-1">
-              <button
-                type="button"
-                onClick={() => toggleTucked(true)}
-                className="flex h-7 w-7 items-center justify-center rounded-lg text-ink-muted hover:bg-surface-muted hover:text-ink"
-                title="Thu gọn vào mép phải"
-                aria-label="Thu gọn tiện ích vào mép phải"
-              >
-                <ChevronRight className="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setOpen(false)}
-                className="flex h-7 w-7 items-center justify-center rounded-lg text-ink-muted hover:bg-surface-muted hover:text-ink"
-                aria-label="Đóng bảng tiện ích nhanh"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={() => setOpen(false)}
+              className="flex h-7 w-7 items-center justify-center rounded-lg text-ink-muted hover:bg-surface-muted hover:text-ink"
+              aria-label="Đóng bảng tiện ích nhanh"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
           </div>
 
-          <div className="space-y-1">
+          <div className="max-h-[70vh] space-y-1 overflow-y-auto">
             <button
               type="button"
               onClick={() => {
@@ -195,40 +200,6 @@ export function FloatingQuickHub({
             </button>
           </div>
         </div>
-      )}
-
-      {/* Right-Edge Docked Trigger (never covers bottom-right card buttons or toasts) */}
-      {tucked ? (
-        <button
-          type="button"
-          data-tour-id="floating-handbook-btn"
-          onClick={() => {
-            toggleTucked(false);
-            setOpen(true);
-          }}
-          className="flex h-11 w-8 items-center justify-center rounded-l-full border border-r-0 border-line-strong bg-surface/95 text-accent-600 shadow-lg transition-transform hover:w-9 active:scale-95"
-          aria-label="Mở tiện ích nhanh & Sổ tay"
-          title="Tiện ích nhanh & Sổ tay"
-        >
-          <ChevronLeft className="h-4 w-4" />
-        </button>
-      ) : (
-        <button
-          type="button"
-          data-tour-id="floating-handbook-btn"
-          onClick={() => setOpen((v) => !v)}
-          className="flex min-h-[44px] items-center gap-1.5 rounded-l-full border border-r-0 border-accent-500/40 bg-accent-600 pl-3 pr-2.5 text-white shadow-lg transition-transform hover:bg-accent-700 active:scale-[0.97]"
-          aria-label="Mở tiện ích nhanh & Sổ tay"
-          aria-expanded={open}
-          title="Tiện ích nhanh & Sổ tay"
-        >
-          {open ? (
-            <X className="h-4 w-4 shrink-0" />
-          ) : (
-            <BookMarked className="h-4 w-4 shrink-0" />
-          )}
-          <span className="hidden text-xs font-semibold sm:inline">Tiện ích</span>
-        </button>
       )}
     </div>
   );

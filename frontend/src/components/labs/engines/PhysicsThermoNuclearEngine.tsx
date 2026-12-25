@@ -1,10 +1,25 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Atom, Flame, Pause, Play, Radiation, RotateCcw } from 'lucide-react';
 import type { LabEngineProps } from '@/labs-catalog/types';
 import { formatLabNumber } from '@/labs-catalog/expr';
 import { simComputeSync } from '@/labs-catalog/wasmBridge';
+import { useCanvasViewport, type CanvasFrameInfo } from '@/hooks/useCanvasViewport';
+import { clamp, safeDiv, safeLog, safeMod, safeSqrt, sanitizeFinite } from '../labMath';
 
 type ThermoMode = 'gas_cycle' | 'radioactive_decay' | 'binding_energy';
+
+interface WasmThermoRes {
+  efficiency_percent?: number;
+  q_in_j?: number;
+  q_out_j?: number;
+  work_net_j?: number;
+  pv_curve?: Array<{ leg: number; v_l: number; p_kpa: number; t_k: number }>;
+  decay_constant?: number;
+  mean_lifetime?: number;
+  binding_energy_mev?: number;
+  binding_per_nucleon_mev?: number;
+  mass_defect_u?: number;
+}
 
 interface PvPoint {
   leg: number;
@@ -48,15 +63,23 @@ function detectThermoMode(scene: string): ThermoMode {
 }
 
 function bindingPerNucleon(a: number, z: number): number {
-  const n = Math.max(0, a - z);
-  const delta = z % 2 === 0 && n % 2 === 0 ? 11.18 / Math.sqrt(a) : z % 2 === 1 && n % 2 === 1 ? -11.18 / Math.sqrt(a) : 0;
+  if (!Number.isFinite(a) || a < 1) return 0;
+  const safeZ = clamp(z, 0, a);
+  const n = Math.max(0, a - safeZ);
+  const sqrtA = safeSqrt(a);
+  const delta =
+    safeZ % 2 === 0 && n % 2 === 0
+      ? safeDiv(11.18, sqrtA, 0)
+      : safeZ % 2 === 1 && n % 2 === 1
+        ? -safeDiv(11.18, sqrtA, 0)
+        : 0;
   const eb =
     15.75 * a -
     17.8 * Math.pow(a, 2 / 3) -
-    (0.711 * z * (z - 1)) / Math.pow(a, 1 / 3) -
-    (23.7 * (a - 2 * z) ** 2) / a +
+    safeDiv(0.711 * safeZ * (safeZ - 1), Math.pow(a, 1 / 3), 0) -
+    safeDiv(23.7 * (a - 2 * safeZ) ** 2, a, 0) +
     delta;
-  return Math.max(0, eb / a);
+  return Math.max(0, safeDiv(eb, a, 0));
 }
 
 export const PhysicsThermoNuclearEngine: React.FC<LabEngineProps> = ({
@@ -70,11 +93,10 @@ export const PhysicsThermoNuclearEngine: React.FC<LabEngineProps> = ({
   const [playing, setPlaying] = useState(!reduceMotion);
   const [liveDecayCount, setLiveDecayCount] = useState(196);
 
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const sizeRef = useRef({ w: 680, h: 390 });
   const phaseRef = useRef(0);
   const decayTimeRef = useRef(0);
+  const hudTickRef = useRef(0);
+  const lastRemainingRef = useRef(196);
 
   // Persistent gas molecules for smooth 60FPS piston bounces
   const particlesRef = useRef<GasParticle[]>(
@@ -98,11 +120,12 @@ export const PhysicsThermoNuclearEngine: React.FC<LabEngineProps> = ({
   const latticeRef = useRef<IsotopeCell[]>([]);
   const resetLattice = useMemo(
     () => () => {
-      const lam = Math.LN2 / halfLife;
+      const lam = safeDiv(Math.LN2, halfLife, 0.1);
       latticeRef.current = Array.from({ length: 196 }, () => ({
-        decayAt: -Math.log(Math.max(1e-4, Math.random())) / lam,
+        decayAt: safeDiv(-safeLog(Math.max(1e-4, Math.random()), -1), lam, halfLife),
       }));
       decayTimeRef.current = 0;
+      lastRemainingRef.current = 196;
       setLiveDecayCount(196);
     },
     [halfLife]
@@ -121,8 +144,8 @@ export const PhysicsThermoNuclearEngine: React.FC<LabEngineProps> = ({
   }, [reduceMotion]);
 
   const thermo = useMemo(() => {
-    // Optionally query WASM phys_thermo_nuclear
-    simComputeSync('phys_thermo_nuclear', {
+    // Query WASM phys_thermo_nuclear fast-path and consume its finite outputs when present
+    const wasm = simComputeSync<WasmThermoRes>('phys_thermo_nuclear', {
       mode,
       moles,
       gamma,
@@ -139,90 +162,80 @@ export const PhysicsThermoNuclearEngine: React.FC<LabEngineProps> = ({
     const v2 = v2L * 1e-3;
     const nrtH = moles * R_GAS * tHot;
     const nrtC = moles * R_GAS * tCold;
-    const eff = 1 - tCold / tHot;
-    const qIn = nrtH * Math.log(v2 / v1);
-    const wNet = qIn * eff;
-    const qOut = qIn - wNet;
+    const effFallback = clamp(1 - safeDiv(tCold, tHot, 0.5), 0, 1);
+    const eff =
+      wasm?.efficiency_percent !== undefined && Number.isFinite(wasm.efficiency_percent)
+        ? clamp(wasm.efficiency_percent / 100, 0, 1)
+        : effFallback;
+    const qInFallback = nrtH * safeLog(safeDiv(v2, v1, 1.5));
+    const qIn = sanitizeFinite(wasm?.q_in_j ?? qInFallback, qInFallback);
+    const wNetFallback = qIn * eff;
+    const wNet = sanitizeFinite(wasm?.work_net_j ?? wNetFallback, wNetFallback);
+    const qOutFallback = Math.max(0, qIn - wNet);
+    const qOut = sanitizeFinite(wasm?.q_out_j ?? qOutFallback, qOutFallback);
 
-    const v3 = v2 * Math.pow(tHot / tCold, 1 / (gamma - 1));
-    const v4 = v1 * Math.pow(tHot / tCold, 1 / (gamma - 1));
-    const seg = 24;
-    const pv: PvPoint[] = [];
-    for (let i = 0; i < seg; i++) {
-      const v = v1 + ((v2 - v1) * i) / seg;
-      pv.push({ leg: 1, vL: v * 1e3, pKpa: (nrtH / v) * 1e-3, tK: tHot });
-    }
-    const p2 = nrtH / v2;
-    for (let i = 0; i < seg; i++) {
-      const v = v2 + ((v3 - v2) * i) / seg;
-      const pr = p2 * Math.pow(v2 / v, gamma);
-      pv.push({ leg: 2, vL: v * 1e3, pKpa: pr * 1e-3, tK: (pr * v) / (moles * R_GAS) });
-    }
-    for (let i = 0; i < seg; i++) {
-      const v = v3 + ((v4 - v3) * i) / seg;
-      pv.push({ leg: 3, vL: v * 1e3, pKpa: (nrtC / v) * 1e-3, tK: tCold });
-    }
-    const p4 = nrtC / v4;
-    for (let i = 0; i <= seg; i++) {
-      const v = v4 + ((v1 - v4) * i) / seg;
-      const pr = p4 * Math.pow(v4 / v, gamma);
-      pv.push({ leg: 4, vL: v * 1e3, pKpa: pr * 1e-3, tK: (pr * v) / (moles * R_GAS) });
+    let pv: PvPoint[] = [];
+    if (wasm?.pv_curve && wasm.pv_curve.length >= 16) {
+      pv = wasm.pv_curve.map((pt) => ({
+        leg: pt.leg,
+        vL: Math.max(1e-4, sanitizeFinite(pt.v_l, v1L)),
+        pKpa: Math.max(1e-4, sanitizeFinite(pt.p_kpa, 100)),
+        tK: Math.max(1, sanitizeFinite(pt.t_k, tCold)),
+      }));
+    } else {
+      const invGammaMinus1 = safeDiv(1, gamma - 1, 2.5);
+      const tRatio = Math.max(1.01, safeDiv(tHot, tCold, 2));
+      const v3 = v2 * Math.pow(tRatio, invGammaMinus1);
+      const v4 = v1 * Math.pow(tRatio, invGammaMinus1);
+      const seg = 24;
+      for (let i = 0; i < seg; i++) {
+        const v = v1 + ((v2 - v1) * i) / seg;
+        pv.push({ leg: 1, vL: v * 1e3, pKpa: safeDiv(nrtH, v, 0) * 1e-3, tK: tHot });
+      }
+      const p2 = safeDiv(nrtH, v2, 0);
+      for (let i = 0; i < seg; i++) {
+        const v = v2 + ((v3 - v2) * i) / seg;
+        const pr = p2 * Math.pow(safeDiv(v2, v, 1), gamma);
+        pv.push({ leg: 2, vL: v * 1e3, pKpa: pr * 1e-3, tK: safeDiv(pr * v, moles * R_GAS, tCold) });
+      }
+      for (let i = 0; i < seg; i++) {
+        const v = v3 + ((v4 - v3) * i) / seg;
+        pv.push({ leg: 3, vL: v * 1e3, pKpa: safeDiv(nrtC, v, 0) * 1e-3, tK: tCold });
+      }
+      const p4 = safeDiv(nrtC, v4, 0);
+      for (let i = 0; i <= seg; i++) {
+        const v = v4 + ((v1 - v4) * i) / seg;
+        const pr = p4 * Math.pow(safeDiv(v4, v, 1), gamma);
+        pv.push({ leg: 4, vL: v * 1e3, pKpa: pr * 1e-3, tK: safeDiv(pr * v, moles * R_GAS, tHot) });
+      }
     }
 
     const vMin = Math.min(...pv.map((pt) => pt.vL));
     const vMax = Math.max(...pv.map((pt) => pt.vL));
-    const pMax = Math.max(...pv.map((pt) => pt.pKpa));
-    const ebPerA = bindingPerNucleon(nucA, nucZ);
-    const ebTotal = ebPerA * nucA;
-    const lam = Math.LN2 / halfLife;
+    const pMax = Math.max(1, ...pv.map((pt) => pt.pKpa));
+    const ebPerAFallback = bindingPerNucleon(nucA, nucZ);
+    const ebPerA = sanitizeFinite(wasm?.binding_per_nucleon_mev ?? ebPerAFallback, ebPerAFallback);
+    const ebTotal = sanitizeFinite(wasm?.binding_energy_mev ?? ebPerA * nucA, ebPerA * nucA);
+    const massDefectU = sanitizeFinite(wasm?.mass_defect_u ?? safeDiv(ebTotal, 931.494, 0), safeDiv(ebTotal, 931.494, 0));
+    const lamFallback = safeDiv(Math.LN2, halfLife, 0.1);
+    const lam = Math.max(1e-6, sanitizeFinite(wasm?.decay_constant ?? lamFallback, lamFallback));
+    const meanLifetime = sanitizeFinite(wasm?.mean_lifetime ?? safeDiv(1, lam, 0), safeDiv(1, lam, 0));
 
-    return { pv, vMin, vMax, pMax, eff, qIn, qOut, wNet, ebPerA, ebTotal, lam };
+    return { pv, vMin, vMax, pMax, eff, qIn, qOut, wNet, ebPerA, ebTotal, massDefectU, lam, meanLifetime };
   }, [mode, moles, gamma, tHot, tCold, v1L, v2L, halfLife, nucZ, nucA]);
 
-  useEffect(() => {
-    const el = containerRef.current;
-    if (!el) return;
-    const ro = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        sizeRef.current = {
-          w: Math.max(300, Math.floor(entry.contentRect.width)),
-          h: Math.max(290, Math.floor(entry.contentRect.height)),
-        };
-      }
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
-
-  useEffect(() => {
-    let rafId = 0;
-    let last = performance.now();
-    let hudTick = 0;
-
-    const draw = (now: number) => {
-      const dt = Math.min(0.05, (now - last) / 1000);
-      last = now;
-      if (playing && !reduceMotion) {
-        phaseRef.current = (phaseRef.current + dt * 0.16) % 1;
-        decayTimeRef.current = (decayTimeRef.current + dt * (halfLife * 0.45)) % (halfLife * 4.5);
+  const onFrame = useCallback(
+    (ctx: CanvasRenderingContext2D, frame: CanvasFrameInfo) => {
+      if (frame.isAnimating) {
+        phaseRef.current = safeMod(phaseRef.current + frame.dt * 0.16, 1, 0);
+        decayTimeRef.current = safeMod(decayTimeRef.current + frame.dt * (halfLife * 0.45), halfLife * 4.5, 0);
       }
 
-      const canvas = canvasRef.current;
-      if (!canvas) {
-        rafId = requestAnimationFrame(draw);
-        return;
-      }
-      const { w, h } = sizeRef.current;
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
-        canvas.width = Math.floor(w * dpr);
-        canvas.height = Math.floor(h * dpr);
-      }
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
+      const w = frame.width;
+      const h = frame.height;
+      const dt = frame.dt;
 
       ctx.save();
-      ctx.scale(dpr, dpr);
       ctx.fillStyle = isDark ? '#0b1120' : '#f8fafc';
       ctx.fillRect(0, 0, w, h);
 
@@ -276,10 +289,10 @@ export const PhysicsThermoNuclearEngine: React.FC<LabEngineProps> = ({
         ctx.fillRect(cylX, pistonY, cylW, chamberH);
 
         // Update & draw bouncing gas molecules
-        const speedMult = (0.35 + 0.9 * Math.sqrt(pt.tK / 300)) * dt;
+        const speedMult = (0.35 + 0.9 * safeSqrt(safeDiv(pt.tK, 300, 1))) * dt;
         ctx.fillStyle = `rgb(${rCol},${gCol},${bCol})`;
         for (const m of particlesRef.current) {
-          if (playing && !reduceMotion) {
+          if (frame.isAnimating) {
             m.x += m.vx * speedMult;
             m.y += m.vy * speedMult;
             if (m.x < 0.04 || m.x > 0.96) {
@@ -318,8 +331,8 @@ export const PhysicsThermoNuclearEngine: React.FC<LabEngineProps> = ({
         const gw = w - gx - 20;
         const gy = 28;
         const gh = h - 66;
-        const toPx = (v: number) => gx + ((v - thermo.vMin * 0.85) / (thermo.vMax * 1.08 - thermo.vMin * 0.85)) * gw;
-        const toPy = (p: number) => gy + gh - (p / (thermo.pMax * 1.12)) * gh;
+        const toPx = (v: number) => gx + safeDiv(v - thermo.vMin * 0.85, thermo.vMax * 1.08 - thermo.vMin * 0.85, 0) * gw;
+        const toPy = (p: number) => gy + gh - safeDiv(p, thermo.pMax * 1.12, 0) * gh;
 
         // Axes
         ctx.strokeStyle = isDark ? '#475569' : '#94a3b8';
@@ -410,8 +423,11 @@ export const PhysicsThermoNuclearEngine: React.FC<LabEngineProps> = ({
           ctx.fill();
         }
 
-        hudTick += 1;
-        if (hudTick % 6 === 0) setLiveDecayCount(remaining);
+        hudTickRef.current += 1;
+        if ((!frame.isAnimating || hudTickRef.current % 6 === 0) && remaining !== lastRemainingRef.current) {
+          lastRemainingRef.current = remaining;
+          setLiveDecayCount(remaining);
+        }
 
         // === RIGHT: N(t) EXPONENTIAL DECAY CURVE ===
         const gx = ox + box + 34;
@@ -558,12 +574,20 @@ export const PhysicsThermoNuclearEngine: React.FC<LabEngineProps> = ({
       }
 
       ctx.restore();
-      rafId = requestAnimationFrame(draw);
-    };
+    },
+    [mode, thermo, isDark, tHot, tCold, halfLife, nucZ, nucA]
+  );
 
-    rafId = requestAnimationFrame(draw);
-    return () => cancelAnimationFrame(rafId);
-  }, [mode, thermo, playing, reduceMotion, isDark, tHot, tCold, halfLife, nucZ, nucA]);
+  const { containerRef, canvasRef, redraw, resetClock } = useCanvasViewport({
+    playing: playing && !reduceMotion && mode !== 'binding_energy',
+    defaultWidth: 680,
+    defaultHeight: 390,
+    onFrame,
+  });
+
+  useEffect(() => {
+    redraw();
+  }, [mode, thermo, isDark, tHot, tCold, halfLife, nucZ, nucA, redraw]);
 
   return (
     <div className={`flex flex-col gap-3 rounded-2xl border p-3 ${isDark ? 'border-slate-800 bg-slate-950/70 text-slate-100' : 'border-slate-200 bg-white text-slate-900'}`}>
@@ -614,6 +638,7 @@ export const PhysicsThermoNuclearEngine: React.FC<LabEngineProps> = ({
             onClick={() => {
               phaseRef.current = 0;
               resetLattice();
+              resetClock();
             }}
             className={`rounded-lg p-1.5 text-xs ${isDark ? 'bg-slate-800 hover:bg-slate-700' : 'bg-slate-100 hover:bg-slate-200'}`}
             title="Chạy lại"
@@ -663,7 +688,7 @@ export const PhysicsThermoNuclearEngine: React.FC<LabEngineProps> = ({
             </div>
             <div className={`rounded-xl px-3 py-2 ${isDark ? 'bg-indigo-500/10 text-indigo-300' : 'bg-indigo-50 text-indigo-800'}`}>
               <div className="text-[10px] opacity-75">Thời gian sống TB τ</div>
-              <div className="font-mono font-bold">{formatLabNumber(1 / thermo.lam, 2)} s</div>
+              <div className="font-mono font-bold">{formatLabNumber(thermo.meanLifetime, 2)} s</div>
             </div>
           </>
         ) : (
@@ -682,7 +707,7 @@ export const PhysicsThermoNuclearEngine: React.FC<LabEngineProps> = ({
             </div>
             <div className={`rounded-xl px-3 py-2 ${isDark ? 'bg-indigo-500/10 text-indigo-300' : 'bg-indigo-50 text-indigo-800'}`}>
               <div className="text-[10px] opacity-75">Độ hụt khối Δm</div>
-              <div className="font-mono font-bold">{formatLabNumber(thermo.ebTotal / 931.494, 4)} u</div>
+              <div className="font-mono font-bold">{formatLabNumber(thermo.massDefectU, 4)} u</div>
             </div>
           </>
         )}

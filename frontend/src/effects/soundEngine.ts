@@ -1,4 +1,5 @@
 import { SOUND_PACKS_CATALOG, getSoundPackById } from '../catalog';
+import { getCachedPhase2ItemById, isPhase2ItemId } from '../catalog/phase2ExpansionLoader';
 import type { SoundEventType, SoundPackConfig } from '../catalog/types';
 
 type WebkitWindow = Window &
@@ -90,7 +91,7 @@ export function getSoundMasterVolume(): number {
 }
 
 export function setActiveSoundPack(packId?: string | null): void {
-  if (packId && getSoundPackById(packId)) {
+  if (packId && (getSoundPackById(packId) || isPhase2ItemId(packId))) {
     activePackId = packId;
   } else if (SOUND_PACKS_CATALOG[0]) {
     activePackId = SOUND_PACKS_CATALOG[0].id;
@@ -101,9 +102,35 @@ export function getActiveSoundPack(): string {
   return activePackId;
 }
 
+const P2_WAVES: OscillatorType[] = ['sine', 'triangle', 'sawtooth', 'square'];
+
+export function buildPhase2SoundRecipe(packId: string): SoundPackConfig {
+  const base = SOUND_PACKS_CATALOG[0].config;
+  const cached = getCachedPhase2ItemById(packId);
+  const h = Math.abs(hashSimple(packId));
+  const wave: OscillatorType = cached?.wave ?? P2_WAVES[h % P2_WAVES.length];
+  const subWave: OscillatorType = P2_WAVES[(h + 1) % P2_WAVES.length];
+  const baseFreq = cached?.base_freq ?? 320 + (h % 380);
+  return {
+    ...base,
+    wave,
+    subWave,
+    baseFreq,
+    clickFreq: baseFreq * 1.45,
+    coinFreqs: [baseFreq * 1.5, baseFreq * 1.875, baseFreq * 2.25],
+    chordIntervals: [1, 1.25, 1.5],
+    filterFreq: 2200 + (h % 2600),
+    filterQ: 1.4 + (h % 4) * 0.4,
+    decayMs: 110 + (h % 140),
+  };
+}
+
 function resolveRecipe(packId?: string): SoundPackConfig {
-  const item = getSoundPackById(packId ?? activePackId) ?? SOUND_PACKS_CATALOG[0];
-  return item.config;
+  const id = packId ?? activePackId;
+  const legacy = getSoundPackById(id);
+  if (legacy) return legacy.config;
+  if (isPhase2ItemId(id)) return buildPhase2SoundRecipe(id);
+  return SOUND_PACKS_CATALOG[0].config;
 }
 
 interface ToneOptions {
@@ -441,6 +468,11 @@ export function playSound(
 }
 
 export function previewSoundPack(packId: string, volume = 0.9): void {
+  if (typeof window !== 'undefined' && packId && !getSoundPackById(packId) && isPhase2ItemId(packId)) {
+    const recipe = buildPhase2SoundRecipe(packId);
+    previewCustomSynthVoice(recipe.wave, recipe.baseFreq, volume);
+    return;
+  }
   const prevMuted = masterMuted;
   masterMuted = false;
   try {
@@ -562,4 +594,42 @@ export function playSfx(
   } catch {
     // Web Audio unavailable in headless / restricted environments
   }
+}
+
+function hashSimple(input: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i += 1) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h;
+}
+
+/**
+ * Zero-latency Web Audio API procedural synthesizer for Phase 2 expansion sound/BGM items.
+ */
+export function previewCustomSynthVoice(
+  wave: OscillatorType = 'sine',
+  baseFreq = 523.25,
+  volumeOverride?: number
+): void {
+  const ctx = getOrCreateContext();
+  if (!ctx) return;
+  const vol = Math.max(0.05, Math.min(0.65, volumeOverride ?? masterVolume));
+  const now = ctx.currentTime + 0.004;
+  const chord = [1, 1.25, 1.5, 2];
+
+  chord.forEach((ratio, idx) => {
+    const start = now + idx * 0.055;
+    triggerTone(ctx, {
+      freq: Math.max(120, Math.min(1800, baseFreq * ratio)),
+      wave,
+      startTime: start,
+      attackSec: 0.008,
+      decaySec: 0.22,
+      gain: vol * (0.28 - idx * 0.04),
+      filterFreq: 3200,
+      filterQ: 1.6,
+    });
+  });
 }

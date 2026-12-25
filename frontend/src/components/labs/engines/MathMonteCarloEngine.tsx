@@ -3,6 +3,8 @@ import { BarChart3, Dices, Pause, Play, Plus, RotateCcw } from 'lucide-react';
 import type { LabEngineProps } from '@/labs-catalog/types';
 import { formatLabNumber } from '@/labs-catalog/expr';
 import { simComputeSync } from '@/labs-catalog/wasmBridge';
+import { useCanvasViewport, type CanvasFrameInfo } from '@/hooks/useCanvasViewport';
+import { clamp, safeDiv, safeSqrt } from '../labMath';
 
 type McMode = 'pi_circle' | 'buffon' | 'clt' | 'binomial';
 
@@ -72,9 +74,7 @@ export const MathMonteCarloEngine: React.FC<LabEngineProps> = ({
   const [speed, setSpeed] = useState(12);
   const [stats, setStats] = useState({ total: 0, hits: 0, estimate: 0, extra: '' });
 
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const sizeRef = useRef({ w: 680, h: 380 });
+  const frameTickRef = useRef(0);
 
   // Live simulation buffers in refs for zero-re-render 60FPS streaming
   const stateRef = useRef<{
@@ -105,12 +105,12 @@ export const MathMonteCarloEngine: React.FC<LabEngineProps> = ({
     binomTotal: 0,
   });
 
-  // Parameters
-  const needleLen = Math.max(0.2, Math.min(1.0, pickParam(params, ['needle_len', 'l', 'L', 'length'], 0.8)));
-  const lineSpacing = Math.max(needleLen, pickParam(params, ['line_spacing', 'd', 'D', 'spacing'], 1.0));
-  const cltSampleSize = Math.round(Math.max(1, Math.min(64, pickParam(params, ['sample_size', 'n', 'k', 'm'], 12))));
-  const binomN = Math.round(Math.max(4, Math.min(40, pickParam(params, ['n', 'trials_n', 'steps'], 16))));
-  const binomP = Math.max(0.05, Math.min(0.95, pickParam(params, ['p', 'prob', 'probability'], 0.5)));
+  // Parameters (clamped finite-safe)
+  const needleLen = clamp(pickParam(params, ['needle_len', 'l', 'L', 'length'], 0.8), 0.2, 1.0);
+  const lineSpacing = Math.max(needleLen, clamp(pickParam(params, ['line_spacing', 'd', 'D', 'spacing'], 1.0), 0.2, 5.0));
+  const cltSampleSize = Math.round(clamp(pickParam(params, ['sample_size', 'n', 'k', 'm'], 12), 1, 64));
+  const binomN = Math.round(clamp(pickParam(params, ['n', 'trials_n', 'steps'], 16), 4, 40));
+  const binomP = clamp(pickParam(params, ['p', 'prob', 'probability'], 0.5), 0, 1);
 
   // Warm optional WASM reference check
   const wasmRefPi = useMemo(() => {
@@ -184,8 +184,8 @@ export const MathMonteCarloEngine: React.FC<LabEngineProps> = ({
           st.cltSumSq += mean * mean;
         }
         const n = st.cltMeans.length;
-        const empMean = n > 0 ? st.cltSum / n : 3.5;
-        const empStd = Math.sqrt(Math.max(0, st.cltSumSq / Math.max(1, n) - empMean * empMean));
+        const empMean = n > 0 ? safeDiv(st.cltSum, n, 3.5) : 3.5;
+        const empStd = safeSqrt(safeDiv(st.cltSumSq, Math.max(1, n), 0) - empMean * empMean);
         setStats({
           total: n,
           hits: cltSampleSize,
@@ -206,7 +206,7 @@ export const MathMonteCarloEngine: React.FC<LabEngineProps> = ({
           st.binomTotal += 1;
         }
         const mean = binomN * binomP;
-        const sd = Math.sqrt(binomN * binomP * (1 - binomP));
+        const sd = safeSqrt(binomN * binomP * (1 - binomP));
         setStats({
           total: st.binomTotal,
           hits: binomN,
@@ -249,51 +249,21 @@ export const MathMonteCarloEngine: React.FC<LabEngineProps> = ({
     if (reduceMotion) setPlaying(false);
   }, [reduceMotion]);
 
-  useEffect(() => {
-    const el = containerRef.current;
-    if (!el) return;
-    const ro = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        sizeRef.current = {
-          w: Math.max(280, Math.floor(entry.contentRect.width)),
-          h: Math.max(280, Math.floor(entry.contentRect.height)),
-        };
-      }
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
-
-  useEffect(() => {
-    let rafId = 0;
-    let frameTick = 0;
-
-    const render = () => {
-      frameTick += 1;
-      if (playing && !reduceMotion && frameTick % 2 === 0) {
+  const renderFrame = (ctx: CanvasRenderingContext2D, frame: CanvasFrameInfo) => {
+    if (frame.isAnimating) {
+      frameTickRef.current += 1;
+      if (frameTickRef.current % 2 === 0) {
         stepBatch(speed);
       }
+    }
+    const w = frame.width;
+    const h = frame.height;
 
-      const canvas = canvasRef.current;
-      if (!canvas) {
-        rafId = requestAnimationFrame(render);
-        return;
-      }
-      const { w, h } = sizeRef.current;
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
-        canvas.width = Math.floor(w * dpr);
-        canvas.height = Math.floor(h * dpr);
-      }
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
+    ctx.save();
+    ctx.fillStyle = isDark ? '#0b1120' : '#f8fafc';
+    ctx.fillRect(0, 0, w, h);
 
-      ctx.save();
-      ctx.scale(dpr, dpr);
-      ctx.fillStyle = isDark ? '#0b1120' : '#f8fafc';
-      ctx.fillRect(0, 0, w, h);
-
-      const st = stateRef.current;
+    const st = stateRef.current;
 
       if (mode === 'pi_circle') {
         const sqSize = Math.min(h - 36, w * 0.48 - 20);
@@ -532,12 +502,19 @@ export const MathMonteCarloEngine: React.FC<LabEngineProps> = ({
       }
 
       ctx.restore();
-      rafId = requestAnimationFrame(render);
-    };
+  };
 
-    rafId = requestAnimationFrame(render);
-    return () => cancelAnimationFrame(rafId);
-  }, [mode, playing, reduceMotion, speed, isDark, needleLen, lineSpacing, cltSampleSize, binomN, binomP, stepBatch]);
+  const viewport = useCanvasViewport({
+    playing: playing && !reduceMotion,
+    defaultWidth: 680,
+    defaultHeight: 380,
+    onFrame: renderFrame,
+  });
+
+  useEffect(() => {
+    viewport.redraw();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, isDark, stats.total, needleLen, lineSpacing, cltSampleSize, binomN, binomP]);
 
   return (
     <div className={`flex flex-col gap-3 rounded-2xl border p-3 ${isDark ? 'border-slate-800 bg-slate-950/70 text-slate-100' : 'border-slate-200 bg-white text-slate-900'}`}>
@@ -606,8 +583,8 @@ export const MathMonteCarloEngine: React.FC<LabEngineProps> = ({
         </div>
       </div>
 
-      <div ref={containerRef} className="relative h-[340px] sm:h-[390px] w-full overflow-hidden rounded-xl border border-indigo-500/20">
-        <canvas ref={canvasRef} className="h-full w-full" />
+      <div ref={viewport.containerRef} className="relative h-[340px] sm:h-[390px] w-full overflow-hidden rounded-xl border border-indigo-500/20">
+        <canvas ref={viewport.canvasRef} className="h-full w-full" />
       </div>
 
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 text-xs">

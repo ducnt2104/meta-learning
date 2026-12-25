@@ -1,9 +1,45 @@
 import React, { Suspense, useMemo, useState } from 'react';
-import { Plus, Search, Trash2 } from 'lucide-react';
+import { Plus, RotateCcw, Search, Sparkles, Trash2 } from 'lucide-react';
 import { InteractiveMindmap } from '@/components/InteractiveMindmap';
+import { MathText } from '@/components/MathText';
 import type { MindmapNode } from '@/types';
+import { LabQuickQuizCard, type QuickQuizQuestion } from './LabQuickQuizCard';
 
 const LazyScratchpad = React.lazy(() => import('@/components/ScratchpadCanvas'));
+
+const CHEM_PERIODIC_QUIZ: QuickQuizQuestion[] = [
+  {
+    id: 'chem-periodic-q1',
+    question: 'Trong một nguyên tử trung hòa điện, số hiệu nguyên tử $Z$ luôn bằng đại lượng nào?',
+    options: [
+      'Số nơtron trong hạt nhân',
+      'Số proton và bằng số electron',
+      'Nguyên tử khối trung bình',
+      'Số lớp electron ngoài cùng',
+    ],
+    answerIndex: 1,
+    explanation: 'Số hiệu nguyên tử $Z$ xác định số proton trong hạt nhân, và ở nguyên tử trung hòa điện thì $Z = p = e$.',
+  },
+  {
+    id: 'chem-periodic-q2',
+    question: 'Hiệu độ âm điện $\\Delta\\chi$ giữa hai nguyên tử thỏa mãn điều kiện nào thường hình thành liên kết ion?',
+    options: ['$\\Delta\\chi = 0$', '$0 < \\Delta\\chi < 0.4$', '$0.4 \\le \\Delta\\chi < 1.7$', '$\\Delta\\chi \\ge 1.7$'],
+    answerIndex: 3,
+    explanation: 'Theo thang Pauling, khi $\\Delta\\chi \\ge 1.7$ (ví dụ giữa kim loại kiềm và halogen như $\\text{NaCl}$), liên kết có bản chất ion.',
+  },
+  {
+    id: 'chem-periodic-q3',
+    question: 'Các nguyên tố nhóm VIIIA (He, Ne, Ar, Kr, Xe...) có đặc điểm cấu hình electron lớp ngoài cùng nào?',
+    options: [
+      'Có 1 electron hóa trị rất hoạt động',
+      'Có 7 electron lớp ngoài cùng',
+      'Đạt cấu hình bền vững (bão hòa $ns^2np^6$, riêng He là $1s^2$)',
+      'Đều là kim loại chuyển tiếp',
+    ],
+    answerIndex: 2,
+    explanation: 'Khí hiếm nhóm VIIIA có lớp vỏ electron ngoài cùng bão hòa nên trơ về mặt hóa học ở điều kiện thường.',
+  },
+];
 
 type ElementCategory =
   | 'alkali'
@@ -322,40 +358,92 @@ export default function ChemistryPeriodicLab() {
     if (targetParentId === id) setTargetParentId(mindmap.id);
   };
 
+  const handleReset = () => {
+    if (tab === 'table') {
+      setSearch('');
+      setCatFilter('all');
+      setPeriodFilter(0);
+      setSelected(ELEMENTS[5]); // Carbon
+    } else if (tab === 'mindmap') {
+      setMindmap(DEFAULT_MINDMAP);
+      setNewBranchLabel('');
+      setNewBranchSummary('');
+      setTargetParentId('chem_root');
+    }
+  };
+
+  const parsedMass = Number.parseFloat(selected.mass.replace(/[()]/g, ''));
+  const approxNeutrons = Number.isFinite(parsedMass) ? Math.max(0, Math.round(parsedMass) - selected.z) : null;
+
   return (
     <div className="space-y-4">
-      <div className="flex w-fit flex-wrap gap-1.5 rounded-xl bg-surface-muted p-1 text-xs font-medium">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex w-fit flex-wrap gap-1.5 rounded-xl bg-surface-muted p-1 text-xs font-medium">
+          <button
+            type="button"
+            onClick={() => setTab('table')}
+            className={`rounded-lg px-3 py-1.5 transition-colors ${
+              tab === 'table' ? 'bg-surface text-ink shadow-sm' : 'text-ink-muted hover:text-ink'
+            }`}
+          >
+            Bảng tuần hoàn 118 nguyên tố
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('mindmap')}
+            className={`rounded-lg px-3 py-1.5 transition-colors ${
+              tab === 'mindmap' ? 'bg-surface text-ink shadow-sm' : 'text-ink-muted hover:text-ink'
+            }`}
+          >
+            Sơ đồ tư duy tương tác
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('scratch')}
+            className={`rounded-lg px-3 py-1.5 transition-colors ${
+              tab === 'scratch' ? 'bg-surface text-ink shadow-sm' : 'text-ink-muted hover:text-ink'
+            }`}
+          >
+            Bảng nháp vẽ tay
+          </button>
+        </div>
+
         <button
           type="button"
-          onClick={() => setTab('table')}
-          className={`rounded-lg px-3 py-1.5 transition-colors ${
-            tab === 'table' ? 'bg-surface text-ink shadow-sm' : 'text-ink-muted hover:text-ink'
-          }`}
+          onClick={handleReset}
+          className="btn-secondary min-h-[32px] px-2.5 py-1 text-xs"
+          title="Đặt lại bộ lọc & sơ đồ mặc định"
         >
-          Bảng tuần hoàn 118 nguyên tố
-        </button>
-        <button
-          type="button"
-          onClick={() => setTab('mindmap')}
-          className={`rounded-lg px-3 py-1.5 transition-colors ${
-            tab === 'mindmap' ? 'bg-surface text-ink shadow-sm' : 'text-ink-muted hover:text-ink'
-          }`}
-        >
-          Sơ đồ tư duy tương tác
-        </button>
-        <button
-          type="button"
-          onClick={() => setTab('scratch')}
-          className={`rounded-lg px-3 py-1.5 transition-colors ${
-            tab === 'scratch' ? 'bg-surface text-ink shadow-sm' : 'text-ink-muted hover:text-ink'
-          }`}
-        >
-          Bảng nháp vẽ tay
+          <RotateCcw className="h-3.5 w-3.5" /> Đặt lại
         </button>
       </div>
 
       {tab === 'table' && (
-        <div className="grid gap-4 lg:grid-cols-[1fr_280px]">
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+            <span className="inline-flex items-center gap-1 font-semibold text-ink-muted">
+              <Sparkles className="h-3.5 w-3.5 text-accent-500" /> Tra cứu nhanh:
+            </span>
+            {(
+              [
+                ['Kim loại kiềm (IA)', () => { setCatFilter('alkali'); setPeriodFilter(0); setSearch(''); setSelected(ELEMENTS[10]); }],
+                ['Halogen (VIIA)', () => { setCatFilter('halogen'); setPeriodFilter(0); setSearch(''); setSelected(ELEMENTS[16]); }],
+                ['Khí hiếm (VIIIA)', () => { setCatFilter('noble'); setPeriodFilter(0); setSearch(''); setSelected(ELEMENTS[9]); }],
+                ['Chu kỳ 3', () => { setCatFilter('all'); setPeriodFilter(3); setSearch(''); setSelected(ELEMENTS[10]); }],
+                ['Sắt (Fe, Z=26)', () => { setCatFilter('all'); setPeriodFilter(0); setSearch(''); setSelected(ELEMENTS[25]); }],
+              ] as const
+            ).map(([lbl, fn]) => (
+              <button
+                key={lbl}
+                type="button"
+                onClick={fn}
+                className="rounded-lg border border-line bg-surface px-2.5 py-1 text-xs font-medium text-ink-secondary hover:border-accent-500 hover:bg-surface-muted hover:text-ink"
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+          <div className="grid gap-4 lg:grid-cols-[1fr_280px]">
           <div className="space-y-3">
             <div className="flex flex-wrap items-center gap-2">
               <div className="relative min-w-[200px] flex-1">
@@ -434,11 +522,13 @@ export default function ChemistryPeriodicLab() {
             </div>
             <div className="space-y-1.5 border-t border-current/20 pt-3 font-mono">
               <p>Nguyên tử khối: <strong>{selected.mass} amu</strong></p>
+              <p>Số nơtron (ước tính): <strong>{approxNeutrons !== null ? approxNeutrons : '—'}</strong></p>
               <p>Cấu hình e: <strong>{selected.config}</strong></p>
               <p>Độ âm điện (Pauling): <strong>{selected.en}</strong></p>
               <p>Số oxi hóa phổ biến: <strong>{selected.ox}</strong></p>
             </div>
           </div>
+        </div>
         </div>
       )}
 
@@ -512,6 +602,23 @@ export default function ChemistryPeriodicLab() {
           <LazyScratchpad open onClose={() => setTab('table')} />
         </Suspense>
       )}
+
+      {/* Formula & Atomic Relation Readout */}
+      <div className="rounded-xl border border-line bg-surface p-3.5 text-xs">
+        <p className="mb-1 font-semibold text-ink-muted">Hệ thức cấu tạo nguyên tử & Liên kết hóa học</p>
+        <div className="overflow-x-auto text-sm text-ink">
+          <MathText
+            text={`$$Z = p = e = ${selected.z}, \\quad A \\approx Z + N ${approxNeutrons !== null ? `= ${selected.z} + ${approxNeutrons}` : ''}, \\quad \\Delta\\chi \\ge 1.7 \\Rightarrow \\text{Liên kết ion}$$`}
+          />
+        </div>
+      </div>
+
+      <LabQuickQuizCard
+        labId="legacy-chemistry-periodic"
+        subject="hoa_hoc"
+        title="Kiểm tra nhanh Bảng tuần hoàn & Liên kết (+30 MLC · +40 EXP)"
+        questions={CHEM_PERIODIC_QUIZ}
+      />
     </div>
   );
 }

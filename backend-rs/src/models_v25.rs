@@ -79,8 +79,32 @@ pub fn compute_focus_purity(effective_seconds: u64, total_seconds: u64) -> f64 {
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ClassJoinMode {
     #[default]
+    #[serde(alias = "OPEN", alias = "open", alias = "auto_join")]
     AutoJoin,
+    #[serde(alias = "APPROVAL", alias = "approval", alias = "approval_required")]
     ApprovalRequired,
+    #[serde(alias = "invite_only", alias = "INVITE")]
+    InviteOnly,
+}
+
+impl ClassJoinMode {
+    /// Canonical public-discovery alias ("OPEN" | "APPROVAL" | "INVITE_ONLY").
+    pub fn as_community_str(self) -> &'static str {
+        match self {
+            ClassJoinMode::AutoJoin => "OPEN",
+            ClassJoinMode::ApprovalRequired => "APPROVAL",
+            ClassJoinMode::InviteOnly => "INVITE_ONLY",
+        }
+    }
+
+    pub fn from_str_flex(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "OPEN" | "AUTO_JOIN" => Some(ClassJoinMode::AutoJoin),
+            "APPROVAL" | "APPROVAL_REQUIRED" => Some(ClassJoinMode::ApprovalRequired),
+            "INVITE_ONLY" | "INVITE" => Some(ClassJoinMode::InviteOnly),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -251,6 +275,8 @@ pub enum NotificationKind {
     DeadlineSoon,
     ClassJoinApproved,
     ClassJoinRequest,
+    CommunityInvite,
+    CommunityDisbanded,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

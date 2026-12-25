@@ -13,15 +13,18 @@ import type {
   AdminSendMailPayload,
   AdminSentMailRecord,
   AdminUserResourcePayload,
+  AssignedExamItem,
   AuthResponse,
   ChatChannel,
   ChatMessageItem,
+  ChatRoomMembersResponse,
   ChatShareCard,
   ChatUserSearchHit,
   ClaimMailResponse,
   CodeAvailabilityResponse,
   CoinLedgerResponse,
   CreateAdminGiftcodePayload,
+  CreateChatRoomPayload,
   CreateFeedbackPayload,
   CreateLessonPayload,
   CreateManualMistakePayload,
@@ -47,13 +50,23 @@ import type {
   InteractiveLesson,
   KnowledgeRadarResponse,
   LibraryItem,
+  LoadoutPreset,
+  MembershipRequestAction,
+  MembershipRequestDoc,
+  MembershipRequestScope,
+  MembershipTargetKind,
   MindmapNode,
   MistakeListResponse,
   MistakeNotebookEntry,
+  MyExamStudioItem,
   PaginatedResponse,
   PhotoToStudyResponse,
   PublicBankDetail,
+  PublicClassItem,
+  PublicExamCard,
+  PublicExamPreview,
   PublicProfileResponse,
+  PublicStudyRoomItem,
   PurchaseItemPayload,
   PurchaseItemResponse,
   QuestItem,
@@ -65,15 +78,23 @@ import type {
   RequestOtpPayload,
   RequestOtpResponse,
   ResetPasswordPayload,
+  RestrictMemberPayload,
+  RoomAuditLogEntry,
   SharedMistakeDeck,
   ShareMistakeDeckPayload,
   SocraticHintPayload,
   SocraticHintResponse,
+  SpacedRepetitionSessionResponse,
   StudentSearchHit,
+  SubmissionResult,
+  SubmissionReviewResponse,
+  SyncMistakesResponse,
   SyncOutboxPayload,
   SyncOutboxResponse,
+  UpdateChatRoomSettingsPayload,
   UpdateFeedbackPayload,
   UpdateProfilePayload,
+  UpdateRoomRolePayload,
   User,
   UserWallet,
   Visibility,
@@ -85,12 +106,14 @@ const LEGACY_TOKEN_STORAGE = ['metalearn', 'j' + 'wt', 'token'].join('_');
 export class ApiError extends Error {
   status: number;
   code: string;
+  retryAfterSec?: number;
 
-  constructor(message: string, status: number, code = 'API_ERROR') {
+  constructor(message: string, status: number, code = 'API_ERROR', retryAfterSec?: number) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
+    this.retryAfterSec = retryAfterSec;
   }
 }
 
@@ -121,6 +144,133 @@ export function setAuthToken(token: string | null): void {
 interface RequestOptions extends RequestInit {
   skipAuth?: boolean;
   isBlob?: boolean;
+  /** Marks public GET responses as browser ETag/304-cacheable without per-session headers. */
+  publicCacheable?: boolean;
+}
+
+export interface PageResponse<T> {
+  items: T[];
+  page: number;
+  limit: number;
+  total: number;
+  totalPages: number;
+  total_pages: number;
+}
+
+export interface CursorResponse<T> {
+  items: T[];
+  hasMore: boolean;
+  has_more: boolean;
+  nextBeforeId: string | null;
+  next_cursor: string | null;
+}
+
+/**
+ * Normalizes both v4 `{ totalPages }` and legacy `{ total_pages }` or bare-array API responses.
+ */
+export function normalizePageResponse<T>(
+  raw: unknown,
+  fallbackLimit = 24,
+  fallbackPage = 1
+): PageResponse<T> {
+  const safeFallbackLimit =
+    Number.isFinite(fallbackLimit) && fallbackLimit > 0 ? Math.floor(fallbackLimit) : 24;
+  const safeFallbackPage =
+    Number.isFinite(fallbackPage) && fallbackPage > 0 ? Math.floor(fallbackPage) : 1;
+
+  if (Array.isArray(raw)) {
+    const total = raw.length;
+    const totalPages = Math.max(1, Math.ceil(total / safeFallbackLimit));
+    return {
+      items: raw as T[],
+      page: Math.min(totalPages, safeFallbackPage),
+      limit: safeFallbackLimit,
+      total,
+      totalPages,
+      total_pages: totalPages,
+    };
+  }
+  const obj = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const items = (
+    Array.isArray(obj.items)
+      ? obj.items
+      : Array.isArray(obj.data)
+      ? obj.data
+      : Array.isArray(obj.results)
+      ? obj.results
+      : []
+  ) as T[];
+  const page =
+    typeof obj.page === 'number' && Number.isFinite(obj.page) && obj.page > 0
+      ? Math.floor(obj.page)
+      : safeFallbackPage;
+  const limit =
+    typeof obj.limit === 'number' && Number.isFinite(obj.limit) && obj.limit > 0
+      ? Math.floor(obj.limit)
+      : safeFallbackLimit;
+  const total =
+    typeof obj.total === 'number' && Number.isFinite(obj.total) && obj.total >= 0
+      ? Math.floor(obj.total)
+      : items.length;
+  const rawTotalPages =
+    typeof obj.totalPages === 'number' && Number.isFinite(obj.totalPages) && obj.totalPages > 0
+      ? obj.totalPages
+      : typeof obj.total_pages === 'number' && Number.isFinite(obj.total_pages) && obj.total_pages > 0
+      ? obj.total_pages
+      : Math.max(1, Math.ceil(total / limit));
+  const totalPages = Math.max(1, Math.floor(rawTotalPages));
+
+  return {
+    items,
+    page,
+    limit,
+    total,
+    totalPages,
+    total_pages: totalPages,
+  };
+}
+
+/**
+ * Normalizes both v4 `{ hasMore, nextBeforeId }` and legacy `{ has_more, next_cursor, messages }` cursor payloads.
+ */
+export function normalizeCursorResponse<T>(raw: unknown): CursorResponse<T> {
+  if (Array.isArray(raw)) {
+    return {
+      items: raw as T[],
+      hasMore: false,
+      has_more: false,
+      nextBeforeId: null,
+      next_cursor: null,
+    };
+  }
+  const obj = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const items = (
+    Array.isArray(obj.items)
+      ? obj.items
+      : Array.isArray(obj.messages)
+      ? obj.messages
+      : []
+  ) as T[];
+  const nextBeforeId =
+    typeof obj.nextBeforeId === 'string' && obj.nextBeforeId
+      ? obj.nextBeforeId
+      : typeof obj.next_cursor === 'string' && obj.next_cursor
+      ? obj.next_cursor
+      : null;
+  const hasMore =
+    typeof obj.hasMore === 'boolean'
+      ? obj.hasMore
+      : typeof obj.has_more === 'boolean'
+      ? obj.has_more
+      : Boolean(nextBeforeId);
+
+  return {
+    items,
+    hasMore,
+    has_more: hasMore,
+    nextBeforeId,
+    next_cursor: nextBeforeId,
+  };
 }
 
 export interface AiRequestOptions {
@@ -131,23 +281,35 @@ export interface AiRequestOptions {
 }
 
 export async function apiRequest<T>(path: string, options: RequestOptions = {}): Promise<T> {
-  const headers = new Headers(options.headers || {});
-  const token = options.skipAuth ? null : getAuthToken();
+  const { skipAuth, isBlob, publicCacheable, ...fetchInit } = options;
+  const method = (fetchInit.method || 'GET').toUpperCase();
+  const isGet = method === 'GET';
+  const headers = new Headers(fetchInit.headers || {});
+  const token = skipAuth || publicCacheable ? null : getAuthToken();
 
-  if (token && !headers.has('Authorization')) {
+  if (publicCacheable || skipAuth) {
+    // Strip caller-supplied auth headers to guarantee zero private-token leak on public/cached GETs
+    headers.delete('Authorization');
+  } else if (token && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${token}`);
   }
-  headers.set('X-Guest-Session-Id', getGuestSessionId());
+  // Keep public catalog/discovery GETs free of per-session headers so browser ETag/304 & HTTP caches hit cleanly
+  if (publicCacheable && isGet) {
+    headers.delete('X-Guest-Session-Id');
+  } else {
+    headers.set('X-Guest-Session-Id', getGuestSessionId());
+  }
 
-  const isFormData = typeof FormData !== 'undefined' && options.body instanceof FormData;
-  if (!isFormData && options.body !== undefined && !headers.has('Content-Type')) {
+  const isFormData = typeof FormData !== 'undefined' && fetchInit.body instanceof FormData;
+  if (!isFormData && fetchInit.body !== undefined && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
 
   let res: Response;
   try {
     res = await fetch(path, {
-      ...options,
+      ...fetchInit,
+      cache: fetchInit.cache ?? (isGet ? 'default' : undefined),
       headers,
     });
   } catch (err) {
@@ -157,7 +319,7 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
     throw new ApiError('Không thể kết nối đến máy chủ. Vui lòng kiểm tra mạng hoặc thử lại sau.', 0, 'NETWORK_ERROR');
   }
 
-  if (options.isBlob) {
+  if (isBlob) {
     if (!res.ok) {
       throw new ApiError(`Lỗi tải tệp (${res.status})`, res.status);
     }
@@ -181,7 +343,15 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
       (typeof errObj.message === 'string' && errObj.message) ||
       `Yêu cầu thất bại (${res.status})`;
     const code = typeof errObj.code === 'string' ? errObj.code : `HTTP_${res.status}`;
-    throw new ApiError(message, res.status, code);
+    const rawRetry = errObj.retry_after_sec ?? errObj.retryAfterSec;
+    const headerRetry = Number(res.headers.get('Retry-After'));
+    const retryAfterSec =
+      typeof rawRetry === 'number' && Number.isFinite(rawRetry)
+        ? rawRetry
+        : Number.isFinite(headerRetry) && headerRetry > 0
+        ? headerRetry
+        : undefined;
+    throw new ApiError(message, res.status, code, retryAfterSec);
   }
 
   return data as T;
@@ -660,16 +830,75 @@ export const photoToStudy = (image: File, subject?: string, gradeLevel?: string)
   return api.post<PhotoToStudyResponse>('/api/learning/photo-to-study', form);
 };
 
+export interface LabProgressSummary {
+  lab_id: string;
+  completed: boolean;
+  quiz_passed: boolean;
+  quiz_score?: number;
+  quiz_total?: number;
+  runs_count?: number;
+  updated_at?: string;
+}
+
+export interface MyLabProgressResponse {
+  completed_ids: string[];
+  progress_by_id: Record<string, LabProgressSummary>;
+  completed_count: number;
+  total_exp_earned: number;
+  total_mlc_earned: number;
+}
+
+export interface SaveLabProgressPayload {
+  lab_id: string;
+  subject?: string;
+  completed_steps?: number[];
+  quiz_passed: boolean;
+  quiz_score: number;
+  quiz_total?: number;
+}
+
+export interface SaveLabProgressResponse {
+  ok: boolean;
+  lab_id?: string;
+  completed?: boolean;
+  quiz_passed?: boolean;
+  rewarded?: boolean;
+  already_rewarded?: boolean;
+  mlc_awarded?: number;
+  exp_awarded?: number;
+  awarded_mlc?: number;
+  coins_awarded?: number;
+}
+
 export const getLibraryV2 = (params?: {
   education_level?: string;
   grade_level?: string;
   subject?: string;
   chapter?: string;
   content_type?: string;
+  status?: 'all' | 'completed' | 'uncompleted';
   q?: string;
   page?: number;
   limit?: number;
-}) => api.get<PaginatedResponse<LibraryItem>>(`/api/library${toQueryString(params || {})}`);
+}) => {
+  const isAnon = !getAuthToken();
+  const query = {
+    ...(params || {}),
+    status: params?.status && params.status !== 'all' ? params.status : undefined,
+  };
+  return api.get<PaginatedResponse<LibraryItem>>(`/api/library${toQueryString(query)}`, {
+    publicCacheable: isAnon,
+    skipAuth: isAnon,
+  });
+};
+
+export const getLibrary = getLibraryV2;
+
+export const getMyLabProgress = () =>
+  api.get<MyLabProgressResponse>('/api/library/progress/mine');
+
+export const saveLabProgress = (payload: SaveLabProgressPayload) =>
+  api.post<SaveLabProgressResponse>('/api/library/progress', payload);
 
 // 5. Classroom 2.0 & Interactive Lesson Studio
 export const checkClassCode = (code: string, excludeId?: string) =>
@@ -846,19 +1075,482 @@ export const getAdminAuditLogs = (params?: {
 export const getChatChannels = () =>
   api.get<ChatChannel[] | { channels?: ChatChannel[]; items?: ChatChannel[] }>('/api/chat/channels');
 
-export const getChatMessages = (channelId: string, params?: { before?: string; limit?: number }) =>
-  api.get<
-    ChatMessageItem[] | { messages?: ChatMessageItem[]; items?: ChatMessageItem[]; next_cursor?: string | null }
-  >(`/api/chat/channels/${encodeURIComponent(channelId)}/messages${toQueryString(params || {})}`);
+export function buildChatMessagesQuery(params?: {
+  beforeId?: string;
+  before?: string;
+  limit?: number;
+}): string {
+  // Keep `beforeId` and legacy epoch-ms `before` strictly separate so backend cursor fallback works
+  return toQueryString({
+    beforeId: params?.beforeId,
+    before: params?.before,
+    limit: params?.limit,
+  });
+}
+
+export const getChatMessages = (
+  channelId: string,
+  params?: { beforeId?: string; before?: string; limit?: number }
+) => {
+  const qs = buildChatMessagesQuery(params);
+  return api.get<
+    | ChatMessageItem[]
+    | (CursorResponse<ChatMessageItem> & { messages?: ChatMessageItem[] })
+    | { messages?: ChatMessageItem[]; items?: ChatMessageItem[]; next_cursor?: string | null; hasMore?: boolean; nextBeforeId?: string | null }
+  >(`/api/chat/channels/${encodeURIComponent(channelId)}/messages${qs}`);
+};
+
+export interface EconomyCatalogQuery {
+  page?: number;
+  limit?: number;
+  category?: string;
+  megaGroup?: string;
+  style?: string;
+  status?: 'all' | 'owned' | 'unowned' | 'equipped';
+  rarity?: string;
+  q?: string;
+  sort?: string;
+}
+
+export async function getEconomyCatalogPage<T = Record<string, unknown>>(
+  params: EconomyCatalogQuery = {}
+): Promise<PageResponse<T> & { mega_counts?: Record<string, number>; category_counts?: Record<string, number> }> {
+  const qs = toQueryString({
+    page: params.page ?? 1,
+    limit: params.limit ?? 24,
+    category: params.category,
+    megaGroup: params.megaGroup,
+    style: params.style,
+    status: params.status && params.status !== 'all' ? params.status : undefined,
+    rarity: params.rarity,
+    q: params.q,
+    sort: params.sort,
+  });
+  const isUserScoped = Boolean(params.status && params.status !== 'all');
+  const raw = await api.get<Record<string, unknown>>(`/api/economy/catalog${qs}`, {
+    skipAuth: !isUserScoped,
+    publicCacheable: !isUserScoped,
+  });
+  const page = normalizePageResponse<T>(raw, params.limit ?? 24, params.page ?? 1);
+  return {
+    ...page,
+    mega_counts:
+      raw && typeof raw.mega_counts === 'object' && raw.mega_counts !== null
+        ? (raw.mega_counts as Record<string, number>)
+        : undefined,
+    category_counts:
+      raw && typeof raw.category_counts === 'object' && raw.category_counts !== null
+        ? (raw.category_counts as Record<string, number>)
+        : undefined,
+  };
+}
+
+export interface EconomyPresetPayload {
+  name: string;
+  equipped?: Record<string, unknown>;
+}
+
+export const getEconomyPresets = () =>
+  api.get<{ presets?: LoadoutPreset[]; max_presets?: number; maxPresets?: number }>(
+    '/api/economy/presets'
+  );
+
+export const createEconomyPreset = (payload: EconomyPresetPayload) =>
+  api.post<{ ok?: boolean; preset?: LoadoutPreset; presets?: LoadoutPreset[]; max_presets?: number }>(
+    '/api/economy/presets',
+    payload
+  );
+
+export const updateEconomyPreset = (id: string, payload: Partial<EconomyPresetPayload>) =>
+  api.put<{ ok?: boolean; preset?: LoadoutPreset; presets?: LoadoutPreset[] }>(
+    `/api/economy/presets/${encodeURIComponent(id)}`,
+    payload
+  );
+
+export const deleteEconomyPreset = (id: string) =>
+  api.delete<{ ok?: boolean; presets?: LoadoutPreset[] }>(
+    `/api/economy/presets/${encodeURIComponent(id)}`
+  );
+
+export const equipEconomyPreset = (id: string) =>
+  api.post<EquipLoadoutResponse>(`/api/economy/presets/${encodeURIComponent(id)}/equip`, {});
 
 export const sendChatMessage = (
   channelId: string,
   payload: {
     content: string;
+    client_msg_id?: string;
+    sticker_id?: string | null;
     share_card?: ChatShareCard | null;
     lucky_mlc?: { amount: number; recipient_id?: string; note?: string } | null;
   }
 ) => api.post<ChatMessageItem>(`/api/chat/channels/${encodeURIComponent(channelId)}/messages`, payload);
+
+// ============================================================
+// 10. Phase 3 — Public Classrooms, Two-Way Consent & Room RBAC
+// ============================================================
+
+export interface PublicClassesQuery {
+  q?: string;
+  subject?: string;
+  grade?: string;
+  joinMode?: string;
+  sort?: 'popular' | 'newest';
+  page?: number;
+  limit?: number;
+}
+
+export async function getPublicClasses(
+  params: PublicClassesQuery = {}
+): Promise<PageResponse<PublicClassItem>> {
+  const qs = toQueryString({
+    q: params.q,
+    subject: params.subject,
+    grade: params.grade,
+    joinMode: params.joinMode,
+    sort: params.sort,
+    page: params.page ?? 1,
+    limit: params.limit ?? 12,
+  });
+  const isAnon = !getAuthToken();
+  const raw = await api.get<unknown>(`/api/public/classes${qs}`, {
+    publicCacheable: isAnon,
+    skipAuth: isAnon,
+  });
+  return normalizePageResponse<PublicClassItem>(raw, params.limit ?? 12, params.page ?? 1);
+}
+
+export const disbandClass = (classId: string, confirmName: string) =>
+  api.post<{ ok: boolean; disbanded?: boolean }>(
+    `/api/classes/${encodeURIComponent(classId)}/disband`,
+    { confirm_name: confirmName }
+  );
+
+export const sendCommunityInvite = (payload: {
+  target_kind: MembershipTargetKind;
+  target_id: string;
+  identifier: string;
+  message?: string;
+}) =>
+  api.post<{ ok?: boolean; invited?: boolean; request?: MembershipRequestDoc }>(
+    '/api/community/invites',
+    payload
+  );
+
+export const submitJoinRequest = (payload: {
+  target_kind: MembershipTargetKind;
+  target_id: string;
+  message?: string;
+}) =>
+  api.post<{
+    ok?: boolean;
+    joined?: boolean;
+    status?: string;
+    request?: MembershipRequestDoc;
+  }>('/api/community/join-requests', payload);
+
+export interface CommunityRequestsQuery {
+  scope?: MembershipRequestScope;
+  status?: string;
+  target_kind?: MembershipTargetKind | '';
+  page?: number;
+  limit?: number;
+}
+
+export async function getCommunityRequests(
+  params: CommunityRequestsQuery = {}
+): Promise<PageResponse<MembershipRequestDoc> & { pending_count: number }> {
+  const qs = toQueryString({
+    scope: params.scope ?? 'all',
+    status: params.status || undefined,
+    target_kind: params.target_kind || undefined,
+    page: params.page ?? 1,
+    limit: params.limit ?? 20,
+  });
+  const raw = await api.get<Record<string, unknown>>(`/api/community/requests${qs}`);
+  const page = normalizePageResponse<MembershipRequestDoc>(raw, params.limit ?? 20, params.page ?? 1);
+  const pendingCount =
+    raw && typeof raw.pending_count === 'number' && Number.isFinite(raw.pending_count)
+      ? raw.pending_count
+      : 0;
+  return { ...page, pending_count: pendingCount };
+}
+
+export const respondCommunityRequest = (
+  requestId: string,
+  action: MembershipRequestAction
+) =>
+  api.post<{ ok?: boolean; status?: string; request?: MembershipRequestDoc }>(
+    `/api/community/requests/${encodeURIComponent(requestId)}/respond`,
+    { action }
+  );
+
+export const createChatRoom = (payload: CreateChatRoomPayload) =>
+  api.post<{
+    ok?: boolean;
+    channel?: ChatChannel;
+    invited_count?: number;
+    invites?: MembershipRequestDoc[];
+    invite_errors?: Array<{ identifier: string; error: string }>;
+    id?: string;
+  } & Partial<ChatChannel>>('/api/chat/rooms', payload);
+
+export interface PublicStudyRoomsQuery {
+  q?: string;
+  subject?: string;
+  grade?: string;
+  joinMode?: string;
+  page?: number;
+  limit?: number;
+}
+
+export async function getPublicStudyRooms(
+  params: PublicStudyRoomsQuery = {}
+): Promise<PageResponse<PublicStudyRoomItem>> {
+  const qs = toQueryString({
+    q: params.q,
+    subject: params.subject,
+    grade: params.grade,
+    joinMode: params.joinMode,
+    page: params.page ?? 1,
+    limit: params.limit ?? 12,
+  });
+  const isAnon = !getAuthToken();
+  const raw = await api.get<unknown>(`/api/public/study-rooms${qs}`, {
+    publicCacheable: isAnon,
+    skipAuth: isAnon,
+  });
+  return normalizePageResponse<PublicStudyRoomItem>(raw, params.limit ?? 12, params.page ?? 1);
+}
+
+export const updateChatRoomSettings = (
+  channelId: string,
+  payload: UpdateChatRoomSettingsPayload
+) =>
+  api.patch<{ ok?: boolean; channel?: ChatChannel } & Partial<ChatChannel>>(
+    `/api/chat/channels/${encodeURIComponent(channelId)}/settings`,
+    payload
+  );
+
+export const getChatRoomMembers = (channelId: string) =>
+  api.get<ChatRoomMembersResponse>(
+    `/api/chat/channels/${encodeURIComponent(channelId)}/members`
+  );
+
+export const updateChatRoomRole = (
+  channelId: string,
+  payload: UpdateRoomRolePayload
+) =>
+  api.post<{ ok?: boolean; channel?: ChatChannel }>(
+    `/api/chat/channels/${encodeURIComponent(channelId)}/members/role`,
+    payload
+  );
+
+export const restrictChatRoomMember = (
+  channelId: string,
+  payload: RestrictMemberPayload
+) =>
+  api.post<{ ok?: boolean }>(
+    `/api/chat/channels/${encodeURIComponent(channelId)}/members/restrict`,
+    payload
+  );
+
+export const kickChatRoomMember = (
+  channelId: string,
+  payload: { user_id: string; reason?: string }
+) =>
+  api.post<{ ok?: boolean }>(
+    `/api/chat/channels/${encodeURIComponent(channelId)}/members/kick`,
+    payload
+  );
+
+export const banChatRoomMember = (
+  channelId: string,
+  payload: { user_id: string; reason: string; unban?: boolean }
+) =>
+  api.post<{ ok?: boolean }>(
+    `/api/chat/channels/${encodeURIComponent(channelId)}/members/ban`,
+    payload
+  );
+
+export const disbandChatRoom = (channelId: string, confirmName: string) =>
+  api.post<{ ok?: boolean; disbanded?: boolean }>(
+    `/api/chat/channels/${encodeURIComponent(channelId)}/disband`,
+    { confirm_name: confirmName }
+  );
+
+export async function getChatRoomAuditLogs(
+  channelId: string,
+  params: { page?: number; limit?: number } = {}
+): Promise<PageResponse<RoomAuditLogEntry>> {
+  const qs = toQueryString({
+    page: params.page ?? 1,
+    limit: params.limit ?? 20,
+  });
+  const raw = await api.get<unknown>(
+    `/api/chat/channels/${encodeURIComponent(channelId)}/audit-logs${qs}`
+  );
+  return normalizePageResponse<RoomAuditLogEntry>(raw, params.limit ?? 20, params.page ?? 1);
+}
+
+// ============================================================
+// 11. Phase 4 — Public Exam Library, My Exam Studio & Spaced Rep
+// ============================================================
+
+export interface PublicExamsQuery {
+  q?: string;
+  subject?: string;
+  grade?: string;
+  chapter?: string;
+  difficulty?: string;
+  durationMin?: number;
+  durationMax?: number;
+  bookmarkedOnly?: boolean;
+  sort?: 'popular' | 'newest' | 'rating' | 'duration_asc' | 'duration_desc';
+  page?: number;
+  limit?: number;
+}
+
+export async function getPublicExams(
+  params: PublicExamsQuery = {}
+): Promise<PageResponse<PublicExamCard>> {
+  const qs = toQueryString({
+    q: params.q,
+    subject: params.subject,
+    grade: params.grade,
+    chapter: params.chapter,
+    difficulty: params.difficulty,
+    durationMin: params.durationMin,
+    durationMax: params.durationMax,
+    bookmarkedOnly: params.bookmarkedOnly ? 'true' : undefined,
+    sort: params.sort,
+    page: params.page ?? 1,
+    limit: params.limit ?? 12,
+  });
+  const isAnon = !getAuthToken();
+  const raw = await api.get<unknown>(`/api/public/exams${qs}`, {
+    publicCacheable: isAnon,
+    skipAuth: isAnon,
+  });
+  return normalizePageResponse<PublicExamCard>(raw, params.limit ?? 12, params.page ?? 1);
+}
+
+export const getPublicExamPreview = (examId: string) =>
+  api.get<PublicExamPreview>(`/api/public/exams/${encodeURIComponent(examId)}/preview`);
+
+export const toggleExamBookmark = (examId: string, bookmarked?: boolean) =>
+  api.post<{ ok: boolean; is_bookmarked: boolean; bookmark_count: number }>(
+    `/api/exams/${encodeURIComponent(examId)}/bookmark`,
+    bookmarked === undefined ? {} : { bookmarked }
+  );
+
+export const rateExam = (examId: string, rating: number) =>
+  api.post<{ ok: boolean; my_rating: number; rating_avg: number; rating_count: number }>(
+    `/api/exams/${encodeURIComponent(examId)}/rate`,
+    { rating }
+  );
+
+export interface MyExamsStudioQuery {
+  q?: string;
+  subject?: string;
+  grade?: string;
+  visibility?: string;
+  status?: 'active' | 'trash';
+  sort?: 'updated_desc' | 'created_desc' | 'attempts_desc' | 'title_asc';
+  page?: number;
+  limit?: number;
+}
+
+export async function getMyExamsStudio(
+  params: MyExamsStudioQuery = {}
+): Promise<PageResponse<MyExamStudioItem>> {
+  const qs = toQueryString({
+    q: params.q,
+    subject: params.subject,
+    grade: params.grade,
+    visibility: params.visibility,
+    status: params.status ?? 'active',
+    sort: params.sort ?? 'updated_desc',
+    page: params.page ?? 1,
+    limit: params.limit ?? 12,
+  });
+  const raw = await api.get<unknown>(`/api/exams/mine${qs}`);
+  return normalizePageResponse<MyExamStudioItem>(raw, params.limit ?? 12, params.page ?? 1);
+}
+
+export const updateExamVisibility = (
+  examId: string,
+  payload: {
+    visibility: string;
+    class_ids?: string[];
+    is_published?: boolean;
+  }
+) =>
+  api.patch<{
+    ok?: boolean;
+    visibility?: string;
+    class_ids?: string[];
+    is_published?: boolean;
+  }>(`/api/exams/${encodeURIComponent(examId)}/visibility`, payload);
+
+export const softDeleteExam = (examId: string, permanent = false) =>
+  api.delete<{ ok: boolean; soft_deleted?: boolean; permanent?: boolean; deleted_at?: string }>(
+    `/api/exams/${encodeURIComponent(examId)}${permanent ? '?permanent=true' : ''}`
+  );
+
+export const restoreExam = (examId: string) =>
+  api.post<{ ok: boolean; restored?: boolean }>(
+    `/api/exams/${encodeURIComponent(examId)}/restore`,
+    {}
+  );
+
+export const duplicateExam = (examId: string) =>
+  api.post<Exam>(`/api/exams/${encodeURIComponent(examId)}/duplicate`, {});
+
+export async function getAssignedExams(
+  page = 1,
+  limit = 12
+): Promise<PageResponse<AssignedExamItem>> {
+  const qs = toQueryString({ page, limit });
+  const raw = await api.get<unknown>(`/api/exams/assigned${qs}`);
+  return normalizePageResponse<AssignedExamItem>(raw, limit, page);
+}
+
+export async function getMySubmissionsPage(
+  page = 1,
+  limit = 12
+): Promise<PageResponse<SubmissionResult>> {
+  const qs = toQueryString({ page, limit, summary: 'true' });
+  const raw = await api.get<unknown>(`/api/submissions/me${qs}`);
+  return normalizePageResponse<SubmissionResult>(raw, limit, page);
+}
+
+export const getSubmissionReview = (submissionId: string) =>
+  api.get<SubmissionReviewResponse>(
+    `/api/submissions/${encodeURIComponent(submissionId)}/review`
+  );
+
+export const syncSubmissionMistakes = (
+  submissionId: string,
+  questionIndices?: number[]
+) =>
+  api.post<SyncMistakesResponse>(
+    `/api/submissions/${encodeURIComponent(submissionId)}/sync-mistakes`,
+    questionIndices && questionIndices.length > 0
+      ? { question_indices: questionIndices }
+      : {}
+  );
+
+export const getSpacedRepetitionSession = (limit = 15, subject?: string) =>
+  api.get<SpacedRepetitionSessionResponse>(
+    `/api/mistakes/spaced-session${toQueryString({ limit, subject })}`
+  );
+
+export const submitMistakeReview = (mistakeId: string, quality: number) =>
+  api.post<MistakeNotebookEntry>(
+    `/api/mistakes/${encodeURIComponent(mistakeId)}/review`,
+    { quality }
+  );
 
 export const openDmChannel = (userId: string) =>
   api.post<ChatChannel>(`/api/chat/dm/${encodeURIComponent(userId)}`, {});
@@ -880,11 +1572,17 @@ export const deleteChatMessage = (messageId: string) =>
 export const reportChatMessage = (messageId: string, reason: string) =>
   api.post<{ ok: boolean }>('/api/chat/report', { message_id: messageId, reason });
 
-export const muteChatUser = (userId: string, durationMinutes: number, reason: string) =>
+export const muteChatUser = (
+  userId: string,
+  durationMinutes: number,
+  reason: string,
+  channelId?: string
+) =>
   api.post<{ ok: boolean }>('/api/chat/mute', {
     user_id: userId,
     duration_minutes: durationMinutes,
     reason,
+    ...(channelId ? { channel_id: channelId } : {}),
   });
 
 export const giftMlcToPeer = (payload: {
@@ -916,6 +1614,164 @@ export const claimQuestMilestone = (pct: number) =>
     `/api/quests/milestone/${pct}/claim`,
     {}
   );
+
+// =========================================================================
+// Phase 6: Global Command Palette Search & Unified Motivation Loop Summary
+// =========================================================================
+
+export interface GlobalSearchLessonItem {
+  id: string;
+  slug?: string;
+  title: string;
+  subject?: string;
+  kind: 'lab' | 'lesson' | string;
+  url: string;
+}
+
+export interface GlobalSearchPublicExamItem {
+  id: string;
+  code: string;
+  title: string;
+  subject?: string;
+  grade?: string;
+  duration_minutes?: number;
+  url: string;
+}
+
+export interface GlobalSearchMyExamItem {
+  id: string;
+  code: string;
+  title: string;
+  subject?: string;
+  visibility?: string;
+  url: string;
+}
+
+export interface GlobalSearchClassItem {
+  id: string;
+  name: string;
+  subject?: string;
+  grade?: string;
+  member_count?: number;
+  is_member?: boolean;
+  url: string;
+}
+
+export interface GlobalSearchShopItem {
+  id: string;
+  name: string;
+  category?: string;
+  mega_group?: string;
+  rarity?: string;
+  price?: number;
+  url: string;
+}
+
+export interface GlobalSearchChatRoomItem {
+  id: string;
+  name: string;
+  kind?: string;
+  subject?: string;
+  member_count?: number;
+  url: string;
+}
+
+export interface GlobalSearchResponse {
+  lessons: GlobalSearchLessonItem[];
+  public_exams: GlobalSearchPublicExamItem[];
+  my_exams: GlobalSearchMyExamItem[];
+  classes: GlobalSearchClassItem[];
+  shop_items: GlobalSearchShopItem[];
+  chat_rooms: GlobalSearchChatRoomItem[];
+}
+
+export async function globalSearch(
+  q: string,
+  limit = 6,
+  signal?: AbortSignal
+): Promise<GlobalSearchResponse> {
+  const trimmed = q.trim();
+  if (!trimmed) {
+    return {
+      lessons: [],
+      public_exams: [],
+      my_exams: [],
+      classes: [],
+      shop_items: [],
+      chat_rooms: [],
+    };
+  }
+  const safeLimit = Math.max(1, Math.min(12, Math.floor(limit || 6)));
+  const isAuthed = Boolean(getAuthToken());
+  const qs = toQueryString({ q: trimmed.slice(0, 100), limit: safeLimit });
+  const raw = await api.get<Partial<GlobalSearchResponse>>(
+    `/api/search/global${qs}`,
+    {
+      signal,
+      publicCacheable: !isAuthed,
+      skipAuth: !isAuthed,
+    }
+  );
+  return {
+    lessons: Array.isArray(raw?.lessons) ? raw.lessons : [],
+    public_exams: Array.isArray(raw?.public_exams) ? raw.public_exams : [],
+    my_exams: Array.isArray(raw?.my_exams) ? raw.my_exams : [],
+    classes: Array.isArray(raw?.classes) ? raw.classes : [],
+    shop_items: Array.isArray(raw?.shop_items) ? raw.shop_items : [],
+    chat_rooms: Array.isArray(raw?.chat_rooms) ? raw.chat_rooms : [],
+  };
+}
+
+export interface MotivationLevelInfo {
+  level: number;
+  exp: number;
+  level_exp_start?: number;
+  next_level_exp?: number;
+  exp_in_level?: number;
+  exp_needed_in_level?: number;
+  progress_pct?: number;
+}
+
+export interface MotivationPetBuffs {
+  pet_id?: string;
+  stage?: number;
+  rarity?: string;
+  mlc_bonus_pct?: number;
+  exp_bonus_pct?: number;
+  streak_shield?: boolean;
+  wrong_review_reminder?: boolean;
+}
+
+export interface MotivationNextAction {
+  id: string;
+  label: string;
+  reward_hint?: string;
+  href: string;
+  category?: string;
+}
+
+export interface MotivationSummaryResponse {
+  streak_days: number;
+  level_info?: MotivationLevelInfo;
+  exp: number;
+  mlc_balance: number;
+  owned_items_count: number;
+  total_catalog_count: number;
+  pet_id?: string | null;
+  pet_stage?: number;
+  pet_buffs?: MotivationPetBuffs;
+  quests_claimable_count: number;
+  quests_completed_today: number;
+  quests_total_today: number;
+  labs_completed_count: number;
+  exams_completed_count: number;
+  mistakes_due_count: number;
+  joined_classes_count: number;
+  next_actions?: MotivationNextAction[];
+}
+
+export const getMotivationSummary = () =>
+  api.get<MotivationSummaryResponse>('/api/quests/motivation-summary');
 
 export const getKnowledgeRadar = () =>
   api.get<KnowledgeRadarResponse>('/api/analytics/knowledge-radar');

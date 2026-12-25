@@ -1,4 +1,9 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import {
+  isPhase2ItemId,
+  resolvePhase2VisualMeta,
+  subscribePhase2Expansion,
+} from '@/catalog/phase2ExpansionLoader';
 
 export type CanonicalThemeId =
   | 'light'
@@ -29,6 +34,64 @@ export type BorderRadiusMode = 'sharp' | 'rounded' | 'pill';
 export type FestiveVariant = 'tet' | 'xmas';
 export type FontScaleLevel = 'sm' | 'md' | 'lg' | 'xl';
 export type FontFamilyOption = 'inter' | 'lexend' | 'serif' | 'mono';
+export type PerformanceMode = 'high' | 'balanced' | 'eco';
+
+export interface EffectBudget {
+  maxParticles: number;
+  enable3D: boolean;
+  enableHeavyShaders: boolean;
+  targetFps: number;
+}
+
+export interface PerformanceModeMeta {
+  id: PerformanceMode;
+  label: string;
+  hint: string;
+}
+
+export const PERFORMANCE_MODE_OPTIONS: PerformanceModeMeta[] = [
+  { id: 'high', label: 'Cao', hint: 'Đầy đủ 3D, hạt & hiệu ứng 60FPS' },
+  { id: 'balanced', label: 'Cân bằng', hint: 'Mượt mà, tối ưu GPU & pin' },
+  { id: 'eco', label: 'Tiết kiệm', hint: 'Giảm chuyển động, tắt hạt nặng' },
+];
+
+export const PERFORMANCE_MODE_KEY = 'metalearn_perf_mode';
+
+export function computeEffectBudget(
+  mode: PerformanceMode,
+  effectiveReducedMotion: boolean
+): EffectBudget {
+  if (mode === 'eco') {
+    return {
+      maxParticles: 0,
+      enable3D: false,
+      enableHeavyShaders: false,
+      targetFps: 30,
+    };
+  }
+  if (effectiveReducedMotion) {
+    return {
+      maxParticles: 0,
+      enable3D: mode === 'high',
+      enableHeavyShaders: false,
+      targetFps: 30,
+    };
+  }
+  if (mode === 'high') {
+    return {
+      maxParticles: 640,
+      enable3D: true,
+      enableHeavyShaders: true,
+      targetFps: 60,
+    };
+  }
+  return {
+    maxParticles: 240,
+    enable3D: true,
+    enableHeavyShaders: false,
+    targetFps: 60,
+  };
+}
 
 /** Backwards-compatible aliases */
 export type ColorMode = 'light' | 'dark' | 'system';
@@ -310,6 +373,16 @@ const THEME_META_BY_ID: ReadonlyMap<CanonicalThemeId, ThemeMeta> = new Map(
   THEME_CATALOG.map((t) => [t.id, t])
 );
 
+export function isPhase2ThemeId(id?: string | null): boolean {
+  if (!id) return false;
+  const bare = id.startsWith('theme:') ? id.slice(6) : id;
+  return bare.startsWith('theme_p2_') || isPhase2ItemId(bare);
+}
+
+export function normalizeThemeKey(id: string): string {
+  return id.startsWith('theme:') ? id.slice(6) : id;
+}
+
 export function resolveCanonicalThemeId(
   theme: ThemeId | string | undefined,
   festiveVariant: FestiveVariant = 'tet'
@@ -317,8 +390,14 @@ export function resolveCanonicalThemeId(
   if (theme === 'festive') {
     return festiveVariant === 'xmas' ? 'xmas' : 'tet';
   }
-  if (typeof theme === 'string' && CANONICAL_THEME_SET.has(theme)) {
-    return theme as CanonicalThemeId;
+  if (typeof theme === 'string') {
+    const bare = normalizeThemeKey(theme);
+    if (CANONICAL_THEME_SET.has(bare)) {
+      return bare as CanonicalThemeId;
+    }
+    if (isPhase2ThemeId(bare)) {
+      return resolvePhase2VisualMeta(bare).isDark ? 'dark' : 'light';
+    }
   }
   return 'light';
 }
@@ -351,6 +430,8 @@ export const FONT_SCALE_OPTIONS: FontScaleMeta[] = [
 
 export interface AppearanceSettings {
   theme: ThemeId;
+  /** Optional Phase 2 expansion theme ID (`theme:theme_p2_*`) applied on top of its dark/light base. */
+  customThemeId?: string | null;
   festiveVariant: FestiveVariant;
   highContrastDark: boolean;
   borderRadius: BorderRadiusMode;
@@ -377,20 +458,35 @@ export interface ThemeContextValue {
   persistedTheme: CanonicalThemeId;
   /** RAM-only temporary preview theme (never written to localStorage or API). */
   previewTheme: CanonicalThemeId | null;
+  /** Active Phase 2 custom theme ID (preview if active, else persisted). */
+  activeCustomThemeId: string | null;
+  /** Persisted Phase 2 custom theme ID (never mutated by ephemeral preview). */
+  persistedCustomThemeId: string | null;
+  /** RAM-only temporary preview for Phase 2 custom themes (`theme:theme_p2_*`). */
+  previewCustomThemeId: string | null;
   previewExpiresAt: number | null;
   previewExpiresAtMs: number | null;
-  startThemePreview: (id: ThemeId, durationMs?: number) => void;
+  startThemePreview: (id: ThemeId | string, durationMs?: number, colors?: [string, string, string]) => void;
   stopThemePreview: () => void;
-  setThemeId: (id: ThemeId) => void;
+  setThemeId: (id: ThemeId | string) => void;
   setBorderRadius: (radius: BorderRadiusMode) => void;
   /** Registers an ownership validator (provided by EconomyProvider) to guard persistence & boot. */
-  registerOwnershipChecker: (checker: ((id: CanonicalThemeId) => boolean) | null) => void;
-  reconcileThemeOwnership: (isOwnedFn: (id: CanonicalThemeId) => boolean) => void;
+  registerOwnershipChecker: (checker: ((id: string) => boolean) | null) => void;
+  reconcileThemeOwnership: (isOwnedFn: (id: string) => boolean) => void;
   /** Backwards-compatible helpers */
   theme: ThemeId;
   isDark: boolean;
   toggleTheme: () => void;
   setTheme: (theme: ThemeMode) => void;
+  /** Unified performance mode & reduced-motion effect budgets */
+  performanceMode: PerformanceMode;
+  setPerformanceMode: (mode: PerformanceMode) => void;
+  effectiveReducedMotion: boolean;
+  effectBudget: EffectBudget;
+  maxParticles: number;
+  enable3D: boolean;
+  enableHeavyShaders: boolean;
+  targetFps: number;
 }
 
 const SETTINGS_KEY = 'metalearn_settings';
@@ -473,8 +569,16 @@ export function normalizeSettings(raw: Partial<AppearanceSettings>): AppearanceS
   const lineHeight: LineHeightOption =
     raw.lineHeight === 'compact' || raw.lineHeight === 'relaxed' ? raw.lineHeight : 'normal';
 
+  const customThemeId =
+    typeof raw.customThemeId === 'string' && isPhase2ThemeId(raw.customThemeId)
+      ? raw.customThemeId.startsWith('theme:')
+        ? raw.customThemeId
+        : `theme:${raw.customThemeId}`
+      : null;
+
   return {
     theme: canonicalTheme,
+    customThemeId,
     festiveVariant,
     highContrastDark,
     borderRadius,
@@ -521,22 +625,133 @@ function loadInitialSettings(): AppearanceSettings {
   return defaultSettings();
 }
 
+function isValidPerformanceMode(v: unknown): v is PerformanceMode {
+  return v === 'high' || v === 'balanced' || v === 'eco';
+}
+
+function loadInitialPerformanceMode(initialSettings: AppearanceSettings): {
+  mode: PerformanceMode;
+  explicit: boolean;
+} {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const saved = localStorage.getItem(PERFORMANCE_MODE_KEY);
+      if (isValidPerformanceMode(saved)) {
+        return { mode: saved, explicit: true };
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  if (initialSettings.lowSpecMode || getSystemReduceMotion()) {
+    return { mode: 'eco', explicit: false };
+  }
+  return { mode: 'balanced', explicit: false };
+}
+
 const ThemeContext = createContext<ThemeContextValue | null>(null);
 
 const MAX_PREVIEW_DURATION_MS = 15_000;
 
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
-  const [settings, setSettings] = useState<AppearanceSettings>(loadInitialSettings);
+  const [bootState] = useState(() => {
+    const initialSettings = loadInitialSettings();
+    return {
+      initialSettings,
+      perfInit: loadInitialPerformanceMode(initialSettings),
+    };
+  });
+  const [settings, setSettings] = useState<AppearanceSettings>(bootState.initialSettings);
+  const [performanceMode, setPerformanceModeState] = useState<PerformanceMode>(
+    bootState.perfInit.mode
+  );
+  const [osReducedMotion, setOsReducedMotion] = useState<boolean>(getSystemReduceMotion);
   const [previewTheme, setPreviewTheme] = useState<CanonicalThemeId | null>(null);
+  const [previewCustomTheme, setPreviewCustomTheme] = useState<{
+    id: string;
+    colors: [string, string, string];
+    isDark: boolean;
+  } | null>(null);
   const [previewExpiresAtMs, setPreviewExpiresAtMs] = useState<number | null>(null);
+  const [, setExpansionRev] = useState(0);
 
   const previewTimerRef = React.useRef<number | null>(null);
-  const ownershipCheckerRef = React.useRef<((id: CanonicalThemeId) => boolean) | null>(null);
+  const ownershipCheckerRef = React.useRef<((id: string) => boolean) | null>(null);
+  const hasExplicitPerfChoiceRef = React.useRef<boolean>(bootState.perfInit.explicit);
+  const performanceModeRef = React.useRef<PerformanceMode>(bootState.perfInit.mode);
+  performanceModeRef.current = performanceMode;
+
+  useEffect(() => subscribePhase2Expansion(() => setExpansionRev((r) => r + 1)), []);
+
+  // React to live OS prefers-reduced-motion changes when user has not overridden perf mode
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mql = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const onChange = (e: MediaQueryListEvent) => {
+      setOsReducedMotion(e.matches);
+      if (!hasExplicitPerfChoiceRef.current) {
+        setPerformanceModeState(e.matches ? 'eco' : 'balanced');
+      }
+    };
+    if (typeof mql.addEventListener === 'function') {
+      mql.addEventListener('change', onChange);
+      return () => mql.removeEventListener('change', onChange);
+    }
+    return undefined;
+  }, []);
+
+  const effectiveReducedMotion = Boolean(
+    settings.reduceMotion ||
+      settings.lowSpecMode ||
+      performanceMode === 'eco' ||
+      (!hasExplicitPerfChoiceRef.current && osReducedMotion)
+  );
+
+  const effectBudget = useMemo<EffectBudget>(
+    () => computeEffectBudget(performanceMode, effectiveReducedMotion),
+    [performanceMode, effectiveReducedMotion]
+  );
+
+  const setPerformanceMode = useCallback((mode: PerformanceMode) => {
+    hasExplicitPerfChoiceRef.current = true;
+    setPerformanceModeState(mode);
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(PERFORMANCE_MODE_KEY, mode);
+      }
+    } catch {
+      // ignore storage errors
+    }
+    setSettings((prev) =>
+      normalizeSettings({
+        ...prev,
+        lowSpecMode: mode === 'eco',
+        reduceMotion: mode === 'eco' ? true : false,
+      })
+    );
+  }, []);
+
+  const persistedCustomThemeId = settings.customThemeId ?? null;
+  const activeCustomThemeId = previewCustomTheme?.id ?? (previewTheme ? null : persistedCustomThemeId);
+  const activeCustomPalette = useMemo(() => {
+    if (previewCustomTheme) return previewCustomTheme;
+    if (!previewTheme && persistedCustomThemeId) {
+      const meta = resolvePhase2VisualMeta(persistedCustomThemeId);
+      return { id: persistedCustomThemeId, colors: meta.colors, isDark: meta.isDark };
+    }
+    return null;
+  }, [previewCustomTheme, previewTheme, persistedCustomThemeId]);
 
   const persistedTheme = resolveCanonicalThemeId(settings.theme, settings.festiveVariant);
-  const activeTheme = previewTheme ?? persistedTheme;
+  const activeTheme: CanonicalThemeId = previewCustomTheme
+    ? previewCustomTheme.isDark
+      ? 'dark'
+      : 'light'
+    : previewTheme ?? (activeCustomPalette ? (activeCustomPalette.isDark ? 'dark' : 'light') : persistedTheme);
   const activeThemeMeta = getThemeMeta(activeTheme, settings.festiveVariant);
-  const isDark = isThemeDark(activeTheme, settings.highContrastDark, settings.festiveVariant);
+  const isDark = activeCustomPalette
+    ? activeCustomPalette.isDark
+    : isThemeDark(activeTheme, settings.highContrastDark, settings.festiveVariant);
 
   const clearPreviewTimer = useCallback(() => {
     if (previewTimerRef.current !== null) {
@@ -548,19 +763,33 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
   const stopThemePreview = useCallback(() => {
     clearPreviewTimer();
     setPreviewTheme(null);
+    setPreviewCustomTheme(null);
     setPreviewExpiresAtMs(null);
   }, [clearPreviewTimer]);
 
   const startThemePreview = useCallback(
-    (id: ThemeId, durationMs = MAX_PREVIEW_DURATION_MS) => {
+    (id: ThemeId | string, durationMs = MAX_PREVIEW_DURATION_MS, colors?: [string, string, string]) => {
       clearPreviewTimer();
-      const canonical = resolveCanonicalThemeId(id, settings.festiveVariant);
       const clampedMs = Math.max(1000, Math.min(durationMs, MAX_PREVIEW_DURATION_MS));
-      setPreviewTheme(canonical);
+      if (isPhase2ThemeId(id)) {
+        const normalizedId = id.startsWith('theme:') ? id : `theme:${id}`;
+        const meta = resolvePhase2VisualMeta(normalizedId);
+        setPreviewTheme(null);
+        setPreviewCustomTheme({
+          id: normalizedId,
+          colors: colors ?? meta.colors,
+          isDark: meta.isDark,
+        });
+      } else {
+        const canonical = resolveCanonicalThemeId(id, settings.festiveVariant);
+        setPreviewCustomTheme(null);
+        setPreviewTheme(canonical);
+      }
       setPreviewExpiresAtMs(Date.now() + clampedMs);
       previewTimerRef.current = window.setTimeout(() => {
         previewTimerRef.current = null;
         setPreviewTheme(null);
+        setPreviewCustomTheme(null);
         setPreviewExpiresAtMs(null);
       }, clampedMs);
     },
@@ -569,22 +798,27 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => () => clearPreviewTimer(), [clearPreviewTimer]);
 
-  const canPersistTheme = useCallback((id: CanonicalThemeId): boolean => {
-    if (FREE_THEME_IDS.has(id)) return true;
+  const canPersistTheme = useCallback((id: string): boolean => {
+    const bare = normalizeThemeKey(id);
+    if (FREE_THEME_IDS.has(bare as CanonicalThemeId)) return true;
     const checker = ownershipCheckerRef.current;
     return checker ? checker(id) : true;
   }, []);
 
   const registerOwnershipChecker = useCallback(
-    (checker: ((id: CanonicalThemeId) => boolean) | null) => {
+    (checker: ((id: string) => boolean) | null) => {
       ownershipCheckerRef.current = checker;
     },
     []
   );
 
   const reconcileThemeOwnership = useCallback(
-    (isOwnedFn: (id: CanonicalThemeId) => boolean) => {
+    (isOwnedFn: (id: string) => boolean) => {
       setSettings((prev) => {
+        if (prev.customThemeId) {
+          if (isOwnedFn(prev.customThemeId)) return prev;
+          return normalizeSettings({ ...prev, customThemeId: null, theme: 'light' });
+        }
         const current = resolveCanonicalThemeId(prev.theme, prev.festiveVariant);
         if (FREE_THEME_IDS.has(current) || isOwnedFn(current)) {
           return prev;
@@ -600,10 +834,22 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     const root = document.documentElement;
     root.setAttribute('data-theme', activeTheme);
     root.setAttribute('data-radius', settings.borderRadius);
-    if (previewTheme) {
+    if (previewTheme || previewCustomTheme) {
       root.setAttribute('data-theme-preview', 'true');
     } else {
       root.removeAttribute('data-theme-preview');
+    }
+
+    if (activeCustomPalette) {
+      root.setAttribute('data-p2-theme', activeCustomPalette.id);
+      root.style.setProperty('--ml-p2-c0', activeCustomPalette.colors[0]);
+      root.style.setProperty('--ml-p2-c1', activeCustomPalette.colors[1]);
+      root.style.setProperty('--ml-p2-c2', activeCustomPalette.colors[2]);
+    } else {
+      root.removeAttribute('data-p2-theme');
+      root.style.removeProperty('--ml-p2-c0');
+      root.style.removeProperty('--ml-p2-c1');
+      root.style.removeProperty('--ml-p2-c2');
     }
 
     if (activeTheme === 'tet' || activeTheme === 'xmas') {
@@ -617,16 +863,30 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
 
     root.classList.toggle('dark', isDark);
     root.setAttribute('data-font-scale', settings.fontScale);
-    root.setAttribute('data-low-spec', settings.lowSpecMode ? 'true' : 'false');
-    root.setAttribute('data-reduce-motion', settings.reduceMotion || settings.lowSpecMode ? 'true' : 'false');
+    root.setAttribute('data-perf-mode', performanceMode);
+    root.setAttribute('data-low-spec', settings.lowSpecMode || performanceMode === 'eco' ? 'true' : 'false');
+    root.setAttribute('data-reduce-motion', effectiveReducedMotion ? 'true' : 'false');
     root.style.removeProperty('font-size');
     root.style.setProperty('--app-font-family', FONT_MAP[settings.fontFamily]);
 
     const metaThemeColor = document.querySelector('meta[name="theme-color"]');
     if (metaThemeColor) {
-      metaThemeColor.setAttribute('content', activeThemeMeta.swatches[0]);
+      metaThemeColor.setAttribute(
+        'content',
+        activeCustomPalette ? activeCustomPalette.colors[0] : activeThemeMeta.swatches[0]
+      );
     }
-  }, [settings, activeTheme, activeThemeMeta, isDark, previewTheme]);
+  }, [
+    settings,
+    activeTheme,
+    activeThemeMeta,
+    activeCustomPalette,
+    isDark,
+    previewTheme,
+    previewCustomTheme,
+    performanceMode,
+    effectiveReducedMotion,
+  ]);
 
   // Persist ONLY owned settings (NEVER previewTheme!)
   useEffect(() => {
@@ -640,6 +900,26 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
 
   const updateSettings = useCallback(
     (partial: Partial<AppearanceSettings>) => {
+      // Perform performance-mode & storage side effects outside React's state updater (StrictMode-safe)
+      let nextPerfMode: PerformanceMode | null = null;
+      if (partial.lowSpecMode === true) {
+        nextPerfMode = 'eco';
+      } else if (partial.lowSpecMode === false && performanceModeRef.current === 'eco') {
+        nextPerfMode = 'balanced';
+      }
+      if (nextPerfMode !== null) {
+        hasExplicitPerfChoiceRef.current = true;
+        performanceModeRef.current = nextPerfMode;
+        setPerformanceModeState(nextPerfMode);
+        try {
+          if (typeof localStorage !== 'undefined') {
+            localStorage.setItem(PERFORMANCE_MODE_KEY, nextPerfMode);
+          }
+        } catch {
+          // ignore storage errors
+        }
+      }
+
       setSettings((prev) => {
         const next: Partial<AppearanceSettings> = { ...prev, ...partial };
         if (partial.theme === 'festive') {
@@ -687,12 +967,31 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
 
   const resetSettings = useCallback(() => {
     stopThemePreview();
+    hasExplicitPerfChoiceRef.current = false;
+    try {
+      localStorage.removeItem(PERFORMANCE_MODE_KEY);
+    } catch {
+      // ignore
+    }
+    setPerformanceModeState(getSystemReduceMotion() ? 'eco' : 'balanced');
     setSettings(defaultSettings());
   }, [stopThemePreview]);
 
   const setThemeId = useCallback(
-    (id: ThemeId) => {
+    (id: ThemeId | string) => {
       setSettings((prev) => {
+        if (isPhase2ThemeId(id)) {
+          const normalizedId = id.startsWith('theme:') ? id : `theme:${id}`;
+          if (!canPersistTheme(normalizedId)) {
+            return prev;
+          }
+          const meta = resolvePhase2VisualMeta(normalizedId);
+          return normalizeSettings({
+            ...prev,
+            theme: meta.isDark ? 'dark' : 'light',
+            customThemeId: normalizedId,
+          });
+        }
         const requested = resolveCanonicalThemeId(
           id === 'festive' ? prev.festiveVariant : id,
           prev.festiveVariant
@@ -703,6 +1002,7 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
         return normalizeSettings({
           ...prev,
           theme: requested,
+          customThemeId: null,
         });
       });
     },
@@ -751,6 +1051,9 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
       activeThemeMeta,
       persistedTheme,
       previewTheme,
+      activeCustomThemeId,
+      persistedCustomThemeId,
+      previewCustomThemeId: previewCustomTheme?.id ?? null,
       previewExpiresAt: previewExpiresAtMs,
       previewExpiresAtMs,
       startThemePreview,
@@ -763,6 +1066,14 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
       isDark,
       toggleTheme,
       setTheme,
+      performanceMode,
+      setPerformanceMode,
+      effectiveReducedMotion,
+      effectBudget,
+      maxParticles: effectBudget.maxParticles,
+      enable3D: effectBudget.enable3D,
+      enableHeavyShaders: effectBudget.enableHeavyShaders,
+      targetFps: effectBudget.targetFps,
     }),
     [
       settings,
@@ -772,6 +1083,9 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
       activeThemeMeta,
       persistedTheme,
       previewTheme,
+      activeCustomThemeId,
+      persistedCustomThemeId,
+      previewCustomTheme,
       previewExpiresAtMs,
       startThemePreview,
       stopThemePreview,
@@ -782,6 +1096,10 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
       isDark,
       toggleTheme,
       setTheme,
+      performanceMode,
+      setPerformanceMode,
+      effectiveReducedMotion,
+      effectBudget,
     ]
   );
 

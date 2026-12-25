@@ -1,10 +1,16 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Canvas, useFrame } from '@react-three/fiber';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import { Html, OrbitControls } from '@react-three/drei';
 import * as THREE from 'three';
-import { Activity, Dna, Microscope, Pause, Play, RefreshCw } from 'lucide-react';
+import { Activity, Dna, Microscope, Pause, Play, RefreshCw, RotateCcw } from 'lucide-react';
 import type { LabEngineProps } from '@/labs-catalog/types';
 import { simComputeSync } from '@/labs-catalog/wasmBridge';
+import {
+  attachWebGLContextLossGuard,
+  useCanvasViewport,
+  type CanvasFrameInfo,
+} from '@/hooks/useCanvasViewport';
+import { clamp, safeDiv, safeMod } from '../labMath';
 
 type BioAnatomyMode = 'cell' | 'dna' | 'mitosis' | 'circulation';
 
@@ -51,22 +57,45 @@ function pickParam(params: Record<string, number>, keys: string[], fallback: num
   return fallback;
 }
 
+function SceneDisposeGuard() {
+  const { scene } = useThree();
+  useEffect(() => {
+    return () => {
+      scene.traverse((obj) => {
+        if (obj instanceof THREE.Mesh || obj instanceof THREE.Line) {
+          obj.geometry?.dispose();
+          const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+          for (const mat of mats) {
+            if (!mat) continue;
+            const std = mat as THREE.MeshStandardMaterial;
+            std.map?.dispose?.();
+            mat.dispose();
+          }
+        }
+      });
+    };
+  }, [scene]);
+  return null;
+}
+
 function Cell3DScene({
   isProkaryote,
   selectedId,
   onSelect,
+  autoSpin,
   reduceMotion,
 }: {
   isProkaryote: boolean;
   selectedId: string;
   onSelect: (id: string) => void;
+  autoSpin: boolean;
   reduceMotion: boolean;
 }) {
   const grpRef = useRef<THREE.Group>(null);
   const items = isProkaryote ? PROKARYOTE_ORGANELLES : EUKARYOTE_ORGANELLES;
 
   useFrame((_, dt) => {
-    if (grpRef.current && !reduceMotion) {
+    if (grpRef.current && autoSpin && !reduceMotion) {
       grpRef.current.rotation.y += dt * 0.26;
     }
   });
@@ -124,9 +153,11 @@ function Cell3DScene({
 
 function Dna3DScene({
   unzipProgress,
+  autoSpin,
   reduceMotion,
 }: {
   unzipProgress: number;
+  autoSpin: boolean;
   reduceMotion: boolean;
 }) {
   const grpRef = useRef<THREE.Group>(null);
@@ -144,7 +175,7 @@ function Dna3DScene({
   }, []);
 
   useFrame((_, dt) => {
-    if (grpRef.current && !reduceMotion) {
+    if (grpRef.current && autoSpin && !reduceMotion) {
       grpRef.current.rotation.y += dt * 0.45;
     }
   });
@@ -213,6 +244,7 @@ function Dna3DScene({
 export const BioCellAnatomy3DEngine: React.FC<LabEngineProps> = ({
   item,
   params,
+  setParam,
   reduceMotion,
   isDark,
   onEngineEvent,
@@ -235,10 +267,21 @@ export const BioCellAnatomy3DEngine: React.FC<LabEngineProps> = ({
   const [isProkaryote, setIsProkaryote] = useState(initialMode.prokaryote);
   const [selectedOrgId, setSelectedOrgId] = useState<string>(initialMode.prokaryote ? 'nucleoid' : 'nucleus');
   const [playing, setPlaying] = useState(!reduceMotion);
+  const [autoSpin, setAutoSpin] = useState(!reduceMotion);
   const [mitosisProgress, setMitosisProgress] = useState(0.45);
   const [unzipProgress, setUnzipProgress] = useState(0.42);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [contextLost, setContextLost] = useState(false);
+  const [canvasKey, setCanvasKey] = useState(0);
   const mitosisProgRef = useRef(0.45);
+  const frameCountRef = useRef(0);
+  const contextCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      contextCleanupRef.current?.();
+      contextCleanupRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     setMode(initialMode.mode);
@@ -246,11 +289,11 @@ export const BioCellAnatomy3DEngine: React.FC<LabEngineProps> = ({
     setSelectedOrgId(initialMode.prokaryote ? 'nucleoid' : 'nucleus');
   }, [initialMode]);
 
-  const bpm = Math.max(40, Math.min(180, pickParam(params, ['heart_rate', 'bpm', 'pulse', 'f'], 72)));
+  const bpm = clamp(pickParam(params, ['heart_rate', 'bpm', 'pulse', 'f'], 72), 40, 180);
   const paramProgress = pickParam(params, ['progress', 'stage', 'phase', 'unzip', 't'], -1);
 
-  const effectiveUnzip = paramProgress >= 0 ? Math.max(0, Math.min(1, paramProgress > 1 ? paramProgress / 100 : paramProgress)) : unzipProgress;
-  const effectiveMitosis = paramProgress >= 0 ? Math.max(0, Math.min(1, paramProgress > 4 ? paramProgress / 100 : paramProgress / 4)) : mitosisProgress;
+  const effectiveUnzip = paramProgress >= 0 ? clamp(paramProgress > 1 ? paramProgress / 100 : paramProgress, 0, 1) : unzipProgress;
+  const effectiveMitosis = paramProgress >= 0 ? clamp(paramProgress > 4 ? paramProgress / 100 : paramProgress / 4, 0, 1) : mitosisProgress;
 
   useEffect(() => {
     mitosisProgRef.current = effectiveMitosis;
@@ -275,36 +318,23 @@ export const BioCellAnatomy3DEngine: React.FC<LabEngineProps> = ({
     };
   }, []);
 
-  // 2D Canvas loop for Mitosis & Human Heart/Circulation ECG
-  useEffect(() => {
-    if (mode !== 'mitosis' && mode !== 'circulation') return;
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
+  // 2D Canvas draw callback managed by useCanvasViewport (zero getBoundingClientRect in rAF)
+  const draw2DFrame = useCallback(
+    (ctx: CanvasRenderingContext2D, frame: CanvasFrameInfo) => {
+      if (mode !== 'mitosis' && mode !== 'circulation') return;
+      const W = Math.max(320, frame.width);
+      const H = Math.max(300, frame.height);
+      const timeSec = frame.time;
+      const animateStep = frame.isAnimating && !reduceMotion;
 
-    let rafId = 0;
-    let timeSec = 0;
-    let frameCount = 0;
-
-    const draw = () => {
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const rect = canvas.getBoundingClientRect();
-      const W = Math.max(320, rect.width);
-      const H = Math.max(300, rect.height);
-      if (canvas.width !== Math.round(W * dpr) || canvas.height !== Math.round(H * dpr)) {
-        canvas.width = Math.round(W * dpr);
-        canvas.height = Math.round(H * dpr);
-      }
-      ctx.save();
-      ctx.scale(dpr, dpr);
       ctx.fillStyle = isDark ? '#020617' : '#f8fafc';
       ctx.fillRect(0, 0, W, H);
 
       if (mode === 'mitosis') {
-        if (playing && !reduceMotion && paramProgress < 0) {
-          mitosisProgRef.current = (mitosisProgRef.current + 0.0022) % 1;
-          if (frameCount % 8 === 0) {
+        if (animateStep && playing && paramProgress < 0) {
+          mitosisProgRef.current = safeMod(mitosisProgRef.current + frame.dt * 0.135, 1);
+          frameCountRef.current += 1;
+          if (frameCountRef.current % 8 === 0) {
             setMitosisProgress(mitosisProgRef.current);
           }
         }
@@ -312,8 +342,8 @@ export const BioCellAnatomy3DEngine: React.FC<LabEngineProps> = ({
 
         const cx = W * 0.5;
         const cy = H * 0.5;
-        const stretch = localProg > 0.6 ? (localProg - 0.6) * 2.5 : 0; // 0..1
-        const pinch = localProg > 0.72 ? (localProg - 0.72) / 0.28 : 0;
+        const stretch = localProg > 0.6 ? (localProg - 0.6) * 2.5 : 0;
+        const pinch = localProg > 0.72 ? safeDiv(localProg - 0.72, 0.28, 0) : 0;
         const sep = Math.min(95, stretch * 95);
 
         // Cell membrane (pinching into two daughter cells)
@@ -330,7 +360,7 @@ export const BioCellAnatomy3DEngine: React.FC<LabEngineProps> = ({
           });
         } else {
           ctx.beginPath();
-          ctx.ellipse(cx, cy, 110 + sep * 0.7, 92 - pinch * 18, 0, 0, Math.PI * 2);
+          ctx.ellipse(cx, cy, 110 + sep * 0.7, Math.max(20, 92 - pinch * 18), 0, 0, Math.PI * 2);
           ctx.fill();
           ctx.stroke();
         }
@@ -366,12 +396,10 @@ export const BioCellAnatomy3DEngine: React.FC<LabEngineProps> = ({
           ctx.lineCap = 'round';
 
           if (localProg < 0.55) {
-            // Interphase -> Prophase -> Metaphase alignment
-            const align = Math.min(1, Math.max(0, (localProg - 0.15) / 0.3));
+            const align = clamp(safeDiv(localProg - 0.15, 0.3, 0), 0, 1);
             const randX = Math.sin(i * 2.1) * 42 * (1 - align);
             const px = cx + randX;
             const py = cy + yOff * (0.6 + 0.4 * align);
-            // X-shaped sister chromatids
             ctx.beginPath();
             ctx.moveTo(px - 9, py - 10);
             ctx.lineTo(px + 9, py + 10);
@@ -379,16 +407,13 @@ export const BioCellAnatomy3DEngine: React.FC<LabEngineProps> = ({
             ctx.lineTo(px - 9, py + 10);
             ctx.stroke();
           } else {
-            // Anaphase -> Telophase separation to opposite poles
-            const pull = Math.min(1, (localProg - 0.55) / 0.32);
+            const pull = clamp(safeDiv(localProg - 0.55, 0.32, 0), 0, 1);
             const dx = 12 + pull * (poleOffset - 30);
-            // Left chromatid
             ctx.beginPath();
             ctx.moveTo(cx - dx + 8, cy + yOff - 8);
             ctx.lineTo(cx - dx, cy + yOff);
             ctx.lineTo(cx - dx + 8, cy + yOff + 8);
             ctx.stroke();
-            // Right chromatid
             ctx.beginPath();
             ctx.moveTo(cx + dx - 8, cy + yOff - 8);
             ctx.lineTo(cx + dx, cy + yOff);
@@ -399,28 +424,24 @@ export const BioCellAnatomy3DEngine: React.FC<LabEngineProps> = ({
         ctx.lineCap = 'butt';
       } else {
         // HUMAN HEART & DOUBLE CIRCULATION + LIVE ECG
-        const freq = bpm / 60;
-        const beatPhase = (timeSec * freq) % 1;
+        const freq = safeDiv(bpm, 60, 1.2);
+        const beatPhase = safeMod(timeSec * freq, 1);
         const pulse = Math.exp(-Math.pow((beatPhase - 0.18) / 0.07, 2)) * 0.12;
         const cx = W * 0.33;
         const cy = H * 0.46;
 
-        // Pulmonary Loop (Top - Blue to Red) & Systemic Loop (Bottom - Red to Blue)
         ctx.lineWidth = 6;
-        // Systemic arterial (left side red)
         ctx.strokeStyle = 'rgba(239, 68, 68, 0.55)';
         ctx.beginPath();
         ctx.ellipse(cx + 8, cy + 48, 108, 62, 0, 0, Math.PI);
         ctx.stroke();
-        // Pulmonary loop (top blue->red)
         ctx.strokeStyle = 'rgba(59, 130, 246, 0.55)';
         ctx.beginPath();
         ctx.ellipse(cx, cy - 52, 86, 46, 0, Math.PI, Math.PI * 2);
         ctx.stroke();
 
-        // Moving RBCs along loops
         for (let i = 0; i < 12; i++) {
-          const u = ((i / 12 + timeSec * freq * 0.32) % 1);
+          const u = safeMod(i / 12 + timeSec * freq * 0.32, 1);
           const ang = u * Math.PI * 2;
           const bx = cx + Math.cos(ang) * 102;
           const by = cy + Math.sin(ang) * 84;
@@ -430,17 +451,14 @@ export const BioCellAnatomy3DEngine: React.FC<LabEngineProps> = ({
           ctx.fill();
         }
 
-        // 4-Chamber Heart stylized icon pulsing
-        const sc = 1 + (reduceMotion ? 0 : pulse);
+        const sc = 1 + (!animateStep ? 0 : pulse);
         ctx.save();
         ctx.translate(cx, cy);
         ctx.scale(sc, sc);
-        // Right atrium + ventricle (blue - deoxygenated)
         ctx.fillStyle = '#2563eb';
         ctx.beginPath();
         ctx.roundRect(-34, -30, 32, 62, 12);
         ctx.fill();
-        // Left atrium + ventricle (red - oxygenated)
         ctx.fillStyle = '#dc2626';
         ctx.beginPath();
         ctx.roundRect(2, -30, 34, 66, 12);
@@ -461,9 +479,8 @@ export const BioCellAnatomy3DEngine: React.FC<LabEngineProps> = ({
         ctx.fillText('TT', 12, 20);
         ctx.restore();
 
-        // Right Half: Real-time ECG (P-QRS-T) Trace
         const ex0 = W * 0.56;
-        const ew = W - ex0 - 18;
+        const ew = Math.max(80, W - ex0 - 18);
         const ey = H * 0.48;
 
         ctx.fillStyle = isDark ? '#0f172a' : '#ffffff';
@@ -483,9 +500,8 @@ export const BioCellAnatomy3DEngine: React.FC<LabEngineProps> = ({
         ctx.beginPath();
         const samples = 120;
         for (let i = 0; i < samples; i++) {
-          const u = i / (samples - 1);
-          const cyc = ((u * 2.2 - timeSec * freq * 0.45) % 1 + 1) % 1;
-          // Synthetic P-QRS-T wave
+          const u = safeDiv(i, samples - 1, 0);
+          const cyc = safeMod(u * 2.2 - timeSec * freq * 0.45, 1);
           const pWave = 0.14 * Math.exp(-Math.pow((cyc - 0.18) / 0.035, 2));
           const qWave = -0.16 * Math.exp(-Math.pow((cyc - 0.30) / 0.014, 2));
           const rWave = 1.0 * Math.exp(-Math.pow((cyc - 0.33) / 0.015, 2));
@@ -503,20 +519,41 @@ export const BioCellAnatomy3DEngine: React.FC<LabEngineProps> = ({
         ctx.font = '10px ui-sans-serif, system-ui';
         ctx.fillText('Vòng tuần hoàn phổi (Phổi ↔ Tim) & Vòng tuần hoàn lớn', ex0 + 12, H - 40);
       }
+    },
+    [mode, isDark, reduceMotion, playing, paramProgress, bpm],
+  );
 
-      ctx.restore();
-      frameCount += 1;
-      if (!reduceMotion && (mode === 'circulation' || playing)) {
-        timeSec += 0.016;
-        rafId = window.requestAnimationFrame(draw);
-      }
-    };
+  const is3D = mode === 'cell' || mode === 'dna';
+  const viewport = useCanvasViewport({
+    playing: !reduceMotion && (is3D ? autoSpin && !contextLost : playing),
+    defaultWidth: 640,
+    defaultHeight: 370,
+    onFrame: is3D ? undefined : draw2DFrame,
+  });
+  const effectiveReduce = reduceMotion || viewport.effectiveReducedMotion;
 
-    draw();
-    return () => {
-      if (rafId) window.cancelAnimationFrame(rafId);
-    };
-  }, [mode, isDark, reduceMotion, playing, paramProgress, bpm, playing ? 0 : effectiveMitosis]);
+  useEffect(() => {
+    if (!is3D) {
+      viewport.redraw();
+    }
+  }, [is3D, draw2DFrame, effectiveMitosis, viewport.redraw]);
+
+  const handleLocalReset = () => {
+    setMode(initialMode.mode);
+    setIsProkaryote(initialMode.prokaryote);
+    setSelectedOrgId(initialMode.prokaryote ? 'nucleoid' : 'nucleus');
+    setPlaying(!effectiveReduce);
+    setAutoSpin(!effectiveReduce);
+    setMitosisProgress(0.45);
+    setUnzipProgress(0.42);
+    mitosisProgRef.current = 0.45;
+    setContextLost(false);
+    setCanvasKey((k) => k + 1);
+    for (const p of item.preset_params) {
+      setParam(p.key, p.default);
+    }
+    viewport.resetClock();
+  };
 
   const activeOrganelles = isProkaryote ? PROKARYOTE_ORGANELLES : EUKARYOTE_ORGANELLES;
   const selectedOrg = activeOrganelles.find((o) => o.id === selectedOrgId) ?? activeOrganelles[0];
@@ -563,75 +600,137 @@ export const BioCellAnatomy3DEngine: React.FC<LabEngineProps> = ({
           ))}
         </div>
 
-        {mode === 'cell' && (
-          <div className="flex items-center gap-1">
-            <button
-              type="button"
-              onClick={() => {
-                setIsProkaryote(false);
-                setSelectedOrgId('nucleus');
-              }}
-              className={`px-2 py-1 rounded-md text-[11px] font-semibold ${
-                !isProkaryote ? 'bg-sky-500 text-white' : isDark ? 'bg-slate-800' : 'bg-slate-200'
-              }`}
-            >
-              Nhân thực
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setIsProkaryote(true);
-                setSelectedOrgId('nucleoid');
-              }}
-              className={`px-2 py-1 rounded-md text-[11px] font-semibold ${
-                isProkaryote ? 'bg-sky-500 text-white' : isDark ? 'bg-slate-800' : 'bg-slate-200'
-              }`}
-            >
-              Nhân sơ
-            </button>
-          </div>
-        )}
+        <div className="flex flex-wrap items-center gap-1.5">
+          {mode === 'cell' && (
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setIsProkaryote(false);
+                  setSelectedOrgId('nucleus');
+                }}
+                className={`px-2 py-1 rounded-md text-[11px] font-semibold ${
+                  !isProkaryote ? 'bg-sky-500 text-white' : isDark ? 'bg-slate-800' : 'bg-slate-200'
+                }`}
+              >
+                Nhân thực
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsProkaryote(true);
+                  setSelectedOrgId('nucleoid');
+                }}
+                className={`px-2 py-1 rounded-md text-[11px] font-semibold ${
+                  isProkaryote ? 'bg-sky-500 text-white' : isDark ? 'bg-slate-800' : 'bg-slate-200'
+                }`}
+              >
+                Nhân sơ
+              </button>
+            </div>
+          )}
 
-        {(mode === 'mitosis' || mode === 'circulation') && (
+          {is3D ? (
+            <button
+              type="button"
+              onClick={() => setAutoSpin((s) => !s)}
+              disabled={effectiveReduce}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border ${
+                isDark ? 'border-slate-700 hover:bg-slate-800' : 'border-slate-300 hover:bg-slate-100'
+              } disabled:opacity-40`}
+            >
+              {autoSpin && !effectiveReduce ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+              {autoSpin ? 'Dừng xoay' : 'Tự xoay'}
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setPlaying((p) => !p)}
+              disabled={effectiveReduce}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border ${
+                isDark ? 'border-slate-700 hover:bg-slate-800' : 'border-slate-300 hover:bg-slate-100'
+              } disabled:opacity-40`}
+            >
+              {playing && !effectiveReduce ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+              {playing ? 'Tạm dừng' : 'Chạy'}
+            </button>
+          )}
+
           <button
             type="button"
-            onClick={() => setPlaying((p) => !p)}
-            disabled={reduceMotion}
-            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border ${
+            onClick={handleLocalReset}
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border ${
               isDark ? 'border-slate-700 hover:bg-slate-800' : 'border-slate-300 hover:bg-slate-100'
-            } disabled:opacity-40`}
+            }`}
+            title="Đặt lại mô phỏng sinh học"
           >
-            {playing && !reduceMotion ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-            {playing ? 'Tạm dừng' : 'Chạy'}
+            <RotateCcw className="w-3.5 h-3.5" /> Đặt lại
           </button>
-        )}
+        </div>
       </div>
 
       {/* Main Stage */}
-      <div className="relative h-[350px] sm:h-[390px] w-full">
-        {mode === 'cell' || mode === 'dna' ? (
-          <Canvas camera={{ position: [0, 0.8, 5.2], fov: 46 }} dpr={[1, 2]}>
-            <color attach="background" args={[isDark ? '#020617' : '#f1f5f9']} />
-            <ambientLight intensity={0.75} />
-            <directionalLight position={[5, 6, 6]} intensity={1.2} />
-            <pointLight position={[-5, -4, -3]} intensity={0.55} color="#10b981" />
-            {mode === 'cell' ? (
-              <Cell3DScene
-                isProkaryote={isProkaryote}
-                selectedId={selectedOrgId}
-                onSelect={(id) => {
-                  setSelectedOrgId(id);
-                  onEngineEvent?.('organelle_selected', { id });
+      <div ref={viewport.containerRef} className="relative h-[350px] sm:h-[390px] w-full">
+        {is3D ? (
+          contextLost ? (
+            <div className="flex h-full w-full flex-col items-center justify-center gap-3 p-6 text-center text-xs">
+              <p className="font-semibold text-amber-400">
+                Ngữ cảnh đồ họa WebGL tạm thời bị gián đoạn.
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setContextLost(false);
+                  setCanvasKey((k) => k + 1);
                 }}
-                reduceMotion={reduceMotion}
-              />
-            ) : (
-              <Dna3DScene unzipProgress={effectiveUnzip} reduceMotion={reduceMotion} />
-            )}
-            <OrbitControls enableDamping={!reduceMotion} minDistance={2.8} maxDistance={10} />
-          </Canvas>
+                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 font-semibold text-slate-950 hover:bg-emerald-600"
+              >
+                <RotateCcw className="h-3.5 w-3.5" /> Khởi động lại khung hình 3D
+              </button>
+            </div>
+          ) : (
+            <Canvas
+              key={canvasKey}
+              frameloop={viewport.frameloop}
+              camera={{ position: [0, 0.8, 5.2], fov: 46 }}
+              dpr={[1, viewport.dpr]}
+              onCreated={({ gl }) => {
+                contextCleanupRef.current?.();
+                contextCleanupRef.current = attachWebGLContextLossGuard(
+                  gl.domElement,
+                  () => setContextLost(true),
+                  () => setContextLost(false),
+                );
+              }}
+            >
+              <SceneDisposeGuard />
+              <color attach="background" args={[isDark ? '#020617' : '#f1f5f9']} />
+              <ambientLight intensity={0.75} />
+              <directionalLight position={[5, 6, 6]} intensity={1.2} />
+              <pointLight position={[-5, -4, -3]} intensity={0.55} color="#10b981" />
+              {mode === 'cell' ? (
+                <Cell3DScene
+                  isProkaryote={isProkaryote}
+                  selectedId={selectedOrgId}
+                  onSelect={(id) => {
+                    setSelectedOrgId(id);
+                    onEngineEvent?.('organelle_selected', { id });
+                  }}
+                  autoSpin={autoSpin}
+                  reduceMotion={effectiveReduce}
+                />
+              ) : (
+                <Dna3DScene
+                  unzipProgress={effectiveUnzip}
+                  autoSpin={autoSpin}
+                  reduceMotion={effectiveReduce}
+                />
+              )}
+              <OrbitControls enableDamping={!effectiveReduce} minDistance={2.8} maxDistance={10} />
+            </Canvas>
+          )
         ) : (
-          <canvas ref={canvasRef} className="w-full h-full block" />
+          <canvas ref={viewport.canvasRef} className="w-full h-full block" />
         )}
       </div>
 

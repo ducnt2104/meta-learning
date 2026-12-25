@@ -30,30 +30,42 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks(id) {
+          const normalized = id.replace(/\\/g, '/');
           if (
-            id.includes('node_modules/react/') ||
-            id.includes('node_modules/react-dom/') ||
-            id.includes('node_modules/react-router-dom/') ||
-            id.includes('node_modules/react-router/') ||
-            id.includes('node_modules/scheduler/')
+            normalized.includes('node_modules/react/') ||
+            normalized.includes('node_modules/react-dom/') ||
+            normalized.includes('node_modules/react-router-dom/') ||
+            normalized.includes('node_modules/react-router/') ||
+            normalized.includes('node_modules/scheduler/') ||
+            normalized.includes('vite/preload-helper')
           ) {
             return 'vendor';
           }
-          if (id.includes('node_modules/framer-motion/')) return 'motion';
+          if (normalized.includes('node_modules/lucide-react/')) return 'icons';
+          if (normalized.includes('node_modules/framer-motion/')) return 'motion';
           if (
-            id.includes('node_modules/three/') ||
-            id.includes('node_modules/@react-three/') ||
-            id.includes('node_modules/three-stdlib/') ||
-            id.includes('node_modules/troika-')
+            normalized.includes('node_modules/three/') ||
+            normalized.includes('node_modules/@react-three/') ||
+            normalized.includes('node_modules/three-stdlib/') ||
+            normalized.includes('node_modules/troika-')
           ) {
             return 'three';
           }
-          if (id.includes('node_modules/recharts/') || id.includes('node_modules/d3-')) return 'charts';
-          if (id.includes('node_modules/katex/')) return 'math';
-          if (id.includes('node_modules/xlsx/')) return 'xlsx';
-          if (/[/\\]src[/\\]catalog[/\\]/.test(id)) return 'shop-catalog';
-          if (/[/\\]src[/\\]effects[/\\]/.test(id)) return 'effects-engine';
-          if (id.includes('vite/preload-helper')) return 'vendor';
+          if (normalized.includes('node_modules/jsxgraph/')) return 'jsxgraph';
+          if (normalized.includes('node_modules/mathlive/')) return 'mathlive';
+          if (normalized.includes('node_modules/mermaid/')) return 'mermaid';
+          if (
+            normalized.includes('node_modules/recharts/') ||
+            normalized.includes('node_modules/d3-') ||
+            normalized.includes('node_modules/victory-vendor/')
+          ) {
+            return 'charts';
+          }
+          if (normalized.includes('node_modules/katex/')) return 'math';
+          if (normalized.includes('node_modules/xlsx/')) return 'xlsx';
+          if (normalized.includes('/src/catalog/phase2Expansion.ts')) return 'shop-catalog-p2';
+          if (normalized.includes('/src/catalog/')) return 'shop-catalog';
+          if (normalized.includes('/src/effects/')) return 'effects-engine';
         },
       },
     },

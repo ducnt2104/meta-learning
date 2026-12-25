@@ -1,8 +1,10 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Flame, Gauge, Pause, Play, RotateCcw } from 'lucide-react';
 import type { LabEngineProps } from '@/labs-catalog/types';
 import { formatLabNumber } from '@/labs-catalog/expr';
 import { simEvalF32Sync } from '@/labs-catalog/wasmBridge';
+import { useCanvasViewport, type CanvasFrameInfo } from '@/hooks/useCanvasViewport';
+import { clamp, rk4Step, safeDiv, safeMod, safeSqrt, sanitizeFinite } from '../labMath';
 
 type MechMode = 'projectile' | 'pendulum' | 'double_pendulum' | 'spring' | 'collision_2d';
 
@@ -37,14 +39,6 @@ function detectMechMode(scene: string): MechMode {
   if (s.includes('spring') || s.includes('harmonic') || s.includes('lo_xo') || s.includes('dao_dong')) return 'spring';
   if (s.includes('collision') || s.includes('va_cham') || s.includes('momentum') || s.includes('dong_luong')) return 'collision_2d';
   return 'projectile';
-}
-
-function rk4Step(t: number, y: number[], dt: number, deriv: (t: number, s: number[]) => number[]): number[] {
-  const k1 = deriv(t, y);
-  const k2 = deriv(t + 0.5 * dt, y.map((v, i) => v + 0.5 * dt * k1[i]));
-  const k3 = deriv(t + 0.5 * dt, y.map((v, i) => v + 0.5 * dt * k2[i]));
-  const k4 = deriv(t + dt, y.map((v, i) => v + dt * k3[i]));
-  return y.map((v, i) => v + (dt / 6) * (k1[i] + 2 * k2[i] + 2 * k3[i] + k4[i]));
 }
 
 function drawVectorArrow(
@@ -95,10 +89,9 @@ export const PhysicsMechanicsEngine: React.FC<LabEngineProps> = ({
   const [timeScale, setTimeScale] = useState(1);
   const [energyView, setEnergyView] = useState({ ke: 0, pe: 0, total: 1, t: 0 });
 
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const sizeRef = useRef({ w: 680, h: 380 });
   const simTimeRef = useRef(0);
+  const hudTickRef = useRef(0);
+  const lastHudRef = useRef({ t: -1, ke: -1, pe: -1 });
 
   useEffect(() => {
     setMode(initialMode);
@@ -186,18 +179,18 @@ export const PhysicsMechanicsEngine: React.FC<LabEngineProps> = ({
           frames.push({ t, x: a1, y: 0, vx: a2, vy: 0, ke: a3, pe: a4 });
         } else if (mode === 'double_pendulum') {
           const prev = frames[i - 1];
-          const vx1 = prev ? (a1 - prev.x) / dt : 0;
-          const vy1 = prev ? (a2 - prev.y) / dt : 0;
-          const vx2 = prev && prev.x2 !== undefined ? (a3 - prev.x2) / dt : 0;
-          const vy2 = prev && prev.y2 !== undefined ? (a4 - prev.y2) / dt : 0;
+          const vx1 = prev ? safeDiv(a1 - prev.x, dt, 0) : 0;
+          const vy1 = prev ? safeDiv(a2 - prev.y, dt, 0) : 0;
+          const vx2 = prev && prev.x2 !== undefined ? safeDiv(a3 - prev.x2, dt, 0) : 0;
+          const vy2 = prev && prev.y2 !== undefined ? safeDiv(a4 - prev.y2, dt, 0) : 0;
           const ke = 0.5 * p.mass * (vx1 * vx1 + vy1 * vy1) + 0.5 * p.m2 * (vx2 * vx2 + vy2 * vy2);
           const pe = p.mass * p.g * (a2 + p.length) + p.m2 * p.g * (a4 + p.length + p.l2);
           frames.push({ t, x: a1, y: a2, vx: vx1, vy: vy1, x2: a3, y2: a4, ke, pe: Math.max(0, pe) });
         } else {
           // collision_2d
           const prev = frames[i - 1];
-          const vx1 = prev ? (a1 - prev.x) / dt : p.v1x;
-          const vx2 = prev && prev.x2 !== undefined ? (a3 - prev.x2) / dt : p.v2x;
+          const vx1 = prev ? safeDiv(a1 - prev.x, dt, p.v1x) : p.v1x;
+          const vx2 = prev && prev.x2 !== undefined ? safeDiv(a3 - prev.x2, dt, p.v2x) : p.v2x;
           const ke = 0.5 * p.mass * vx1 * vx1 + 0.5 * p.m2 * vx2 * vx2;
           frames.push({ t, x: a1, y: a2, vx: vx1, vy: vx2, x2: a3, y2: a4, ke, pe: 0 });
         }
@@ -209,9 +202,9 @@ export const PhysicsMechanicsEngine: React.FC<LabEngineProps> = ({
       if (mode === 'projectile') {
         const rad = (p.angleDeg * Math.PI) / 180;
         let s = [0, p.y0, p.v0 * Math.cos(rad), p.v0 * Math.sin(rad)];
-        const deriv = (_t: number, st: number[]) => {
+        const deriv = (st: readonly number[]) => {
           const sp = Math.hypot(st[2], st[3]);
-          const d = (p.dragK / p.mass) * sp;
+          const d = safeDiv(p.dragK, p.mass, 0) * sp;
           return [st[2], st[3], -d * st[2], -p.g - d * st[3]];
         };
         for (let i = 0; i < steps; i++) {
@@ -219,9 +212,9 @@ export const PhysicsMechanicsEngine: React.FC<LabEngineProps> = ({
           const ke = 0.5 * p.mass * (s[2] * s[2] + s[3] * s[3]);
           const pe = p.mass * p.g * Math.max(0, s[1]);
           frames.push({ t, x: s[0], y: Math.max(0, s[1]), vx: s[2], vy: s[3], ke, pe });
-          const next = rk4Step(t, s, dt, deriv);
+          const next = rk4Step(s, dt, deriv);
           if (next[1] <= 0 && i > 0) {
-            const frac = Math.max(0, Math.min(1, s[1] / Math.max(1e-6, s[1] - next[1])));
+            const frac = clamp(safeDiv(s[1], s[1] - next[1], 0), 0, 1);
             frames.push({
               t: t + frac * dt,
               x: s[0] + frac * (next[0] - s[0]),
@@ -237,7 +230,8 @@ export const PhysicsMechanicsEngine: React.FC<LabEngineProps> = ({
         }
       } else if (mode === 'pendulum') {
         let s = [(p.theta0Deg * Math.PI) / 180, 0];
-        const deriv = (_t: number, st: number[]) => [st[1], -(p.g / p.length) * Math.sin(st[0]) - p.damping * st[1]];
+        const gOverL = safeDiv(p.g, p.length, 9.81);
+        const deriv = (st: readonly number[]) => [st[1], -gOverL * Math.sin(st[0]) - p.damping * st[1]];
         for (let i = 0; i < steps; i++) {
           const t = i * dt;
           const x = p.length * Math.sin(s[0]);
@@ -245,19 +239,27 @@ export const PhysicsMechanicsEngine: React.FC<LabEngineProps> = ({
           const ke = 0.5 * p.mass * (p.length * s[1]) ** 2;
           const pe = p.mass * p.g * p.length * (1 - Math.cos(s[0]));
           frames.push({ t, x, y, vx: s[1], vy: s[0], ke, pe });
-          s = rk4Step(t, s, dt, deriv);
+          s = rk4Step(s, dt, deriv);
         }
       } else if (mode === 'double_pendulum') {
         let s = [(p.theta0Deg * Math.PI) / 180, 0, (p.theta2Deg * Math.PI) / 180, 0];
         const { length: l1, l2, mass: m1, m2, g } = p;
-        const deriv = (_t: number, st: number[]) => {
+        const deriv = (st: readonly number[]) => {
           const [t1, w1, t2, w2] = st;
           const del = t1 - t2;
           const sd = Math.sin(del);
           const cd = Math.cos(del);
           const den = 2 * m1 + m2 - m2 * Math.cos(2 * del);
-          const a1 = (-g * (2 * m1 + m2) * Math.sin(t1) - m2 * g * Math.sin(t1 - 2 * t2) - 2 * sd * m2 * (w2 * w2 * l2 + w1 * w1 * l1 * cd)) / (l1 * den);
-          const a2 = (2 * sd * (w1 * w1 * l1 * (m1 + m2) + g * (m1 + m2) * Math.cos(t1) + w2 * w2 * l2 * m2 * cd)) / (l2 * den);
+          const a1 = safeDiv(
+            -g * (2 * m1 + m2) * Math.sin(t1) - m2 * g * Math.sin(t1 - 2 * t2) - 2 * sd * m2 * (w2 * w2 * l2 + w1 * w1 * l1 * cd),
+            l1 * den,
+            0
+          );
+          const a2 = safeDiv(
+            2 * sd * (w1 * w1 * l1 * (m1 + m2) + g * (m1 + m2) * Math.cos(t1) + w2 * w2 * l2 * m2 * cd),
+            l2 * den,
+            0
+          );
           return [w1, a1, w2, a2];
         };
         for (let i = 0; i < steps; i++) {
@@ -273,17 +275,19 @@ export const PhysicsMechanicsEngine: React.FC<LabEngineProps> = ({
           const ke = 0.5 * m1 * (vx1 * vx1 + vy1 * vy1) + 0.5 * m2 * (vx2 * vx2 + vy2 * vy2);
           const pe = m1 * g * (y1 + l1) + m2 * g * (y2 + l1 + l2);
           frames.push({ t, x: x1, y: y1, vx: vx1, vy: vy1, x2, y2, ke, pe: Math.max(0, pe) });
-          s = rk4Step(t, s, dt, deriv);
+          s = rk4Step(s, dt, deriv);
         }
       } else if (mode === 'spring') {
         let s = [p.x0, 0];
-        const deriv = (_t: number, st: number[]) => [st[1], -(p.springK / p.mass) * st[0] - (p.damping / p.mass) * st[1]];
+        const kOverM = safeDiv(p.springK, p.mass, 10);
+        const cOverM = safeDiv(p.damping, p.mass, 0);
+        const deriv = (st: readonly number[]) => [st[1], -kOverM * st[0] - cOverM * st[1]];
         for (let i = 0; i < steps; i++) {
           const t = i * dt;
           const ke = 0.5 * p.mass * s[1] * s[1];
           const pe = 0.5 * p.springK * s[0] * s[0];
           frames.push({ t, x: s[0], y: 0, vx: s[1], vy: 0, ke, pe });
-          s = rk4Step(t, s, dt, deriv);
+          s = rk4Step(s, dt, deriv);
         }
       } else {
         let x1 = -3.2;
@@ -292,6 +296,7 @@ export const PhysicsMechanicsEngine: React.FC<LabEngineProps> = ({
         let vx2 = p.v2x;
         const r1 = 0.45 + Math.min(0.35, p.mass * 0.06);
         const r2 = 0.45 + Math.min(0.35, p.m2 * 0.06);
+        const invMassSum = safeDiv(1, p.mass, 1) + safeDiv(1, p.m2, 1);
         for (let i = 0; i < 180; i++) {
           const t = i * dt;
           const ke = 0.5 * p.mass * vx1 * vx1 + 0.5 * p.m2 * vx2 * vx2;
@@ -299,9 +304,9 @@ export const PhysicsMechanicsEngine: React.FC<LabEngineProps> = ({
           x1 += vx1 * dt;
           x2 += vx2 * dt;
           if (x2 - x1 <= r1 + r2 && vx2 - vx1 < 0) {
-            const j = (-(1 + p.restitution) * (vx2 - vx1)) / (1 / p.mass + 1 / p.m2);
-            vx1 -= j / p.mass;
-            vx2 += j / p.m2;
+            const j = safeDiv(-(1 + p.restitution) * (vx2 - vx1), invMassSum, 0);
+            vx1 -= safeDiv(j, p.mass, 0);
+            vx2 += safeDiv(j, p.m2, 0);
           }
           if (x1 < -5.2) {
             x1 = -5.2;
@@ -315,56 +320,25 @@ export const PhysicsMechanicsEngine: React.FC<LabEngineProps> = ({
       }
     }
 
-    const totalT = frames.length > 0 ? frames[frames.length - 1].t : 1;
-    const maxEnergy = Math.max(0.1, ...frames.map((f) => f.ke + f.pe));
-    const maxX = Math.max(10, ...frames.map((f) => f.x));
-    const maxY = Math.max(6, ...frames.map((f) => f.y));
+    const totalT = frames.length > 0 ? sanitizeFinite(frames[frames.length - 1].t, 1) : 1;
+    const maxEnergy = Math.max(0.1, ...frames.map((f) => sanitizeFinite(f.ke + f.pe, 0)));
+    const maxX = Math.max(10, ...frames.map((f) => sanitizeFinite(f.x, 0)));
+    const maxY = Math.max(6, ...frames.map((f) => sanitizeFinite(f.y, 0)));
     return { frames, totalT: Math.max(0.2, totalT), maxEnergy, maxX, maxY, usedWasm };
   }, [mode, p]);
 
-  useEffect(() => {
-    const el = containerRef.current;
-    if (!el) return;
-    const ro = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        sizeRef.current = {
-          w: Math.max(280, Math.floor(entry.contentRect.width)),
-          h: Math.max(280, Math.floor(entry.contentRect.height)),
-        };
-      }
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
-
-  useEffect(() => {
-    let rafId = 0;
-    let lastTs = performance.now();
-    let hudTick = 0;
-
-    const draw = (now: number) => {
-      const dt = Math.min(0.05, (now - lastTs) / 1000);
-      lastTs = now;
-      if (playing && !reduceMotion) {
-        simTimeRef.current = (simTimeRef.current + dt * timeScale) % sim.totalT;
+  const onFrame = useCallback(
+    (ctx: CanvasRenderingContext2D, frame: CanvasFrameInfo) => {
+      if (sim.frames.length === 0) return;
+      if (frame.isAnimating) {
+        simTimeRef.current = safeMod(simTimeRef.current + frame.dt * timeScale, sim.totalT, 0);
       }
 
-      const canvas = canvasRef.current;
-      if (!canvas || sim.frames.length === 0) {
-        rafId = requestAnimationFrame(draw);
-        return;
-      }
-      const { w, h } = sizeRef.current;
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
-        canvas.width = Math.floor(w * dpr);
-        canvas.height = Math.floor(h * dpr);
-      }
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
+      const w = frame.width;
+      const h = frame.height;
 
       // Locate interpolated frame
-      const fracIdx = (simTimeRef.current / sim.totalT) * (sim.frames.length - 1);
+      const fracIdx = clamp(safeDiv(simTimeRef.current, sim.totalT, 0), 0, 1) * (sim.frames.length - 1);
       const idx = Math.min(sim.frames.length - 1, Math.max(0, Math.floor(fracIdx)));
       const nxt = Math.min(sim.frames.length - 1, idx + 1);
       const alpha = fracIdx - idx;
@@ -382,13 +356,18 @@ export const PhysicsMechanicsEngine: React.FC<LabEngineProps> = ({
         pe: f0.pe + (f1.pe - f0.pe) * alpha,
       };
 
-      hudTick += 1;
-      if (hudTick % 6 === 0) {
+      hudTickRef.current += 1;
+      const shouldSyncHud =
+        (!frame.isAnimating || hudTickRef.current % 6 === 0) &&
+        (Math.abs(cur.t - lastHudRef.current.t) > 1e-3 ||
+          Math.abs(cur.ke - lastHudRef.current.ke) > 1e-2 ||
+          Math.abs(cur.pe - lastHudRef.current.pe) > 1e-2);
+      if (shouldSyncHud) {
+        lastHudRef.current = { t: cur.t, ke: cur.ke, pe: cur.pe };
         setEnergyView({ ke: cur.ke, pe: cur.pe, total: sim.maxEnergy, t: cur.t });
       }
 
       ctx.save();
-      ctx.scale(dpr, dpr);
       ctx.fillStyle = isDark ? '#0b1120' : '#f8fafc';
       ctx.fillRect(0, 0, w, h);
 
@@ -397,17 +376,17 @@ export const PhysicsMechanicsEngine: React.FC<LabEngineProps> = ({
         const padR = 26;
         const padT = 26;
         const padB = 42;
-        const pw = w - padL - padR;
-        const ph = h - padT - padB;
+        const pw = Math.max(10, w - padL - padR);
+        const ph = Math.max(10, h - padT - padB);
         const rad = (p.angleDeg * Math.PI) / 180;
-        const vacT = (p.v0 * Math.sin(rad) + Math.sqrt((p.v0 * Math.sin(rad)) ** 2 + 2 * p.g * p.y0)) / p.g;
+        const vacT = safeDiv(p.v0 * Math.sin(rad) + safeSqrt((p.v0 * Math.sin(rad)) ** 2 + 2 * p.g * p.y0), p.g, 1);
         const vacRange = p.v0 * Math.cos(rad) * vacT;
-        const vacMaxH = p.y0 + (p.v0 * Math.sin(rad)) ** 2 / (2 * p.g);
-        const worldW = Math.max(sim.maxX, vacRange) * 1.08;
-        const worldH = Math.max(sim.maxY, vacMaxH) * 1.18;
+        const vacMaxH = p.y0 + safeDiv((p.v0 * Math.sin(rad)) ** 2, 2 * p.g, 1);
+        const worldW = Math.max(1, Math.max(sim.maxX, vacRange) * 1.08);
+        const worldH = Math.max(1, Math.max(sim.maxY, vacMaxH) * 1.18);
 
-        const toPx = (x: number) => padL + (x / worldW) * pw;
-        const toPy = (y: number) => padT + ph - (y / worldH) * ph;
+        const toPx = (x: number) => padL + safeDiv(x, worldW, 0) * pw;
+        const toPy = (y: number) => padT + ph - safeDiv(y, worldH, 0) * ph;
 
         // Ground
         ctx.fillStyle = isDark ? '#1e293b' : '#e2e8f0';
@@ -694,16 +673,24 @@ export const PhysicsMechanicsEngine: React.FC<LabEngineProps> = ({
       }
 
       ctx.restore();
-      rafId = requestAnimationFrame(draw);
-    };
+    },
+    [mode, timeScale, isDark, sim, p]
+  );
 
-    rafId = requestAnimationFrame(draw);
-    return () => cancelAnimationFrame(rafId);
-  }, [mode, playing, reduceMotion, timeScale, isDark, sim, p]);
+  const { containerRef, canvasRef, redraw, resetClock } = useCanvasViewport({
+    playing: playing && !reduceMotion,
+    defaultWidth: 680,
+    defaultHeight: 380,
+    onFrame,
+  });
 
-  const kePct = Math.min(100, (energyView.ke / energyView.total) * 100);
-  const pePct = Math.min(100, (energyView.pe / energyView.total) * 100);
-  const totPct = Math.min(100, ((energyView.ke + energyView.pe) / energyView.total) * 100);
+  useEffect(() => {
+    redraw();
+  }, [mode, isDark, sim, p, redraw]);
+
+  const kePct = clamp(safeDiv(energyView.ke, energyView.total, 0) * 100, 0, 100);
+  const pePct = clamp(safeDiv(energyView.pe, energyView.total, 0) * 100, 0, 100);
+  const totPct = clamp(safeDiv(energyView.ke + energyView.pe, energyView.total, 0) * 100, 0, 100);
 
   return (
     <div className={`flex flex-col gap-3 rounded-2xl border p-3 ${isDark ? 'border-slate-800 bg-slate-950/70 text-slate-100' : 'border-slate-200 bg-white text-slate-900'}`}>
@@ -724,6 +711,7 @@ export const PhysicsMechanicsEngine: React.FC<LabEngineProps> = ({
               onClick={() => {
                 setMode(m.id);
                 simTimeRef.current = 0;
+                resetClock();
               }}
               className={`rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors ${
                 mode === m.id
@@ -758,7 +746,9 @@ export const PhysicsMechanicsEngine: React.FC<LabEngineProps> = ({
             type="button"
             onClick={() => {
               simTimeRef.current = 0;
-              setPlaying(true);
+              setTimeScale(1);
+              setPlaying(!reduceMotion);
+              resetClock();
             }}
             className={`rounded-lg p-1.5 text-xs ${isDark ? 'bg-slate-800 hover:bg-slate-700' : 'bg-slate-100 hover:bg-slate-200'}`}
             title="Chạy lại từ t = 0"

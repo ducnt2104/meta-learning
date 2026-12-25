@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { Suspense, lazy, useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import {
   ArrowRight,
@@ -17,13 +17,18 @@ import {
 } from 'lucide-react';
 import { BrandLogo } from '@/components/BrandLogo';
 import { BrandFooter } from '@/components/BrandFooter';
-import { CommandPalette } from '@/components/CommandPalette';
-import { SettingsDrawer } from '@/components/SettingsDrawer';
 import { SeasonalEffects } from '@/components/SeasonalEffects';
 import { FeedbackWidget } from '@/components/FeedbackWidget';
 import { FloatingQuickHub } from '@/components/FloatingQuickHub';
 import { useTheme } from '@/contexts/ThemeContext';
 import { useAuth } from '@/contexts/AuthContext';
+
+const LazyCommandPalette = lazy(() =>
+  import('@/components/CommandPalette').then((m) => ({ default: m.CommandPalette }))
+);
+const LazySettingsDrawer = lazy(() =>
+  import('@/components/SettingsDrawer').then((m) => ({ default: m.SettingsDrawer }))
+);
 
 const AUDIENCE_TAGS = [
   'Tiểu học (Lớp 1–5)',
@@ -273,8 +278,20 @@ export function LandingPage() {
       <FloatingQuickHub onOpenSettings={() => setSettingsOpen(true)} />
       <FeedbackWidget />
       <SeasonalEffects />
-      <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} onOpenSettings={() => setSettingsOpen(true)} />
-      <SettingsDrawer open={settingsOpen} onClose={() => setSettingsOpen(false)} />
+      {paletteOpen && (
+        <Suspense fallback={null}>
+          <LazyCommandPalette
+            open={paletteOpen}
+            onClose={() => setPaletteOpen(false)}
+            onOpenSettings={() => setSettingsOpen(true)}
+          />
+        </Suspense>
+      )}
+      {settingsOpen && (
+        <Suspense fallback={null}>
+          <LazySettingsDrawer open={settingsOpen} onClose={() => setSettingsOpen(false)} />
+        </Suspense>
+      )}
     </div>
   );
 }

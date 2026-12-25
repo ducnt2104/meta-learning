@@ -4,6 +4,11 @@ import {
   getAnimatedThemeById,
   type AnimatedThemeConfig,
 } from '@/catalog';
+import {
+  isPhase2ItemId,
+  resolvePhase2VisualMeta,
+  subscribePhase2Expansion,
+} from '@/catalog/phase2ExpansionLoader';
 import type { EffectIntensity } from '@/catalog/types';
 
 export interface AnimatedThemeCanvasProps {
@@ -36,6 +41,29 @@ function resolveBackdropConfig(
   if (animatedThemeId) {
     const explicit = getAnimatedThemeById(animatedThemeId);
     if (explicit) return explicit.config;
+    if (isPhase2ItemId(animatedThemeId)) {
+      const meta = resolvePhase2VisualMeta(animatedThemeId);
+      const modeMap: Record<string, AnimatedThemeConfig['mode']> = {
+        galaxy: 'nebula',
+        cyberpunk: 'synthgrid',
+        nature: 'sakura',
+        ocean: 'bubbles',
+        fire: 'embers',
+        crystal: 'prism',
+        retro: 'starfield',
+        anime: 'fireflies',
+        minimal: 'aurora',
+        classic: 'aurora',
+      };
+      return {
+        mode: modeMap[meta.style] ?? 'aurora',
+        palette: meta.colors,
+        density: 0.78,
+        speed: 0.95,
+        opacity: 0.42,
+        reducedMotionFallback: `linear-gradient(135deg, ${meta.colors[0]}33, ${meta.colors[1]}22, ${meta.colors[2]}22)`,
+      };
+    }
   }
   if (themeId && CANONICAL_THEME_BACKDROP_PRESETS[themeId]) {
     return CANONICAL_THEME_BACKDROP_PRESETS[themeId];
@@ -57,6 +85,8 @@ export const AnimatedThemeCanvas: React.FC<AnimatedThemeCanvasProps> = ({
   className = '',
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [, setExpansionRev] = React.useState(0);
+  useEffect(() => subscribePhase2Expansion(() => setExpansionRev((r) => r + 1)), []);
   const config = resolveBackdropConfig(themeId, animatedThemeId);
 
   const staticOnly = reduceMotion || lowSpecMode || intensity === 'off';

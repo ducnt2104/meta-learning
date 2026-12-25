@@ -734,6 +734,192 @@ pub fn fuzzy_search_library_impl(
     })
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct CatalogItemInput {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default, alias = "categoryLabel")]
+    pub category_label: String,
+    #[serde(default)]
+    pub rarity: String,
+    #[serde(default, alias = "rarityLabel")]
+    pub rarity_label: String,
+    #[serde(default)]
+    pub tags: Option<Value>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct CatalogSearchFilters {
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub rarity: String,
+    #[serde(default)]
+    pub tag: String,
+    #[serde(default)]
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct CatalogSearchResult {
+    pub ids: Vec<String>,
+    pub total: usize,
+    pub elapsed_us: u64,
+}
+
+/// High-speed Vietnamese diacritic-insensitive catalog search & filter (for >=1,000 Shop items).
+/// Returns `{ ids, total, elapsed_us }` matching `wasm.worker.ts::search_catalog_items`.
+pub fn search_catalog_items_impl(
+    items_json: &str,
+    query: &str,
+    filters_json: &str,
+) -> Result<CatalogSearchResult, String> {
+    let t0 = now_us();
+    let items: Vec<CatalogItemInput> = serde_json::from_str(items_json)
+        .map_err(|e| format!("Invalid items JSON: {}", e))?;
+    let filters: CatalogSearchFilters = if filters_json.trim().is_empty() {
+        CatalogSearchFilters::default()
+    } else {
+        serde_json::from_str(filters_json)
+            .map_err(|e| format!("Invalid filters JSON: {}", e))?
+    };
+
+    let q_fold = fold_norm(query);
+    let q_compact = compact(&q_fold);
+    let q_tokens: Vec<&str> = if q_fold.is_empty() {
+        Vec::new()
+    } else {
+        q_fold.split_whitespace().collect()
+    };
+    let cat_filter = fold_norm(&filters.category);
+    let rarity_filter = fold_norm(&filters.rarity);
+    let tag_filter = fold_norm(&filters.tag);
+
+    let mut scored: Vec<(String, i32)> = Vec::with_capacity(items.len().min(256));
+
+    for item in items {
+        let id = item.id.trim().to_string();
+        if id.is_empty() {
+            continue;
+        }
+        if !cat_filter.is_empty() && cat_filter != "all" && fold_norm(&item.category) != cat_filter {
+            continue;
+        }
+        if !rarity_filter.is_empty()
+            && rarity_filter != "all"
+            && fold_norm(&item.rarity) != rarity_filter
+        {
+            continue;
+        }
+        let tags_joined = extract_keywords(&item.tags).join(" ");
+        if !tag_filter.is_empty() && tag_filter != "all" && !tags_joined.contains(&tag_filter) {
+            continue;
+        }
+
+        if q_fold.is_empty() {
+            scored.push((id, 1));
+            continue;
+        }
+
+        let name_raw = if !item.name.trim().is_empty() {
+            item.name.as_str()
+        } else {
+            item.title.as_str()
+        };
+        let name_fold = fold_norm(name_raw);
+        let desc_fold = fold_norm(&item.description);
+        let cat_fold = fold_norm(if !item.category_label.trim().is_empty() {
+            item.category_label.as_str()
+        } else {
+            item.category.as_str()
+        });
+        let rar_fold = fold_norm(if !item.rarity_label.trim().is_empty() {
+            item.rarity_label.as_str()
+        } else {
+            item.rarity.as_str()
+        });
+
+        let mut score: i32 = 0;
+        if name_fold == q_fold {
+            score += 120;
+        } else if name_fold.starts_with(&q_fold) {
+            score += 95;
+        } else if name_fold.contains(&q_fold) {
+            score += 80;
+        }
+        if tags_joined.contains(&q_fold) {
+            score += 50;
+        }
+        if cat_fold.contains(&q_fold) || rar_fold.contains(&q_fold) {
+            score += 35;
+        }
+        if desc_fold.contains(&q_fold) {
+            score += 25;
+        }
+
+        let mut matched_tokens = 0usize;
+        let mut all_tokens_matched = true;
+        for tok in &q_tokens {
+            if name_fold.contains(tok) {
+                score += 18;
+                matched_tokens += 1;
+            } else if tags_joined.contains(tok) {
+                score += 12;
+                matched_tokens += 1;
+            } else if cat_fold.contains(tok) || rar_fold.contains(tok) || desc_fold.contains(tok) {
+                score += 8;
+                matched_tokens += 1;
+            } else {
+                all_tokens_matched = false;
+            }
+        }
+
+        if q_tokens.len() > 1 && !all_tokens_matched && score < 50 {
+            score = 0;
+        } else if all_tokens_matched && q_tokens.len() > 1 {
+            score += 20;
+        } else if q_tokens.len() == 1 && matched_tokens == 0 && score < 25 {
+            score = 0;
+        }
+
+        if score == 0 && q_fold.chars().count() >= 3 {
+            if let Some(ratio) = subsequence_bonus(&q_compact, &compact(&name_fold)) {
+                score += (ratio * 20.0).round() as i32;
+            }
+        }
+
+        if score > 0 {
+            scored.push((id, score));
+        }
+    }
+
+    if !q_fold.is_empty() {
+        scored.sort_by(|a, b| b.1.cmp(&a.1));
+    }
+
+    let total = scored.len();
+    let iter = scored.into_iter().map(|(id, _)| id);
+    let ids: Vec<String> = if filters.limit > 0 {
+        iter.take(filters.limit).collect()
+    } else {
+        iter.collect()
+    };
+    let elapsed_us = (now_us() - t0).max(1.0).round() as u64;
+
+    Ok(CatalogSearchResult {
+        ids,
+        total,
+        elapsed_us,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -864,5 +1050,35 @@ mod tests {
         let low = score_library_match_impl("cân bằng pH dung dịch axit bazo", ohm).unwrap();
         assert!(low.score < 50.0, "expected low < 50, got {}", low.score);
         assert_eq!(low.tier, "low");
+    }
+
+    #[test]
+    fn searches_catalog_items_with_vn_diacritics_filters_and_and_semantics() {
+        let items = r#"[
+            {"id":"t1","name":"Đế Vương Tri Thức","category":"titles","categoryLabel":"Danh hiệu","rarity":"legendary","tags":["hoang kim","vip"]},
+            {"id":"t2","name":"Học Giả Trẻ","category":"titles","categoryLabel":"Danh hiệu","rarity":"common","tags":["mien phi"]},
+            {"id":"p1","name":"Đom Đóm Đại Ngàn","category":"pets","categoryLabel":"Thú cưng","rarity":"rare","tags":["exp buff"]}
+        ]"#;
+
+        let res = search_catalog_items_impl(items, "de vuong tri thuc", "{}", ).unwrap();
+        assert_eq!(res.total, 1);
+        assert_eq!(res.ids, vec!["t1"]);
+
+        let filtered = search_catalog_items_impl(
+            items,
+            "",
+            r#"{"category":"titles","rarity":"common"}"#,
+        )
+        .unwrap();
+        assert_eq!(filtered.total, 1);
+        assert_eq!(filtered.ids, vec!["t2"]);
+
+        let d_stroke = search_catalog_items_impl(items, "dom dom dai ngan", "{}").unwrap();
+        assert_eq!(d_stroke.total, 1);
+        assert_eq!(d_stroke.ids, vec!["p1"]);
+
+        // Multi-word AND semantics rejects partial-only unrelated item
+        let partial = search_catalog_items_impl(items, "hoc gia dragon", "{}").unwrap();
+        assert_eq!(partial.total, 0);
     }
 }

@@ -5,11 +5,14 @@ use crate::auth::{
 };
 use crate::email::OtpPurpose;
 use crate::error::{AppError, AppResult};
+use crate::http_cache::{json_response_with_etag, CachePolicy};
 use crate::models::{
     now_iso, AnswerEntry, EmailOtpDoc, LearningPath, QuestionTiming, Submission, User, UserPublic,
 };
 use crate::state::AppState;
 use axum::extract::State;
+use axum::http::HeaderMap;
+use axum::response::Response;
 use axum::Json;
 use mongodb::bson::{doc, DateTime as BsonDateTime};
 use mongodb::Database;
@@ -551,6 +554,7 @@ pub async fn reset_password(
             },
         )
         .await?;
+    state.cache.invalidate_user(&user.id).await;
 
     Ok(Json(serde_json::json!({
         "ok": true,
@@ -607,6 +611,7 @@ pub async fn update_profile(
     users
         .update_one(doc! { "id": &auth.user.id }, doc! { "$set": set_doc })
         .await?;
+    state.cache.invalidate_user(&auth.user.id).await;
 
     let updated = users
         .find_one(doc! { "id": &auth.user.id })
@@ -656,10 +661,11 @@ pub async fn login(
     }))
 }
 
-pub async fn me(auth: AuthUser) -> Json<MeResponse> {
-    Json(MeResponse {
+pub async fn me(auth: AuthUser, headers: HeaderMap) -> Response {
+    let body = MeResponse {
         user: UserPublic::from(auth.user),
-    })
+    };
+    json_response_with_etag(&headers, &body, CachePolicy::PRIVATE_REVALIDATE, None)
 }
 
 pub async fn change_password(
@@ -685,6 +691,7 @@ pub async fn change_password(
             doc! { "$set": { "password_hash": new_hash, "updated_at": now_iso() } },
         )
         .await?;
+    state.cache.invalidate_user(&auth.user.id).await;
 
     Ok(Json(
         serde_json::json!({ "ok": true, "message": "Đổi mật khẩu thành công." }),

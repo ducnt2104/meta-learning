@@ -6,6 +6,8 @@ import { Box, Layers, Pause, Play, RotateCcw, Tag } from 'lucide-react';
 import type { LabEngineProps } from '@/labs-catalog/types';
 import { formatLabNumber } from '@/labs-catalog/expr';
 import { simComputeSync } from '@/labs-catalog/wasmBridge';
+import { attachWebGLContextLossGuard, useCanvasViewport } from '@/hooks/useCanvasViewport';
+import { safeSqrt } from '../labMath';
 
 type SolidKind = 'cube' | 'pyramid' | 'prism' | 'cylinder' | 'cone' | 'sphere';
 
@@ -204,7 +206,7 @@ function computeSectionFallback(
     if (dist >= radius) {
       return { solid, shapeLabel: 'Không cắt', vertices: [], sectionArea: 0, sectionPerimeter: 0, volume: vol, surfaceArea: sa, normal, planeD };
     }
-    const rSec = Math.sqrt(radius * radius - dist * dist);
+    const rSec = safeSqrt(radius * radius - dist * dist);
     const center: [number, number, number] = [normal[0] * planeD, normal[1] * planeD, normal[2] * planeD];
     const [u, v] = planeBasis(normal);
     const pts: Array<[number, number, number]> = [];
@@ -611,6 +613,21 @@ export const MathSolidGeometry3DEngine: React.FC<LabEngineProps> = ({
   // Local fallbacks if catalog item omits cut/tilt sliders
   const [localCut, setLocalCut] = useState(0.15);
   const [localTilt, setLocalTilt] = useState(22);
+  const [contextLost, setContextLost] = useState(false);
+  const cleanupGlRef = useRef<(() => void) | null>(null);
+
+  const viewport = useCanvasViewport({
+    playing: autoSpin && !reduceMotion,
+    defaultWidth: 680,
+    defaultHeight: 400,
+  });
+
+  useEffect(() => {
+    return () => {
+      cleanupGlRef.current?.();
+      cleanupGlRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     setSolid(initialSolid);
@@ -732,9 +749,18 @@ export const MathSolidGeometry3DEngine: React.FC<LabEngineProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => setCamKey((k) => k + 1)}
+            onClick={() => {
+              setSolid(initialSolid);
+              setWireframe(false);
+              setShowLabels(true);
+              setAutoSpin(!reduceMotion);
+              setLocalCut(0.15);
+              setLocalTilt(22);
+              setContextLost(false);
+              setCamKey((k) => k + 1);
+            }}
             className={`inline-flex items-center rounded-lg p-1.5 text-xs ${isDark ? 'bg-slate-800 hover:bg-slate-700' : 'bg-slate-100 hover:bg-slate-200'}`}
-            title="Đặt lại camera 3D"
+            title="Đặt lại hình khối & camera 3D"
           >
             <RotateCcw className="h-3.5 w-3.5" />
           </button>
@@ -742,28 +768,71 @@ export const MathSolidGeometry3DEngine: React.FC<LabEngineProps> = ({
       </div>
 
       {/* Interactive 3D Viewport */}
-      <div className="relative h-[360px] sm:h-[420px] w-full overflow-hidden rounded-xl border border-indigo-500/20">
-        <Canvas key={camKey} dpr={[1, 2]} camera={{ position: [4.2, 3.1, 4.6], fov: 42 }}>
-          <color attach="background" args={[isDark ? '#0b1120' : '#f1f5f9']} />
-          <ambientLight intensity={isDark ? 0.65 : 0.85} />
-          <directionalLight position={[6, 8, 6]} intensity={1.1} />
-          <directionalLight position={[-5, -4, -6]} intensity={0.45} color="#818cf8" />
-          <gridHelper
-            args={[9, 12, isDark ? '#334155' : '#cbd5e1', isDark ? '#1e293b' : '#e2e8f0']}
-            position={[0, -2.1, 0]}
-          />
-          <SolidScene3D
-            data={sectionData}
-            radius={radius}
-            height={height}
-            size={size}
-            sides={sides}
-            wireframe={wireframe}
-            showLabels={showLabels}
-            autoSpin={autoSpin && !reduceMotion}
-          />
-          <OrbitControls makeDefault enableDamping dampingFactor={0.08} minDistance={2.4} maxDistance={12} />
-        </Canvas>
+      <div
+        ref={viewport.containerRef}
+        className="relative h-[360px] sm:h-[420px] w-full overflow-hidden rounded-xl border border-indigo-500/20"
+      >
+        {contextLost ? (
+          <div className="flex h-full w-full flex-col items-center justify-center gap-2 bg-slate-950/90 p-4 text-center text-xs text-slate-300">
+            <p className="font-semibold">Ngữ cảnh đồ họa 3D tạm gián đoạn</p>
+            <button
+              type="button"
+              onClick={() => {
+                setContextLost(false);
+                setCamKey((k) => k + 1);
+              }}
+              className="rounded-lg bg-indigo-600 px-3 py-1.5 font-semibold text-white hover:bg-indigo-500"
+            >
+              Khôi phục khung hình 3D
+            </button>
+          </div>
+        ) : (
+          <Canvas
+            key={camKey}
+            frameloop={viewport.frameloop}
+            dpr={[1, viewport.dpr]}
+            camera={{ position: [4.2, 3.1, 4.6], fov: 42 }}
+            onCreated={({ gl, scene }) => {
+              cleanupGlRef.current?.();
+              const detachLoss = attachWebGLContextLossGuard(
+                gl.domElement,
+                () => setContextLost(true),
+                () => setContextLost(false)
+              );
+              cleanupGlRef.current = () => {
+                detachLoss();
+                scene.traverse((obj) => {
+                  const mesh = obj as THREE.Mesh;
+                  if (mesh.geometry) mesh.geometry.dispose();
+                  if (mesh.material) {
+                    const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+                    mats.forEach((m) => m.dispose());
+                  }
+                });
+              };
+            }}
+          >
+            <color attach="background" args={[isDark ? '#0b1120' : '#f1f5f9']} />
+            <ambientLight intensity={isDark ? 0.65 : 0.85} />
+            <directionalLight position={[6, 8, 6]} intensity={1.1} />
+            <directionalLight position={[-5, -4, -6]} intensity={0.45} color="#818cf8" />
+            <gridHelper
+              args={[9, 12, isDark ? '#334155' : '#cbd5e1', isDark ? '#1e293b' : '#e2e8f0']}
+              position={[0, -2.1, 0]}
+            />
+            <SolidScene3D
+              data={sectionData}
+              radius={radius}
+              height={height}
+              size={size}
+              sides={sides}
+              wireframe={wireframe}
+              showLabels={showLabels}
+              autoSpin={viewport.isAnimating}
+            />
+            <OrbitControls makeDefault enableDamping dampingFactor={0.08} minDistance={2.4} maxDistance={12} />
+          </Canvas>
+        )}
         <div className="pointer-events-none absolute bottom-2 left-2 rounded-lg bg-slate-900/75 px-2.5 py-1 text-[11px] text-slate-200 backdrop-blur">
           Kéo xoay 3D · Cuộn để phóng to/thu nhỏ
         </div>

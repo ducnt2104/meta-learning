@@ -113,11 +113,39 @@ impl CognitiveLevel {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Visibility {
+    #[serde(alias = "private")]
     Private,
     #[default]
+    #[serde(alias = "UNLISTED", alias = "unlisted", alias = "link_only")]
     LinkOnly,
+    #[serde(alias = "CLASSROOM", alias = "classroom", alias = "class_assigned")]
     ClassAssigned,
+    #[serde(alias = "PUBLIC", alias = "public", alias = "public_community")]
     PublicCommunity,
+}
+
+impl Visibility {
+    /// Parses canonical DB visibility names as well as Phase 4 UI aliases
+    /// (`PUBLIC` -> `PUBLIC_COMMUNITY`, `UNLISTED` -> `LINK_ONLY`, `CLASSROOM` -> `CLASS_ASSIGNED`).
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "PRIVATE" => Some(Visibility::Private),
+            "LINK_ONLY" | "UNLISTED" => Some(Visibility::LinkOnly),
+            "CLASS_ASSIGNED" | "CLASSROOM" => Some(Visibility::ClassAssigned),
+            "PUBLIC_COMMUNITY" | "PUBLIC" => Some(Visibility::PublicCommunity),
+            _ => None,
+        }
+    }
+
+    /// Canonical string stored on disk in MongoDB (`exams.visibility`).
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            Visibility::Private => "PRIVATE",
+            Visibility::LinkOnly => "LINK_ONLY",
+            Visibility::ClassAssigned => "CLASS_ASSIGNED",
+            Visibility::PublicCommunity => "PUBLIC_COMMUNITY",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

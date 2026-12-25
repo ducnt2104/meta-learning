@@ -10,6 +10,8 @@ import {
 } from 'lucide-react';
 import type { LabEngineProps } from '@/labs-catalog/types';
 import { simComputeSync } from '@/labs-catalog/wasmBridge';
+import { useTheme } from '@/contexts/ThemeContext';
+import { clamp, safeDiv } from '../labMath';
 
 type AlgoCategory = 'sort' | 'graph' | 'dp' | 'tree';
 
@@ -306,10 +308,13 @@ function buildSegTreeFrames(arr: number[], ql: number, qr: number): TraceFrame[]
 export const CsAlgorithmVisualizerEngine: React.FC<LabEngineProps> = ({
   item,
   params,
+  setParam,
   reduceMotion,
   isDark,
   onEngineEvent,
 }) => {
+  const { effectiveReducedMotion } = useTheme();
+  const effectiveReduce = reduceMotion || effectiveReducedMotion;
   const initialConfig = useMemo<{ cat: AlgoCategory; sub: string }>(() => {
     const s = `${item.scene} ${item.title}`.toLowerCase();
     if (s.includes('sort') || s.includes('sắp xếp')) {
@@ -368,7 +373,13 @@ export const CsAlgorithmVisualizerEngine: React.FC<LabEngineProps> = ({
   const current = frames[safeIdx] ?? frames[0];
 
   useEffect(() => {
-    if (!playing || reduceMotion) return;
+    if (effectiveReduce && playing) {
+      setPlaying(false);
+    }
+  }, [effectiveReduce, playing]);
+
+  useEffect(() => {
+    if (!playing || effectiveReduce) return;
     const id = window.setInterval(() => {
       setStepIdx((prev) => {
         if (prev >= frames.length - 1) {
@@ -378,11 +389,26 @@ export const CsAlgorithmVisualizerEngine: React.FC<LabEngineProps> = ({
         }
         return prev + 1;
       });
-    }, speedMs);
+    }, clamp(speedMs, 120, 1400));
     return () => window.clearInterval(id);
-  }, [playing, reduceMotion, speedMs, frames.length, subAlgo, onEngineEvent]);
+  }, [playing, effectiveReduce, speedMs, frames.length, subAlgo, onEngineEvent]);
+
+  const handleLocalReset = () => {
+    setPlaying(false);
+    setCategory(initialConfig.cat);
+    setSubAlgo(initialConfig.sub);
+    setSeed(1);
+    setStepIdx(0);
+    setSpeedMs(750);
+    setStartNode(0);
+    setGoalNode(5);
+    for (const p of item.preset_params) {
+      setParam(p.key, p.default);
+    }
+  };
 
   const maxBar = current?.array ? Math.max(10, ...current.array) : 100;
+  const speedMultiplier = safeDiv(750, speedMs, 1);
 
   return (
     <div
@@ -500,8 +526,8 @@ export const CsAlgorithmVisualizerEngine: React.FC<LabEngineProps> = ({
                 <div key={idx} className="flex-1 max-w-[44px] flex flex-col items-center gap-1">
                   <span className="text-[10px] font-mono font-bold opacity-80">{val}</span>
                   <div
-                    className={`w-full rounded-t-lg transition-all duration-200 ${bg}`}
-                    style={{ height: `${Math.max(16, (val / maxBar) * 210)}px` }}
+                    className={`w-full rounded-t-lg ${effectiveReduce ? '' : 'transition-all duration-200'} ${bg}`}
+                    style={{ height: `${Math.max(16, safeDiv(val, maxBar, 0.1) * 210)}px` }}
                   />
                   <span className="text-[9px] font-mono opacity-50">{idx}</span>
                 </div>
@@ -748,53 +774,56 @@ export const CsAlgorithmVisualizerEngine: React.FC<LabEngineProps> = ({
           <div className="flex items-center gap-1">
             <button
               type="button"
+              disabled={safeIdx <= 0}
               onClick={() => {
                 setPlaying(false);
                 setStepIdx((i) => Math.max(0, i - 1));
               }}
-              className={`p-1.5 rounded-lg border ${
+              className={`inline-flex items-center gap-0.5 px-2 py-1.5 rounded-lg border disabled:opacity-40 ${
                 isDark ? 'border-slate-700 hover:bg-slate-800' : 'border-slate-300 hover:bg-slate-100'
               }`}
               title="Bước trước"
+              aria-label="Bước trước"
             >
               <ChevronLeft className="w-3.5 h-3.5" />
             </button>
             <button
               type="button"
+              disabled={effectiveReduce}
               onClick={() => {
                 if (safeIdx >= frames.length - 1) setStepIdx(0);
                 setPlaying((p) => !p);
               }}
-              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-600 text-slate-950 font-semibold"
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-600 text-slate-950 font-semibold disabled:opacity-40"
+              title={effectiveReduce ? 'Đang bật chế độ giảm chuyển động — hãy dùng nút Bước trước/Bước kế' : undefined}
             >
-              {playing ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-              {playing ? 'Tạm dừng' : 'Chạy'}
+              {playing && !effectiveReduce ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+              {playing && !effectiveReduce ? 'Tạm dừng' : 'Chạy'}
             </button>
             <button
               type="button"
+              disabled={safeIdx >= frames.length - 1}
               onClick={() => {
                 setPlaying(false);
                 setStepIdx((i) => Math.min(frames.length - 1, i + 1));
               }}
-              className={`p-1.5 rounded-lg border ${
+              className={`inline-flex items-center gap-0.5 px-2 py-1.5 rounded-lg border disabled:opacity-40 ${
                 isDark ? 'border-slate-700 hover:bg-slate-800' : 'border-slate-300 hover:bg-slate-100'
               }`}
               title="Bước kế"
+              aria-label="Bước kế"
             >
               <ChevronRight className="w-3.5 h-3.5" />
             </button>
             <button
               type="button"
-              onClick={() => {
-                setPlaying(false);
-                setStepIdx(0);
-              }}
-              className={`p-1.5 rounded-lg border ${
+              onClick={handleLocalReset}
+              className={`inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border ${
                 isDark ? 'border-slate-700 hover:bg-slate-800' : 'border-slate-300 hover:bg-slate-100'
               }`}
-              title="Đặt lại"
+              title="Đặt lại thuật toán"
             >
-              <RotateCcw className="w-3.5 h-3.5" />
+              <RotateCcw className="w-3.5 h-3.5" /> Đặt lại
             </button>
           </div>
 
@@ -809,24 +838,29 @@ export const CsAlgorithmVisualizerEngine: React.FC<LabEngineProps> = ({
                 setStepIdx(Number(e.target.value));
               }}
               className="flex-1 accent-cyan-500"
+              aria-label="Thanh tiến trình bước thuật toán"
             />
             <span className="font-mono text-[11px] whitespace-nowrap">
               {safeIdx + 1}/{frames.length}
             </span>
           </div>
 
-          <select
-            value={speedMs}
-            onChange={(e) => setSpeedMs(Number(e.target.value))}
-            className={`px-2 py-1 rounded-lg border text-[11px] ${
-              isDark ? 'bg-slate-800 border-slate-700' : 'bg-white border-slate-300'
-            }`}
-          >
-            <option value={1200}>0.5×</option>
-            <option value={750}>1×</option>
-            <option value={350}>2×</option>
-            <option value={160}>4×</option>
-          </select>
+          <label className="flex items-center gap-2 text-[11px] whitespace-nowrap">
+            <span className="opacity-75">Tốc độ:</span>
+            <input
+              type="range"
+              min={120}
+              max={1400}
+              step={40}
+              value={1520 - speedMs}
+              onChange={(e) => setSpeedMs(clamp(1520 - Number(e.target.value), 120, 1400))}
+              className="w-24 accent-cyan-500"
+              aria-label="Thanh trượt tốc độ mô phỏng"
+            />
+            <span className="font-mono font-semibold text-cyan-400 w-9 text-right">
+              {speedMultiplier.toFixed(1)}×
+            </span>
+          </label>
         </div>
       </div>
     </div>

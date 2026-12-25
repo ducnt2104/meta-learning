@@ -6,7 +6,7 @@
 //! - Personal Audio & Custom URI Playlist preferences (`PUT /api/economy/audio-prefs`)
 
 use crate::auth::AuthUser;
-use crate::catalog_registry::{self, CatalogItem, ALL_CATALOG_ITEMS};
+use crate::catalog_registry::{self, CatalogItem};
 use crate::economy_tx::{run_mlc_transaction, MlcTxSpec};
 use crate::error::{AppError, AppResult};
 use crate::models::{now_iso, User};
@@ -155,7 +155,7 @@ pub async fn open_mystery_box(
     let (rolled_rarity, next_pity) = resolve_mystery_rarity(&tier, current_pity, roll);
 
     // Filter paid catalog items of rolled_rarity; prefer unowned items first!
-    let paid_in_rarity: Vec<&CatalogItem> = ALL_CATALOG_ITEMS
+    let paid_in_rarity: Vec<&CatalogItem> = catalog_registry::all_items()
         .iter()
         .filter(|it| !it.free && it.rarity == rolled_rarity)
         .collect();

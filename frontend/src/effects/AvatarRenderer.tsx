@@ -1,4 +1,4 @@
-import React, { useId } from 'react';
+import React, { useEffect, useId, useState } from 'react';
 import {
   AVATARS_CATALOG,
   AVATAR_FRAMES_CATALOG,
@@ -9,17 +9,185 @@ import {
   getBadgeById,
   getTitleById,
 } from '../catalog';
+import {
+  isPhase2ItemId,
+  resolvePhase2VisualMeta,
+  subscribePhase2Expansion,
+} from '../catalog/phase2ExpansionLoader';
 import type {
   AvatarAccessory,
+  AvatarArchetype,
   AvatarConfig,
   AvatarEyeStyle,
   AvatarFrameConfig,
+  AvatarFrameStyle,
   BadgeConfig,
   BadgeGlyph,
   BadgeShape,
   TitleConfig,
+  TitleStyle,
 } from '../catalog/types';
 import './effects.css';
+
+function usePhase2CatalogSync(enabled: boolean): void {
+  const [, setRev] = useState(0);
+  useEffect(() => {
+    if (!enabled) return;
+    return subscribePhase2Expansion(() => setRev((r) => r + 1));
+  }, [enabled]);
+}
+
+function hashId(input: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i += 1) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return Math.abs(h);
+}
+
+const P2_AVATAR_ARCHETYPES: AvatarArchetype[] = [
+  'cyberpunk',
+  'astronaut',
+  'mythic',
+  'mecha',
+  'neon_abstract',
+  'scholar',
+  'chibi',
+  'geometric',
+];
+const P2_FRAME_STYLES: AvatarFrameStyle[] = [
+  'energy_ring',
+  'crystal_hex',
+  'aurora_band',
+  'nebula_halo',
+  'hologram_glitch',
+  'electric_arc',
+  'fire_crown',
+  'royal_gold',
+];
+const P2_BADGE_SHAPES: BadgeShape[] = [
+  'shield',
+  'crown',
+  'crystal',
+  'hex',
+  'star',
+  'laurel',
+  'orb',
+  'crest',
+];
+const P2_BADGE_GLYPHS: BadgeGlyph[] = [
+  'spark',
+  'diamond',
+  'planet',
+  'bolt',
+  'flame',
+  'atom',
+  'prism',
+  'trophy',
+  'lotus',
+  'phoenix',
+];
+const P2_TITLE_STYLES: Record<string, TitleStyle> = {
+  galaxy: 'aurora',
+  cyberpunk: 'glitch',
+  fire: 'fire',
+  crystal: 'ice',
+  ocean: 'aurora',
+  classic: 'royal',
+  nature: 'gradient',
+  anime: 'holographic',
+  retro: 'neon',
+  minimal: 'metallic',
+};
+const P2_TITLE_ICONS: Record<string, string> = {
+  galaxy: '🌌',
+  cyberpunk: '⚡',
+  fire: '🔥',
+  crystal: '💎',
+  ocean: '🌊',
+  classic: '👑',
+  nature: '🌿',
+  anime: '✨',
+  retro: '🕹️',
+  minimal: '✦',
+};
+
+function resolveAvatarConfig(avatarId?: string | null): AvatarConfig {
+  const legacy = getAvatarById(avatarId);
+  if (legacy) return legacy.config;
+  if (avatarId && isPhase2ItemId(avatarId)) {
+    const meta = resolvePhase2VisualMeta(avatarId);
+    const h = hashId(avatarId);
+    return {
+      archetype: P2_AVATAR_ARCHETYPES[h % P2_AVATAR_ARCHETYPES.length],
+      bgColors: [meta.colors[0], meta.colors[1]],
+      skinOrCore: '#FDE6D2',
+      accent: meta.colors[2],
+      hairOrCrown: meta.colors[1],
+      accessory: h % 3 === 0 ? 'halo' : h % 3 === 1 ? 'crown' : 'visor',
+      eyeStyle: meta.style === 'cyberpunk' ? 'cyber' : meta.style === 'galaxy' ? 'star' : 'bright',
+      seed: 600 + (h % 300),
+    };
+  }
+  return AVATARS_CATALOG[0].config;
+}
+
+function resolveFrameConfig(frameId?: string | null): AvatarFrameConfig {
+  const legacy = getAvatarFrameById(frameId);
+  if (legacy) return legacy.config;
+  if (frameId && isPhase2ItemId(frameId)) {
+    const meta = resolvePhase2VisualMeta(frameId);
+    const h = hashId(frameId);
+    return {
+      frameStyle: P2_FRAME_STYLES[h % P2_FRAME_STYLES.length],
+      colors: [meta.colors[0], meta.colors[1], meta.colors[2]],
+      speed: 1.15,
+      glow: 0.72,
+    };
+  }
+  return AVATAR_FRAMES_CATALOG[0].config;
+}
+
+function resolveBadgeView(badgeId?: string | null): { name: string; config: BadgeConfig } {
+  const legacy = getBadgeById(badgeId);
+  if (legacy) return { name: legacy.name, config: legacy.config };
+  if (badgeId && isPhase2ItemId(badgeId)) {
+    const meta = resolvePhase2VisualMeta(badgeId);
+    const h = hashId(badgeId);
+    return {
+      name: meta.name,
+      config: {
+        shape: P2_BADGE_SHAPES[h % P2_BADGE_SHAPES.length],
+        glyph: P2_BADGE_GLYPHS[h % P2_BADGE_GLYPHS.length],
+        primary: meta.colors[0],
+        secondary: meta.colors[1],
+        accent: meta.colors[2],
+        shimmer: meta.rarity === 'epic' || meta.rarity === 'legendary' || meta.rarity === 'mythic',
+      },
+    };
+  }
+  return { name: BADGES_CATALOG[0].name, config: BADGES_CATALOG[0].config };
+}
+
+function resolveTitleView(titleId?: string | null): { name: string; config: TitleConfig } {
+  const legacy = getTitleById(titleId);
+  if (legacy) return { name: legacy.name, config: legacy.config };
+  if (titleId && isPhase2ItemId(titleId)) {
+    const meta = resolvePhase2VisualMeta(titleId);
+    return {
+      name: meta.name,
+      config: {
+        style: P2_TITLE_STYLES[meta.style] ?? 'gradient',
+        colors: [meta.colors[0], meta.colors[1], meta.colors[2]],
+        glowColor: `${meta.colors[1]}77`,
+        icon: P2_TITLE_ICONS[meta.style] ?? '✦',
+        animSpeed: 1.2,
+      },
+    };
+  }
+  return { name: TITLES_CATALOG[0].name, config: TITLES_CATALOG[0].config };
+}
 
 /* ============================================================================
    1. AVATAR RENDERER (Crisp Multi-Layer Vector Art + Custom Image + Animated Frame)
@@ -513,10 +681,11 @@ export const AvatarRenderer: React.FC<AvatarRendererProps> = ({
   alt = 'Ảnh đại diện người dùng',
 }) => {
   const uid = useId().replace(/:/g, '');
-  const avatarItem = getAvatarById(avatarId) ?? AVATARS_CATALOG[0];
-  const frameItem = showFrame ? getAvatarFrameById(frameId) ?? AVATAR_FRAMES_CATALOG[0] : undefined;
+  usePhase2CatalogSync(isPhase2ItemId(avatarId) || isPhase2ItemId(frameId));
+  const avatarCfg = resolveAvatarConfig(avatarId);
+  const frameCfg = showFrame ? resolveFrameConfig(frameId) : undefined;
 
-  const innerInsetPct = showFrame && frameItem ? 11 : 0;
+  const innerInsetPct = showFrame && frameCfg ? 11 : 0;
 
   return (
     <div
@@ -538,11 +707,11 @@ export const AvatarRenderer: React.FC<AvatarRendererProps> = ({
             loading="lazy"
           />
         ) : (
-          renderAvatarArtwork(avatarItem.config, `avatar-bg-${uid}`)
+          renderAvatarArtwork(avatarCfg, `avatar-bg-${uid}`)
         )}
       </div>
 
-      {showFrame && frameItem && renderFrameOverlay(frameItem.config, uid)}
+      {showFrame && frameCfg && renderFrameOverlay(frameCfg, uid)}
     </div>
   );
 };
@@ -838,7 +1007,8 @@ export const BadgeRenderer: React.FC<BadgeRendererProps> = ({
   showLabel = false,
 }) => {
   const uid = useId().replace(/:/g, '');
-  const item = getBadgeById(badgeId) ?? BADGES_CATALOG[0];
+  usePhase2CatalogSync(isPhase2ItemId(badgeId));
+  const item = resolveBadgeView(badgeId);
 
   return (
     <span
@@ -896,7 +1066,8 @@ export const TitleRenderer: React.FC<TitleRendererProps> = ({
   showIcon = true,
   className = '',
 }) => {
-  const item = getTitleById(titleId) ?? TITLES_CATALOG[0];
+  usePhase2CatalogSync(isPhase2ItemId(titleId));
+  const item = resolveTitleView(titleId);
   const cfg = item.config;
 
   return (

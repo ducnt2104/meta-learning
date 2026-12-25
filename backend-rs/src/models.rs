@@ -202,6 +202,13 @@ pub struct Classroom {
     pub pending_student_ids: Vec<String>,
     #[serde(default)]
     pub banned_student_ids: Vec<String>,
+    // Phase 3 Public Community Hub & Disband (all defaulted for 100% backward compatibility)
+    #[serde(default)]
+    pub is_public: bool,
+    #[serde(default)]
+    pub is_disbanded: bool,
+    #[serde(default)]
+    pub disbanded_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -449,6 +456,24 @@ pub struct Exam {
     pub creator_name: String,
     #[serde(default)]
     pub class_id: Option<String>,
+    #[serde(default)]
+    pub class_ids: Vec<String>,
+    #[serde(default)]
+    pub chapter: String,
+    #[serde(default)]
+    pub difficulty: String,
+    #[serde(default)]
+    pub rating_sum: u64,
+    #[serde(default)]
+    pub rating_count: u64,
+    #[serde(default)]
+    pub rating_avg: f64,
+    #[serde(default)]
+    pub bookmark_count: u64,
+    #[serde(default)]
+    pub deleted_at: Option<String>,
+    #[serde(default)]
+    pub deleted_by: Option<String>,
     pub share_code: String,
     #[serde(default)]
     pub share_code_normalized: Option<String>,
@@ -1076,6 +1101,10 @@ pub struct SharedLabManifestItem {
     pub upvoted: bool,
     #[serde(default)]
     pub can_delete: bool,
+    #[serde(default)]
+    pub is_completed: bool,
+    #[serde(default)]
+    pub quiz_passed: bool,
     pub flag_count: u64,
     pub creator_name: String,
     pub updated_at: String,
@@ -1124,6 +1153,8 @@ impl From<&SharedLabItem> for SharedLabManifestItem {
             upvotes: item.upvotes,
             upvoted: false,
             can_delete: false,
+            is_completed: false,
+            quiz_passed: false,
             flag_count: item.flag_count,
             creator_name,
             updated_at: item.updated_at.clone(),

@@ -376,14 +376,23 @@ pub fn compute_kinetics_ph(p: &Value) -> Result<Value, String> {
                     "conc_b": round6(b),
                     "net_rate": round6(rate)
                 }));
-                // RK4 integration
+                // RK4 integration with mass-conserving intermediate bounds
+                let total_m = a0 + b0;
                 let k1 = rate_fn(a, b);
-                let k2 = rate_fn((a - 0.5 * dt * k1).max(0.0), (b + 0.5 * dt * k1).max(0.0));
-                let k3 = rate_fn((a - 0.5 * dt * k2).max(0.0), (b + 0.5 * dt * k2).max(0.0));
-                let k4 = rate_fn((a - dt * k3).max(0.0), (b + dt * k3).max(0.0));
+                let a2 = (a - 0.5 * dt * k1).clamp(0.0, total_m);
+                let b2 = (total_m - a2).max(0.0);
+                let k2 = rate_fn(a2, b2);
+                let a3 = (a - 0.5 * dt * k2).clamp(0.0, total_m);
+                let b3 = (total_m - a3).max(0.0);
+                let k3 = rate_fn(a3, b3);
+                let a4 = (a - dt * k3).clamp(0.0, total_m);
+                let b4 = (total_m - a4).max(0.0);
+                let k4 = rate_fn(a4, b4);
                 let da = (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4);
-                a = (a - da).clamp(0.0, a0 + b0);
-                b = (a0 + b0 - a).max(0.0);
+                if da.is_finite() {
+                    a = (a - da).clamp(0.0, total_m);
+                    b = (total_m - a).max(0.0);
+                }
             }
 
             let k_eq = if kr > 1e-12 { Some(round4(kf / kr)) } else { None };
@@ -547,9 +556,15 @@ pub fn compute_electrochem(p: &Value) -> Result<Value, String> {
             let c_cathode = get_f64(p, "conc_cathode_m", 1.0, 1e-6, 10.0);
             let temp_k = get_f64(p, "temp_k", 298.15, 250.0, 400.0);
 
-            let n_cell = lcm_u32(n_a, n_c);
+            let n_cell = lcm_u32(n_a, n_c).max(1);
             let e0_cell = e0_c - e0_a;
-            let q_rxn = c_anode.powi((n_cell / n_a) as i32) / c_cathode.powi((n_cell / n_c) as i32);
+            let raw_q =
+                c_anode.powi((n_cell / n_a.max(1)) as i32) / c_cathode.powi((n_cell / n_c.max(1)) as i32);
+            let q_rxn = if raw_q.is_finite() {
+                raw_q.clamp(1e-30, 1e30)
+            } else {
+                1.0
+            };
             let e_cell = e0_cell - (R_GAS * temp_k / (f64::from(n_cell) * F_CONST)) * q_rxn.ln();
             let delta_g_kj = -f64::from(n_cell) * F_CONST * e_cell / 1000.0;
             let log10_k =

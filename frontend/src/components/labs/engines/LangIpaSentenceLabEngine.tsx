@@ -1,8 +1,10 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Clock, Layers, Volume2, Waves } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { Clock, Layers, Pause, Play, RotateCcw, Volume2, Waves } from 'lucide-react';
 import type { LabEngineProps } from '@/labs-catalog/types';
 import { simComputeSync } from '@/labs-catalog/wasmBridge';
 import { useAudioOptional } from '@/contexts/AudioContext';
+import { useCanvasViewport, type CanvasFrameInfo } from '@/hooks/useCanvasViewport';
+import { clamp, safeDiv } from '../labMath';
 
 type LangLabMode = 'ipa_acoustic' | 'tense_sentence';
 
@@ -100,6 +102,7 @@ function fallbackF0Contour(tone: string, f0Base: number): number[] {
 export const LangIpaSentenceLabEngine: React.FC<LabEngineProps> = ({
   item,
   params,
+  setParam,
   reduceMotion,
   isDark,
   onEngineEvent,
@@ -129,6 +132,7 @@ export const LangIpaSentenceLabEngine: React.FC<LabEngineProps> = ({
   const [toneId, setToneId] = useState<string>('sac');
   const [tenseIdx, setTenseIdx] = useState(2);
   const [showPassive, setShowPassive] = useState(false);
+  const [playing, setPlaying] = useState(!reduceMotion);
 
   // Sentence Slot Builder state
   const [subjIdx, setSubjIdx] = useState(0);
@@ -137,13 +141,24 @@ export const LangIpaSentenceLabEngine: React.FC<LabEngineProps> = ({
   const [objIdx, setObjIdx] = useState(0);
   const [timeIdx, setTimeIdx] = useState(0);
 
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-
   useEffect(() => {
     setMode(initialMode);
   }, [initialMode]);
 
-  const f0Base = Math.max(85, Math.min(300, pickParam(params, ['f0_hz', 'f0', 'pitch', 'freq'], 145)));
+  // Cancel any active browser speechSynthesis utterance cleanly on unmount
+  useEffect(() => {
+    return () => {
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        try {
+          window.speechSynthesis.cancel();
+        } catch (err) {
+          console.warn('speechSynthesis cancel on unmount failed:', err);
+        }
+      }
+    };
+  }, []);
+
+  const f0Base = clamp(pickParam(params, ['f0_hz', 'f0', 'pitch', 'freq'], 145), 85, 300);
   const selectedVowel = IPA_VOWELS[vowelIdx] ?? IPA_VOWELS[0];
 
   const acousticData = useMemo(() => {
@@ -184,28 +199,14 @@ export const LangIpaSentenceLabEngine: React.FC<LabEngineProps> = ({
     };
   }, [selectedVowel, toneId, f0Base]);
 
-  // Draw Acoustic Waveform + 6-Tone F0 Pitch Contour on Canvas
-  useEffect(() => {
-    if (mode !== 'ipa_acoustic') return;
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
+  // Draw Acoustic Waveform + 6-Tone F0 Pitch Contour managed by useCanvasViewport (zero getBoundingClientRect in rAF)
+  const drawAcousticFrame = useCallback(
+    (ctx: CanvasRenderingContext2D, frame: CanvasFrameInfo) => {
+      if (mode !== 'ipa_acoustic') return;
+      const W = Math.max(280, frame.width);
+      const H = Math.max(150, frame.height);
+      const phase = frame.time * 3;
 
-    let rafId = 0;
-    let phase = 0;
-
-    const draw = () => {
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const rect = canvas.getBoundingClientRect();
-      const W = Math.max(280, rect.width);
-      const H = Math.max(160, rect.height);
-      if (canvas.width !== Math.round(W * dpr) || canvas.height !== Math.round(H * dpr)) {
-        canvas.width = Math.round(W * dpr);
-        canvas.height = Math.round(H * dpr);
-      }
-      ctx.save();
-      ctx.scale(dpr, dpr);
       ctx.fillStyle = isDark ? '#020617' : '#f8fafc';
       ctx.fillRect(0, 0, W, H);
 
@@ -227,10 +228,11 @@ export const LangIpaSentenceLabEngine: React.FC<LabEngineProps> = ({
       ctx.lineWidth = 2;
       ctx.beginPath();
       const wArr = acousticData.wave;
+      const wDen = Math.max(1, wArr.length - 1);
       for (let i = 0; i < wArr.length; i++) {
-        const idx = (i + (reduceMotion ? 0 : Math.floor(phase * 16))) % wArr.length;
-        const x = 10 + (i / (wArr.length - 1)) * (midX - 20);
-        const y = wy - wArr[idx] * (H * 0.34);
+        const idx = wArr.length > 0 ? (i + (frame.isAnimating && !reduceMotion ? Math.floor(phase * 16) : 0)) % wArr.length : 0;
+        const x = 10 + safeDiv(i, wDen, 0) * Math.max(40, midX - 20);
+        const y = wy - (wArr[idx] ?? 0) * (H * 0.34);
         if (i === 0) ctx.moveTo(x, y);
         else ctx.lineTo(x, y);
       }
@@ -238,38 +240,44 @@ export const LangIpaSentenceLabEngine: React.FC<LabEngineProps> = ({
 
       // Right half: Vietnamese 6-Tone F0 Pitch Contour
       const rx = midX + 12;
-      const rw = W - rx - 12;
+      const rw = Math.max(60, W - rx - 12);
       ctx.fillStyle = isDark ? '#94a3b8' : '#475569';
       ctx.fillText(`Đường nét cao độ F0 (${acousticData.toneDesc || toneId})`, rx, 16);
 
       ctx.strokeStyle = isDark ? '#1e293b' : '#cbd5e1';
-      ctx.strokeRect(rx, 26, rw, H - 40);
+      ctx.strokeRect(rx, 26, rw, Math.max(40, H - 40));
 
       const minF = f0Base * 0.45;
       const maxF = f0Base * 1.65;
+      const fDen = Math.max(1, acousticData.f0.length - 1);
       ctx.strokeStyle = '#38bdf8';
       ctx.lineWidth = 2.6;
       ctx.beginPath();
       acousticData.f0.forEach((f, i) => {
-        const x = rx + (i / (acousticData.f0.length - 1)) * rw;
-        const y = 26 + (H - 40) - ((f - minF) / (maxF - minF)) * (H - 40);
+        const x = rx + safeDiv(i, fDen, 0) * rw;
+        const norm = clamp(safeDiv(f - minF, maxF - minF, 0.5), 0, 1);
+        const y = 26 + Math.max(40, H - 40) - norm * Math.max(40, H - 40);
         if (i === 0) ctx.moveTo(x, y);
         else ctx.lineTo(x, y);
       });
       ctx.stroke();
+    },
+    [mode, isDark, reduceMotion, acousticData, selectedVowel, toneId, f0Base],
+  );
 
-      ctx.restore();
-      if (!reduceMotion) {
-        phase += 0.05;
-        rafId = window.requestAnimationFrame(draw);
-      }
-    };
+  const viewport = useCanvasViewport({
+    playing: mode === 'ipa_acoustic' && playing && !reduceMotion,
+    defaultWidth: 640,
+    defaultHeight: 155,
+    onFrame: mode === 'ipa_acoustic' ? drawAcousticFrame : undefined,
+  });
+  const effectiveReduce = reduceMotion || viewport.effectiveReducedMotion;
 
-    draw();
-    return () => {
-      if (rafId) window.cancelAnimationFrame(rafId);
-    };
-  }, [mode, isDark, reduceMotion, acousticData, selectedVowel, toneId, f0Base]);
+  useEffect(() => {
+    if (mode === 'ipa_acoustic') {
+      viewport.redraw();
+    }
+  }, [mode, drawAcousticFrame, viewport.redraw]);
 
   const speak = (text: string, lang = 'en-US') => {
     const ok = audio?.speakVoice(text, lang);
@@ -279,11 +287,36 @@ export const LangIpaSentenceLabEngine: React.FC<LabEngineProps> = ({
         const u = new SpeechSynthesisUtterance(text);
         u.lang = lang;
         window.speechSynthesis.speak(u);
-      } catch {
-        // graceful fallback if browser lacks speech synthesis
+      } catch (err) {
+        console.warn('Browser speechSynthesis unavailable:', err);
       }
     }
     onEngineEvent?.('pronounce', { text, lang });
+  };
+
+  const handleLocalReset = () => {
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch (err) {
+        console.warn('speechSynthesis cancel failed:', err);
+      }
+    }
+    setMode(initialMode);
+    setVowelIdx(0);
+    setToneId('sac');
+    setTenseIdx(2);
+    setShowPassive(false);
+    setSubjIdx(0);
+    setAuxIdx(0);
+    setVerbIdx(0);
+    setObjIdx(0);
+    setTimeIdx(0);
+    setPlaying(!effectiveReduce);
+    for (const p of item.preset_params) {
+      setParam(p.key, p.default);
+    }
+    viewport.resetClock();
   };
 
   // Normalize tongue position inside vocal tract SVG from F1/F2
@@ -346,18 +379,43 @@ export const LangIpaSentenceLabEngine: React.FC<LabEngineProps> = ({
           </button>
         </div>
 
-        <button
-          type="button"
-          onClick={() =>
-            mode === 'ipa_acoustic'
-              ? speak(selectedVowel.word, 'en-US')
-              : speak(showPassive ? activeTense.passive : activeTense.example, 'en-US')
-          }
-          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-sky-500 hover:bg-sky-600 text-white font-semibold"
-        >
-          <Volume2 className="w-3.5 h-3.5" />
-          Phát âm {mode === 'ipa_acoustic' ? `“${selectedVowel.word}”` : 'câu mẫu'}
-        </button>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {mode === 'ipa_acoustic' && (
+            <button
+              type="button"
+              onClick={() => setPlaying((p) => !p)}
+              disabled={effectiveReduce}
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border ${
+                isDark ? 'border-slate-700 hover:bg-slate-800' : 'border-slate-300 hover:bg-slate-100'
+              } disabled:opacity-40`}
+            >
+              {playing && !effectiveReduce ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+              {playing ? 'Tạm dừng' : 'Chạy sóng'}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleLocalReset}
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border ${
+              isDark ? 'border-slate-700 hover:bg-slate-800' : 'border-slate-300 hover:bg-slate-100'
+            }`}
+            title="Đặt lại phòng ngữ âm & câu"
+          >
+            <RotateCcw className="w-3.5 h-3.5" /> Đặt lại
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              mode === 'ipa_acoustic'
+                ? speak(selectedVowel.word, 'en-US')
+                : speak(showPassive ? activeTense.passive : activeTense.example, 'en-US')
+            }
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-sky-500 hover:bg-sky-600 text-white font-semibold"
+          >
+            <Volume2 className="w-3.5 h-3.5" />
+            Phát âm {mode === 'ipa_acoustic' ? `“${selectedVowel.word}”` : 'câu mẫu'}
+          </button>
+        </div>
       </div>
 
       {mode === 'ipa_acoustic' ? (
@@ -488,8 +546,8 @@ export const LangIpaSentenceLabEngine: React.FC<LabEngineProps> = ({
           </div>
 
           {/* Lower row: Live Acoustic Waveform & 6-Tone F0 Pitch Contour */}
-          <div className="h-[155px] w-full rounded-xl overflow-hidden border border-slate-800/40">
-            <canvas ref={canvasRef} className="w-full h-full block" />
+          <div ref={viewport.containerRef} className="h-[155px] w-full rounded-xl overflow-hidden border border-slate-800/40">
+            <canvas ref={viewport.canvasRef} className="w-full h-full block" />
           </div>
         </div>
       ) : (

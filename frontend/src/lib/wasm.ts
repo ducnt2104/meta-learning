@@ -1445,3 +1445,160 @@ export async function simEvalF32(
   }
   return null;
 }
+
+// ============================================================
+// Phase 1 v4.0 — Vietnamese Diacritic-Insensitive Catalog Search
+// ============================================================
+
+/**
+ * Normalizes Vietnamese text for diacritic-insensitive search (`Đ/đ -> d`, lowercase, stripped accents).
+ */
+export function normalizeVi(input: string | null | undefined): string {
+  return (input || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/[^a-z0-9\s]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export interface CatalogSearchableItem {
+  id: string;
+  name?: string;
+  title?: string;
+  description?: string;
+  category?: string;
+  categoryLabel?: string;
+  rarity?: string;
+  rarityLabel?: string;
+  tags?: string[] | string;
+}
+
+export interface CatalogSearchFilters {
+  category?: string;
+  rarity?: string;
+  tag?: string;
+  limit?: number;
+}
+
+export interface CatalogSearchWorkerResult {
+  ids: string[];
+  total: number;
+  elapsed_us: number;
+}
+
+function localSearchCatalogItems(
+  items: readonly CatalogSearchableItem[],
+  query: string,
+  filters: CatalogSearchFilters
+): CatalogSearchWorkerResult {
+  const t0 = typeof performance !== 'undefined' ? performance.now() : 0;
+  const qFold = normalizeVi(query);
+  const qTokens = qFold ? qFold.split(' ').filter(Boolean) : [];
+  const catFilter = filters.category ? normalizeVi(filters.category) : '';
+  const rarityFilter = filters.rarity ? normalizeVi(filters.rarity) : '';
+  const tagFilter = filters.tag ? normalizeVi(filters.tag) : '';
+  const limit = filters.limit && filters.limit > 0 ? filters.limit : 0;
+
+  const scored: Array<{ id: string; score: number }> = [];
+  for (const item of items) {
+    if (!item?.id) continue;
+    if (catFilter && catFilter !== 'all' && normalizeVi(item.category) !== catFilter) continue;
+    if (rarityFilter && rarityFilter !== 'all' && normalizeVi(item.rarity) !== rarityFilter) continue;
+    const tagsRaw = Array.isArray(item.tags) ? item.tags.join(' ') : item.tags || '';
+    const tagsFold = normalizeVi(tagsRaw);
+    if (tagFilter && tagFilter !== 'all' && !tagsFold.includes(tagFilter)) continue;
+
+    if (!qFold) {
+      scored.push({ id: item.id, score: 1 });
+      continue;
+    }
+
+    const nameFold = normalizeVi(item.name || item.title);
+    const descFold = normalizeVi(item.description);
+    const catFold = normalizeVi(item.categoryLabel || item.category);
+    const rarFold = normalizeVi(item.rarityLabel || item.rarity);
+
+    let score = 0;
+    if (nameFold === qFold) score += 120;
+    else if (nameFold.startsWith(qFold)) score += 95;
+    else if (nameFold.includes(qFold)) score += 80;
+    if (tagsFold.includes(qFold)) score += 50;
+    if (catFold.includes(qFold) || rarFold.includes(qFold)) score += 35;
+    if (descFold.includes(qFold)) score += 25;
+
+    let matchedTokens = 0;
+    let allTokens = true;
+    for (const tok of qTokens) {
+      if (nameFold.includes(tok)) {
+        score += 18;
+        matchedTokens += 1;
+      } else if (tagsFold.includes(tok)) {
+        score += 12;
+        matchedTokens += 1;
+      } else if (catFold.includes(tok) || rarFold.includes(tok) || descFold.includes(tok)) {
+        score += 8;
+        matchedTokens += 1;
+      } else {
+        allTokens = false;
+      }
+    }
+    // Enforce AND semantics for multi-word queries so "phao hoa" never matches "canh hoa anh dao"
+    if (qTokens.length > 1 && !allTokens && score < 50) {
+      score = 0;
+    } else if (allTokens && qTokens.length > 1) {
+      score += 20;
+    } else if (qTokens.length === 1 && matchedTokens === 0 && score < 25) {
+      score = 0;
+    }
+
+    if (score === 0 && qFold.length >= 3) {
+      const compactQ = qFold.replace(/\s+/g, '');
+      const compactName = nameFold.replace(/\s+/g, '');
+      let qi = 0;
+      for (let ti = 0; ti < compactName.length && qi < compactQ.length; ti++) {
+        if (compactName[ti] === compactQ[qi]) qi++;
+      }
+      if (qi === compactQ.length) {
+        score += Math.round((compactQ.length / Math.max(compactName.length, 1)) * 20);
+      }
+    }
+
+    if (score > 0) scored.push({ id: item.id, score });
+  }
+
+  if (qFold) {
+    scored.sort((a, b) => b.score - a.score);
+  }
+  const sliced = limit > 0 ? scored.slice(0, limit) : scored;
+  const elapsed_us =
+    typeof performance !== 'undefined' ? Math.max(1, Math.round((performance.now() - t0) * 1000)) : 1;
+
+  return {
+    ids: sliced.map((s) => s.id),
+    total: scored.length,
+    elapsed_us,
+  };
+}
+
+/**
+ * Off-main-thread Vietnamese diacritic-insensitive fuzzy catalog search & filter.
+ * Runs in `wasm.worker.ts` (WASM or Worker-TS) with automatic pure-TS fallback when Worker is absent.
+ */
+export async function searchCatalogItemsWorker(
+  items: readonly CatalogSearchableItem[],
+  query: string,
+  filters: CatalogSearchFilters = {}
+): Promise<CatalogSearchWorkerResult> {
+  const fromWorker = await callWorker<CatalogSearchWorkerResult>('search_catalog_items', [
+    JSON.stringify(items),
+    query || '',
+    JSON.stringify(filters),
+  ]);
+  if (fromWorker && Array.isArray(fromWorker.ids)) {
+    return fromWorker;
+  }
+  return localSearchCatalogItems(items, query, filters);
+}

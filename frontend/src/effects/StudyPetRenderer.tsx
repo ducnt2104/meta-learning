@@ -1,10 +1,16 @@
-import React, { useId } from 'react';
+import React, { useEffect, useId, useState } from 'react';
 import {
   PETS_CATALOG,
   getPetById,
   resolvePetEvolutionStage,
   type PetSpecies,
+  type StudyPetItem,
 } from '@/catalog';
+import {
+  isPhase2ItemId,
+  resolvePhase2VisualMeta,
+  subscribePhase2Expansion,
+} from '@/catalog/phase2ExpansionLoader';
 
 export type PetMood = 'happy' | 'focused' | 'celebrating' | 'sleepy' | 'encouraging';
 
@@ -152,8 +158,48 @@ function renderSpeciesSilhouette(
   );
 }
 
+const STYLE_TO_SPECIES: Record<string, PetSpecies> = {
+  galaxy: 'cosmic_spirit',
+  cyberpunk: 'mini_bot',
+  fire: 'phoenix',
+  nature: 'jade_dragon',
+  ocean: 'crystal_turtle',
+  crystal: 'arctic_fox',
+  anime: 'star_unicorn',
+  retro: 'cat',
+  minimal: 'owl',
+  classic: 'squirrel',
+};
+
+export function resolvePetOrPhase2(petId?: string | null): StudyPetItem {
+  const legacy = getPetById(petId);
+  if (legacy) return legacy;
+  if (petId && isPhase2ItemId(petId)) {
+    const meta = resolvePhase2VisualMeta(petId);
+    const base = PETS_CATALOG[0];
+    return {
+      id: petId,
+      name: meta.name,
+      description: `Linh thú đồng hành phong cách ${meta.style}.`,
+      category: 'pets',
+      rarity: meta.rarity,
+      price: 0,
+      config: {
+        species: STYLE_TO_SPECIES[meta.style] ?? 'cosmic_spirit',
+        primaryColor: meta.colors[0],
+        secondaryColor: meta.colors[2],
+        accentColor: meta.colors[1],
+        eyeColor: '#0F172A',
+        studyQuirk: `Đồng hành cùng bạn chinh phục mục tiêu mỗi ngày.`,
+        stages: base.config.stages,
+      },
+    };
+  }
+  return PETS_CATALOG[0];
+}
+
 /**
- * Vector Study Pet Renderer supporting 10 species, 4 evolution stages, and live mood animations.
+ * Vector Study Pet Renderer supporting 10 legacy species + all Phase 2 pets, 4 evolution stages, and live mood animations.
  */
 export const StudyPetRenderer: React.FC<StudyPetRendererProps> = ({
   petId,
@@ -164,7 +210,13 @@ export const StudyPetRenderer: React.FC<StudyPetRendererProps> = ({
   className = '',
 }) => {
   const gradId = useId().replace(/[^a-zA-Z0-9]/g, '');
-  const pet = getPetById(petId) ?? PETS_CATALOG[0];
+  const [, setRev] = useState(0);
+  useEffect(() => {
+    if (!isPhase2ItemId(petId)) return;
+    return subscribePhase2Expansion(() => setRev((r) => r + 1));
+  }, [petId]);
+
+  const pet = resolvePetOrPhase2(petId);
   const stageInfo = resolvePetEvolutionStage(xp, pet);
   const { species, primaryColor, secondaryColor, accentColor, eyeColor } = pet.config;
 

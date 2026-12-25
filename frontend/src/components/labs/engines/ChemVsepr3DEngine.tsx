@@ -1,10 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Canvas, useFrame } from '@react-three/fiber';
+import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import { Html, Line, OrbitControls } from '@react-three/drei';
 import * as THREE from 'three';
 import { Atom, Eye, Pause, Play, RotateCcw, Sparkles } from 'lucide-react';
 import type { LabEngineProps } from '@/labs-catalog/types';
 import { simComputeSync } from '@/labs-catalog/wasmBridge';
+import { attachWebGLContextLossGuard, useCanvasViewport } from '@/hooks/useCanvasViewport';
+import { clamp, safeDiv, sanitizeFinite } from '../labMath';
 
 type ChemViewMode = 'vsepr' | 'benzene' | 'orbital' | 'isomer';
 
@@ -92,6 +94,29 @@ const MOLECULE_PRESETS = [
 ] as const;
 
 const UP_VEC = new THREE.Vector3(0, 1, 0);
+
+function SceneDisposeGuard() {
+  const { scene } = useThree();
+  useEffect(() => {
+    return () => {
+      scene.traverse((obj) => {
+        if (obj instanceof THREE.Mesh || obj instanceof THREE.Line) {
+          obj.geometry?.dispose();
+          const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+          for (const mat of mats) {
+            if (!mat) continue;
+            const std = mat as THREE.MeshStandardMaterial;
+            std.map?.dispose?.();
+            std.normalMap?.dispose?.();
+            std.roughnessMap?.dispose?.();
+            mat.dispose();
+          }
+        }
+      });
+    };
+  }, [scene]);
+  return null;
+}
 
 function pickParam(params: Record<string, number>, keys: string[], fallback: number): number {
   for (const k of keys) {
@@ -737,6 +762,23 @@ export const ChemVsepr3DEngine: React.FC<LabEngineProps> = ({
   const [showLabels, setShowLabels] = useState(true);
   const [autoSpin, setAutoSpin] = useState(!reduceMotion);
   const [isTrans, setIsTrans] = useState(false);
+  const [contextLost, setContextLost] = useState(false);
+  const [canvasKey, setCanvasKey] = useState(0);
+  const contextCleanupRef = useRef<(() => void) | null>(null);
+
+  const viewport = useCanvasViewport({
+    playing: autoSpin && !reduceMotion && !contextLost,
+    defaultWidth: 640,
+    defaultHeight: 390,
+  });
+  const effectiveReduce = reduceMotion || viewport.effectiveReducedMotion;
+
+  useEffect(() => {
+    return () => {
+      contextCleanupRef.current?.();
+      contextCleanupRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     setViewMode(initialSelection.mode);
@@ -752,16 +794,16 @@ export const ChemVsepr3DEngine: React.FC<LabEngineProps> = ({
   const bpParam = pickParam(params, ['bonding_pairs', 'bp', 'n_bonds', 'ligands'], presetObj.bp);
   const lpParam = pickParam(params, ['lone_pairs', 'lp', 'e_pairs'], presetObj.lp);
   const bondLenParam = pickParam(params, ['bond_length', 'bond_len', 'r_bond', 'd'], presetObj.len);
-  const orbitalKind = Math.round(pickParam(params, ['orbital_l', 'l', 'orbital_type', 'n'], 1)) % 4;
+  const orbitalKind = ((Math.round(sanitizeFinite(pickParam(params, ['orbital_l', 'l', 'orbital_type', 'n'], 1), 1)) % 4) + 4) % 4;
   const isomerToggle = pickParam(params, ['is_trans', 'trans', 'isomer'], isTrans ? 1 : 0) >= 0.5;
 
   const hasCustomVseprParams =
     'bonding_pairs' in params || 'bp' in params || 'lone_pairs' in params || 'lp' in params;
 
   const computed = useMemo<VseprComputed>(() => {
-    const bp = Math.max(2, Math.min(6, Math.round(bpParam)));
-    const lp = Math.max(0, Math.min(3, Math.round(lpParam)));
-    const len = Math.max(0.8, Math.min(2.4, bondLenParam));
+    const bp = Math.round(clamp(bpParam, 2, 6));
+    const lp = Math.round(clamp(lpParam, 0, 3));
+    const len = clamp(bondLenParam, 0.8, 2.4);
 
     const wasmPayload = hasCustomVseprParams
       ? { central: presetObj.central, ligand: presetObj.ligand, bonding_pairs: bp, lone_pairs: lp, bond_length_a: len }
@@ -787,8 +829,21 @@ export const ChemVsepr3DEngine: React.FC<LabEngineProps> = ({
 
   const centralEl = computed.atoms[0]?.element ?? presetObj.central;
   const centralInfo = ELEMENT_DATA[centralEl] ?? ELEMENT_DATA.C;
-  const scaleFactor = Math.max(0.85, Math.min(1.5, bondLenParam / (presetObj.len || 1.15)));
+  const scaleFactor = clamp(safeDiv(bondLenParam, presetObj.len || 1.15, 1), 0.85, 1.5);
   const orbitalNames = ['Obitan s (l = 0)', 'Obitan p (l = 1)', 'Obitan d_z² (l = 2)', 'Obitan d_xy (l = 2)'];
+
+  const handleLocalReset = () => {
+    setPresetId(initialSelection.preset);
+    setViewMode(initialSelection.mode);
+    setIsTrans(false);
+    setShowLabels(true);
+    setAutoSpin(!effectiveReduce);
+    setContextLost(false);
+    setCanvasKey((k) => k + 1);
+    for (const p of item.preset_params) {
+      setParam(p.key, p.default);
+    }
+  };
 
   return (
     <div
@@ -848,28 +903,24 @@ export const ChemVsepr3DEngine: React.FC<LabEngineProps> = ({
           <button
             type="button"
             onClick={() => setAutoSpin((v) => !v)}
-            disabled={reduceMotion}
+            disabled={effectiveReduce}
             className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border ${
               isDark ? 'border-slate-700 hover:bg-slate-800' : 'border-slate-300 hover:bg-slate-100'
             } disabled:opacity-40`}
           >
-            {autoSpin && !reduceMotion ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+            {autoSpin && !effectiveReduce ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
             Xoay
           </button>
           <button
             type="button"
-            onClick={() => {
-              setPresetId(initialSelection.preset);
-              setViewMode(initialSelection.mode);
-              if ('bonding_pairs' in params) setParam('bonding_pairs', presetObj.bp);
-              if ('lone_pairs' in params) setParam('lone_pairs', presetObj.lp);
-            }}
-            className={`p-1.5 rounded-lg border ${
+            onClick={handleLocalReset}
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border ${
               isDark ? 'border-slate-700 hover:bg-slate-800' : 'border-slate-300 hover:bg-slate-100'
             }`}
-            title="Đặt lại"
+            title="Đặt lại mô phỏng 3D"
           >
             <RotateCcw className="w-3.5 h-3.5" />
+            <span>Đặt lại</span>
           </button>
         </div>
       </div>
@@ -941,25 +992,57 @@ export const ChemVsepr3DEngine: React.FC<LabEngineProps> = ({
       )}
 
       {/* 3D Interactive Stage */}
-      <div className="relative h-[370px] sm:h-[410px] w-full">
-        <Canvas camera={{ position: [0, 1.5, 4.8], fov: 44 }} dpr={[1, 2]}>
-          <color attach="background" args={[isDark ? '#020617' : '#f1f5f9']} />
-          <ambientLight intensity={isDark ? 0.65 : 0.85} />
-          <directionalLight position={[5, 6, 5]} intensity={1.25} />
-          <pointLight position={[-5, -4, -5]} intensity={0.6} color="#38bdf8" />
-          <Vsepr3DScene
-            mode={viewMode}
-            data={computed}
-            scaleFactor={scaleFactor}
-            orbitalKind={orbitalKind}
-            isTransIsomer={isomerToggle}
-            showLabels={showLabels}
-            autoSpin={autoSpin}
-            reduceMotion={reduceMotion}
-            isDark={isDark}
-          />
-          <OrbitControls enableDamping={!reduceMotion} minDistance={2.4} maxDistance={10} />
-        </Canvas>
+      <div ref={viewport.containerRef} className="relative h-[370px] sm:h-[410px] w-full">
+        {contextLost ? (
+          <div className="flex h-full w-full flex-col items-center justify-center gap-3 p-6 text-center text-xs">
+            <p className="font-semibold text-amber-400">
+              Ngữ cảnh đồ họa WebGL tạm thời bị gián đoạn.
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setContextLost(false);
+                setCanvasKey((k) => k + 1);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500 px-3 py-1.5 font-semibold text-white hover:bg-sky-600"
+            >
+              <RotateCcw className="h-3.5 w-3.5" /> Khởi động lại khung hình 3D
+            </button>
+          </div>
+        ) : (
+          <Canvas
+            key={canvasKey}
+            frameloop={viewport.frameloop}
+            camera={{ position: [0, 1.5, 4.8], fov: 44 }}
+            dpr={[1, viewport.dpr]}
+            onCreated={({ gl }) => {
+              contextCleanupRef.current?.();
+              contextCleanupRef.current = attachWebGLContextLossGuard(
+                gl.domElement,
+                () => setContextLost(true),
+                () => setContextLost(false),
+              );
+            }}
+          >
+            <SceneDisposeGuard />
+            <color attach="background" args={[isDark ? '#020617' : '#f1f5f9']} />
+            <ambientLight intensity={isDark ? 0.65 : 0.85} />
+            <directionalLight position={[5, 6, 5]} intensity={1.25} />
+            <pointLight position={[-5, -4, -5]} intensity={0.6} color="#38bdf8" />
+            <Vsepr3DScene
+              mode={viewMode}
+              data={computed}
+              scaleFactor={scaleFactor}
+              orbitalKind={orbitalKind}
+              isTransIsomer={isomerToggle}
+              showLabels={showLabels}
+              autoSpin={autoSpin}
+              reduceMotion={effectiveReduce}
+              isDark={isDark}
+            />
+            <OrbitControls enableDamping={!effectiveReduce} minDistance={2.4} maxDistance={10} />
+          </Canvas>
+        )}
 
         {/* Periodic Element Badge (Top-Left) */}
         <div

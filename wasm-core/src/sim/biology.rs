@@ -323,7 +323,8 @@ pub fn compute_bio_dynamics(p: &Value) -> Result<Value, String> {
             let mut series = Vec::with_capacity(steps);
             for i in 0..steps {
                 let t = t_max * (i as f64 / (steps - 1) as f64);
-                let n = k / (1.0 + ((k - n0) / n0) * (-r * t).exp());
+                let denom = (1.0 + ((k - n0) / n0) * (-r * t).exp()).max(1e-12);
+                let n = k / denom;
                 let growth_rate = r * n * (1.0 - n / k);
                 series.push(json!({ "t": round4(t), "n": round4(n), "dn_dt": round4(growth_rate) }));
             }
@@ -419,7 +420,12 @@ pub fn compute_bio_dynamics(p: &Value) -> Result<Value, String> {
             let steps = get_usize(p, "steps", 240, 20, 800);
 
             let deriv = |px: f64, py: f64| -> (f64, f64) {
-                (alpha * px - beta * px * py, delta * px * py - gamma * py)
+                let dx = alpha * px - beta * px * py;
+                let dy = delta * px * py - gamma * py;
+                (
+                    if dx.is_finite() { dx.clamp(-1e7, 1e7) } else { 0.0 },
+                    if dy.is_finite() { dy.clamp(-1e7, 1e7) } else { 0.0 },
+                )
             };
 
             let mut series = Vec::with_capacity(steps);
@@ -427,11 +433,22 @@ pub fn compute_bio_dynamics(p: &Value) -> Result<Value, String> {
                 let t = i as f64 * dt;
                 series.push(json!({ "t": round4(t), "prey": round4(x), "predator": round4(y) }));
                 let (k1x, k1y) = deriv(x, y);
-                let (k2x, k2y) = deriv((x + 0.5 * dt * k1x).max(0.0), (y + 0.5 * dt * k1y).max(0.0));
-                let (k3x, k3y) = deriv((x + 0.5 * dt * k2x).max(0.0), (y + 0.5 * dt * k2y).max(0.0));
-                let (k4x, k4y) = deriv((x + dt * k3x).max(0.0), (y + dt * k3y).max(0.0));
-                x = (x + (dt / 6.0) * (k1x + 2.0 * k2x + 2.0 * k3x + k4x)).clamp(0.0, 1e5);
-                y = (y + (dt / 6.0) * (k1y + 2.0 * k2y + 2.0 * k3y + k4y)).clamp(0.0, 1e5);
+                let (k2x, k2y) = deriv(
+                    (x + 0.5 * dt * k1x).clamp(0.0, 1e5),
+                    (y + 0.5 * dt * k1y).clamp(0.0, 1e5),
+                );
+                let (k3x, k3y) = deriv(
+                    (x + 0.5 * dt * k2x).clamp(0.0, 1e5),
+                    (y + 0.5 * dt * k2y).clamp(0.0, 1e5),
+                );
+                let (k4x, k4y) = deriv(
+                    (x + dt * k3x).clamp(0.0, 1e5),
+                    (y + dt * k3y).clamp(0.0, 1e5),
+                );
+                let nx = x + (dt / 6.0) * (k1x + 2.0 * k2x + 2.0 * k3x + k4x);
+                let ny = y + (dt / 6.0) * (k1y + 2.0 * k2y + 2.0 * k3y + k4y);
+                x = if nx.is_finite() { nx.clamp(0.0, 1e5) } else { x };
+                y = if ny.is_finite() { ny.clamp(0.0, 1e5) } else { y };
             }
 
             Ok(json!({

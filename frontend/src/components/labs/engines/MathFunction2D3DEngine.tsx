@@ -3,6 +3,8 @@ import { Box, Grid, Pause, Play, RotateCcw, TrendingUp } from 'lucide-react';
 import type { LabEngineProps } from '@/labs-catalog/types';
 import { evalLabExpr, formatLabNumber } from '@/labs-catalog/expr';
 import { simEvalF32Sync } from '@/labs-catalog/wasmBridge';
+import { useCanvasViewport, type CanvasFrameInfo } from '@/hooks/useCanvasViewport';
+import { safeDiv, safeLog10 } from '../labMath';
 
 function pickParam(params: Record<string, number>, keys: string[], fallback: number): number {
   for (const k of keys) {
@@ -87,15 +89,12 @@ export const MathFunction2D3DEngine: React.FC<LabEngineProps> = ({
   const [localX0, setLocalX0] = useState(1);
   const [orbit, setOrbit] = useState({ yaw: 0.72, pitch: 0.56 });
 
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const draggingRef = useRef<{ active: boolean; lastX: number; lastY: number }>({
     active: false,
     lastX: 0,
     lastY: 0,
   });
   const phaseRef = useRef(0);
-  const sizeRef = useRef({ w: 680, h: 400 });
 
   useEffect(() => {
     setViewMode(initial3D ? '3d' : '2d');
@@ -341,75 +340,42 @@ export const MathFunction2D3DEngine: React.FC<LabEngineProps> = ({
     return { gx, gy, verts, zMin, zMax, span };
   }, [item.scene, stdVars, params, zoom]);
 
-  // Observe container size
-  useEffect(() => {
-    const el = containerRef.current;
-    if (!el) return;
-    const ro = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        const w = Math.max(280, Math.floor(entry.contentRect.width));
-        const h = Math.max(300, Math.floor(entry.contentRect.height));
-        sizeRef.current = { w, h };
-      }
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
+  const drawFrame = (ctx: CanvasRenderingContext2D, frame: CanvasFrameInfo) => {
+    if (frame.isAnimating) {
+      phaseRef.current += frame.dt;
+    }
+    const w = frame.width;
+    const h = frame.height;
 
-  // Main 60FPS render loop
-  useEffect(() => {
-    let rafId = 0;
-    let lastTs = performance.now();
+    ctx.save();
 
-    const draw = (now: number) => {
-      const dt = Math.min(0.05, (now - lastTs) / 1000);
-      lastTs = now;
-      if (playing && !reduceMotion) {
-        phaseRef.current += dt;
-      }
+    // Background
+    const bg = isDark ? '#0b1120' : '#f8fafc';
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, w, h);
 
-      const canvas = canvasRef.current;
-      if (!canvas) {
-        rafId = requestAnimationFrame(draw);
-        return;
-      }
-      const { w, h } = sizeRef.current;
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
-        canvas.width = Math.floor(w * dpr);
-        canvas.height = Math.floor(h * dpr);
-      }
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
+    if (viewMode === '2d') {
+      const padL = 46;
+      const padR = 20;
+      const padT = 22;
+      const padB = 34;
+      const plotW = Math.max(10, w - padL - padR);
+      const plotH = Math.max(10, h - padT - padB);
+      const { xMin, xMax } = domain2D;
+      const { yMin, yMax, pts, roots, extrema, evalAt } = analysis2D;
 
-      ctx.save();
-      ctx.scale(dpr, dpr);
+      const xSpan = Math.max(1e-3, xMax - xMin);
+      const ySpan = Math.max(1e-3, yMax - yMin);
+      const toPx = (x: number) => padL + safeDiv(x - xMin, xSpan, 0.5) * plotW;
+      const toPy = (y: number) => padT + safeDiv(yMax - y, ySpan, 0.5) * plotH;
 
-      // Background
-      const bg = isDark ? '#0b1120' : '#f8fafc';
-      ctx.fillStyle = bg;
-      ctx.fillRect(0, 0, w, h);
-
-      if (viewMode === '2d') {
-        const padL = 46;
-        const padR = 20;
-        const padT = 22;
-        const padB = 34;
-        const plotW = w - padL - padR;
-        const plotH = h - padT - padB;
-        const { xMin, xMax } = domain2D;
-        const { yMin, yMax, pts, roots, extrema, evalAt } = analysis2D;
-
-        const toPx = (x: number) => padL + ((x - xMin) / (xMax - xMin)) * plotW;
-        const toPy = (y: number) => padT + ((yMax - y) / (yMax - yMin)) * plotH;
-
-        // Grid lines
-        ctx.strokeStyle = isDark ? 'rgba(148,163,184,0.12)' : 'rgba(15,23,42,0.08)';
-        ctx.lineWidth = 1;
-        const xStep = Math.pow(10, Math.floor(Math.log10((xMax - xMin) / 6)));
-        const niceXStep = (xMax - xMin) / xStep > 10 ? xStep * 2 : xStep;
-        const yStep = Math.pow(10, Math.floor(Math.log10((yMax - yMin) / 5)));
-        const niceYStep = (yMax - yMin) / yStep > 10 ? yStep * 2 : yStep;
+      // Grid lines (safeLog10 guards xMax <= xMin / yMax <= yMin)
+      ctx.strokeStyle = isDark ? 'rgba(148,163,184,0.12)' : 'rgba(15,23,42,0.08)';
+      ctx.lineWidth = 1;
+      const xStep = Math.max(1e-3, Math.pow(10, Math.floor(safeLog10(xSpan / 6, 0))));
+      const niceXStep = safeDiv(xSpan, xStep, 6) > 10 ? xStep * 2 : xStep;
+      const yStep = Math.max(1e-3, Math.pow(10, Math.floor(safeLog10(ySpan / 5, 0))));
+      const niceYStep = safeDiv(ySpan, yStep, 5) > 10 ? yStep * 2 : yStep;
 
         ctx.font = '11px ui-monospace, SFMono-Regular, monospace';
         ctx.fillStyle = isDark ? '#94a3b8' : '#64748b';
@@ -696,12 +662,19 @@ export const MathFunction2D3DEngine: React.FC<LabEngineProps> = ({
       }
 
       ctx.restore();
-      rafId = requestAnimationFrame(draw);
-    };
+  };
 
-    rafId = requestAnimationFrame(draw);
-    return () => cancelAnimationFrame(rafId);
-  }, [viewMode, isDark, playing, reduceMotion, domain2D, analysis2D, surface3D, showDerivative, activeX0, x0ParamKey, orbit]);
+  const viewport = useCanvasViewport({
+    playing: playing && !reduceMotion,
+    defaultWidth: 680,
+    defaultHeight: 400,
+    onFrame: drawFrame,
+  });
+
+  useEffect(() => {
+    viewport.redraw();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [viewMode, isDark, domain2D, analysis2D, surface3D, showDerivative, activeX0, x0ParamKey, orbit]);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -822,9 +795,11 @@ export const MathFunction2D3DEngine: React.FC<LabEngineProps> = ({
           <button
             type="button"
             onClick={() => {
+              phaseRef.current = 0;
               setZoom(1);
               setOrbit({ yaw: 0.72, pitch: 0.56 });
               setLocalX0(1);
+              viewport.resetClock();
             }}
             className={`inline-flex items-center rounded-lg p-1.5 text-xs ${isDark ? 'bg-slate-800 hover:bg-slate-700' : 'bg-slate-100 hover:bg-slate-200'}`}
             title="Đặt lại góc nhìn"
@@ -834,9 +809,9 @@ export const MathFunction2D3DEngine: React.FC<LabEngineProps> = ({
         </div>
       </div>
 
-      <div ref={containerRef} className="relative h-[360px] sm:h-[410px] w-full overflow-hidden rounded-xl border border-indigo-500/20">
+      <div ref={viewport.containerRef} className="relative h-[360px] sm:h-[410px] w-full overflow-hidden rounded-xl border border-indigo-500/20">
         <canvas
-          ref={canvasRef}
+          ref={viewport.canvasRef}
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}

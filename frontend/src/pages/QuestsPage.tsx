@@ -16,6 +16,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { Layout } from '@/components/Layout';
+import { MotivationLoopCard } from '@/components/MotivationLoopCard';
 import { useEconomy } from '@/contexts/EconomyContext';
 import { useToast } from '@/contexts/ToastContext';
 import { claimAllQuests, claimQuest, claimQuestMilestone, getQuests } from '@/lib/api';
@@ -188,6 +189,7 @@ export function QuestsPage() {
               disabled={claimingAll || claimableCount === 0}
               onClick={() => void handleClaimAll()}
               className="btn-accent text-xs"
+              title="Nhận toàn bộ nhiệm vụ đã hoàn thành — phần thưởng MLC & EXP tự động cộng thêm % từ Thú cưng học tập đang trang bị"
             >
               <CheckCheck className="h-3.5 w-3.5" />
               {claimingAll ? 'Đang nhận...' : `Nhận tất cả (${claimableCount})`}
@@ -197,29 +199,39 @@ export function QuestsPage() {
               onClick={() => void loadQuests(false)}
               className="btn-secondary min-h-[36px] px-2.5 text-xs"
               aria-label="Làm mới nhiệm vụ"
+              title="Đồng bộ tiến độ nhiệm vụ mới nhất"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
             </button>
           </div>
         </header>
 
+        {/* Compact Unified Motivation Loop */}
+        <MotivationLoopCard compact />
+
         {/* Daily Progress & 4 Milestone Chests (25 / 50 / 75 / 100%) */}
-        <section className="card space-y-4 p-5">
+        <section className="card space-y-4 p-4 sm:p-5">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 className="text-sm font-bold text-ink">
                 Tiến độ nhiệm vụ ngày: <span className="font-mono text-accent-600">{dailyPct}%</span>
               </h2>
               <p className="text-xs text-ink-muted">
-                Đạt mốc 25%, 50%, 75% và 100% để mở rương thưởng thêm mỗi ngày.
+                Đạt mốc 25%, 50%, 75% và 100% để mở rương thưởng thêm mỗi ngày (được cộng thêm Pet Buff MLC).
               </p>
             </div>
             <div className="flex flex-wrap gap-2 text-[11px]">
-              <span className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface-muted/60 px-2.5 py-1 font-mono text-ink-secondary">
+              <span
+                className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface-muted/60 px-2.5 py-1 font-mono text-ink-secondary"
+                title="Nhiệm vụ hằng ngày tự động làm mới vào 00:00 (GMT+7)"
+              >
                 <Clock className="h-3.5 w-3.5 text-accent-600" />
                 Làm mới ngày: {formatCountdown(dailyResetTarget, nowMs)}
               </span>
-              <span className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface-muted/60 px-2.5 py-1 font-mono text-ink-secondary">
+              <span
+                className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface-muted/60 px-2.5 py-1 font-mono text-ink-secondary"
+                title="Nhiệm vụ hằng tuần tự động làm mới vào 00:00 Thứ Hai (GMT+7)"
+              >
                 <Flame className="h-3.5 w-3.5 text-amber-500" />
                 Làm mới tuần: {formatCountdown(weeklyResetTarget, nowMs)}
               </span>
@@ -243,6 +255,13 @@ export function QuestsPage() {
                   type="button"
                   disabled={!canClaim || claimingChest === chest.percent}
                   onClick={() => void handleClaimMilestone(chest)}
+                  title={
+                    chest.claimed
+                      ? `Bạn đã mở Rương mốc ${chest.percent}% hôm nay`
+                      : canClaim
+                      ? `Bấm để mở Rương mốc ${chest.percent}% (+${chest.reward_mlc} MLC + % Pet Buff)`
+                      : `Hoàn thành ${chest.percent}% nhiệm vụ ngày để mở khóa Rương +${chest.reward_mlc} MLC`
+                  }
                   className={`flex flex-col items-center gap-1.5 rounded-2xl border p-3 text-center transition-all ${
                     chest.claimed
                       ? 'border-emerald-300/60 bg-emerald-50/45 text-emerald-700 dark:border-emerald-800/60 dark:bg-emerald-950/25 dark:text-emerald-300'
@@ -327,11 +346,17 @@ export function QuestsPage() {
                   <div className="min-w-0 flex-1 space-y-1.5">
                     <div className="flex flex-wrap items-center gap-2">
                       <h3 className="text-sm font-bold text-ink">{q.title}</h3>
-                      <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 font-mono text-[11px] font-bold text-amber-700 dark:text-amber-300">
+                      <span
+                        className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 font-mono text-[11px] font-bold text-amber-700 dark:text-amber-300"
+                        title="MetaLearn Coin (MLC) dùng để mua vật phẩm, chăm sóc Thú cưng và mở tiện ích — được cộng thêm % từ Pet Buff"
+                      >
                         <Coins className="h-3 w-3" />+{q.reward_mlc} MLC
                       </span>
                       {Boolean(q.reward_exp && q.reward_exp > 0) && (
-                        <span className="rounded-full bg-sky-500/15 px-2 py-0.5 font-mono text-[10px] font-bold text-sky-700 dark:text-sky-300">
+                        <span
+                          className="rounded-full bg-sky-500/15 px-2 py-0.5 font-mono text-[10px] font-bold text-sky-700 dark:text-sky-300"
+                          title="Điểm kinh nghiệm (EXP) tăng Cấp độ học tập và tiến hóa Thú cưng — được cộng thêm % từ Pet Buff"
+                        >
                           +{q.reward_exp} EXP
                         </span>
                       )}

@@ -3,8 +3,7 @@ use axum::extract::Request;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use dashmap::DashMap;
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Clone)]
@@ -13,37 +12,35 @@ struct Bucket {
     last_refill: Instant,
 }
 
+/// Lock-free sharded token-bucket rate limiter backed by `DashMap`.
 #[derive(Clone)]
 pub struct RateLimiter {
-    buckets: Arc<Mutex<HashMap<String, Bucket>>>,
+    buckets: Arc<DashMap<String, Bucket>>,
     max_entries: usize,
 }
 
 impl RateLimiter {
     pub fn new() -> Self {
         Self {
-            buckets: Arc::new(Mutex::new(HashMap::new())),
-            max_entries: 4096,
+            buckets: Arc::new(DashMap::new()),
+            max_entries: 8192,
         }
     }
 
     /// Returns true if allowed, false if rate-limited.
     pub fn check(&self, key: &str, capacity: f64, refill_per_sec: f64) -> bool {
         let now = Instant::now();
-        let mut guard = match self.buckets.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
 
-        if guard.len() > self.max_entries {
+        if self.buckets.len() > self.max_entries {
             let cutoff = Duration::from_secs(300);
-            guard.retain(|_, b| now.duration_since(b.last_refill) < cutoff);
-            if guard.len() > self.max_entries {
-                guard.clear();
+            self.buckets
+                .retain(|_, b| now.duration_since(b.last_refill) < cutoff);
+            if self.buckets.len() > self.max_entries {
+                self.buckets.clear();
             }
         }
 
-        let bucket = guard.entry(key.to_string()).or_insert(Bucket {
+        let mut bucket = self.buckets.entry(key.to_string()).or_insert(Bucket {
             tokens: capacity,
             last_refill: now,
         });
@@ -179,16 +176,10 @@ fn client_ip(req: &Request) -> String {
     "unknown".to_string()
 }
 
-/// Middleware protecting auth, AI, learning, feedback, and public exam submit routes.
-pub async fn rate_limit_middleware(
-    axum::extract::State(limiter): axum::extract::State<RateLimiter>,
-    req: Request,
-    next: Next,
-) -> Response {
-    let path = req.uri().path().to_string();
-    let method = req.method().as_str();
-
-    let rule = if method == "POST" && path.starts_with("/api/auth/") {
+/// Pure route-to-bucket classifier for middleware and unit tests.
+/// Returns `Some((bucket_name, capacity, refill_per_sec))`.
+pub fn classify_rate_limit_rule(method: &str, path: &str) -> Option<(&'static str, f64, f64)> {
+    if method == "POST" && path.starts_with("/api/auth/") {
         Some(("auth", 20.0, 0.5))
     } else if method == "POST"
         && (path.starts_with("/api/ai/")
@@ -203,20 +194,97 @@ pub async fn rate_limit_middleware(
                     || path.ends_with("/mindmap"))))
     {
         Some(("ai", 12.0, 0.333))
-    } else if method == "POST" && path == "/api/feedback" {
-        Some(("feedback", 6.0, 0.1))
-    } else if path.starts_with("/api/learning/") {
-        Some(("learning", 40.0, 2.0))
+    } else if matches!(method, "POST" | "PATCH" | "DELETE")
+        && ((path.starts_with("/api/chat/channels/")
+            && (path.ends_with("/messages")
+                || path.ends_with("/settings")
+                || path.ends_with("/disband")
+                || path.contains("/members/")))
+            || path.starts_with("/api/chat/messages/")
+            || path.starts_with("/api/chat/dm/")
+            || path.starts_with("/api/chat/rooms")
+            || path == "/api/chat/report"
+            || path == "/api/chat/mute")
+    {
+        Some(("chat_write", 20.0, 1.5))
+    } else if matches!(method, "POST" | "PATCH" | "DELETE")
+        && (path == "/api/classes"
+            || path == "/api/classes/join"
+            || path.starts_with("/api/community/")
+            || (path.starts_with("/api/classes/")
+                && (method == "DELETE"
+                    || path.ends_with("/add-student")
+                    || path.ends_with("/students")
+                    || path.ends_with("/students/import-file")
+                    || path.ends_with("/ban")
+                    || path.ends_with("/approve")
+                    || path.ends_with("/reject")
+                    || path.ends_with("/disband")
+                    || path.contains("/invite")
+                    || path.contains("/request"))))
+    {
+        Some(("class_action", 15.0, 0.5))
+    } else if matches!(method, "POST" | "PUT" | "PATCH" | "DELETE") && path.starts_with("/api/admin/")
+    {
+        Some(("admin_write", 30.0, 2.0))
+    } else if matches!(method, "POST" | "PUT")
+        && (path == "/api/economy/purchase"
+            || path.starts_with("/api/economy/mystery-box")
+            || path.starts_with("/api/economy/utility")
+            || path.starts_with("/api/economy/utilities/")
+            || path.starts_with("/api/economy/gift")
+            || path == "/api/economy/earn"
+            || path == "/api/economy/sync-outbox"
+            || path == "/api/giftcodes/redeem"
+            || path.starts_with("/api/quests/")
+            || (path.starts_with("/api/inbox/") && path.contains("/claim")))
+    {
+        Some(("shop_action", 25.0, 1.5))
+    } else if matches!(method, "POST" | "PATCH" | "DELETE")
+        && (path == "/api/exams"
+            || (path.starts_with("/api/exams/")
+                && (path.ends_with("/duplicate")
+                    || path.ends_with("/bookmark")
+                    || path.ends_with("/rate")
+                    || path.ends_with("/visibility")
+                    || path.ends_with("/restore")
+                    || method == "DELETE"))
+            || (path.starts_with("/api/submissions/") && path.ends_with("/sync-mistakes"))
+            || (path.starts_with("/api/mistakes/") && path.ends_with("/review")))
+    {
+        Some(("exam_write", 20.0, 1.0))
     } else if method == "POST"
         && path.starts_with("/api/public/exams/")
         && path.ends_with("/submit")
     {
         Some(("exam_submit", 10.0, 0.333))
+    } else if method == "POST" && path == "/api/feedback" {
+        Some(("feedback", 6.0, 0.1))
+    } else if method == "GET"
+        && (path.starts_with("/api/public/")
+            || path.starts_with("/api/search/")
+            || path == "/api/quests/motivation-summary"
+            || path == "/api/chat/users/search"
+            || path == "/api/classes/search-students")
+    {
+        Some(("discovery", 60.0, 3.0))
+    } else if path.starts_with("/api/learning/") || (method == "POST" && path == "/api/library/progress") {
+        Some(("learning", 40.0, 2.0))
     } else {
         None
-    };
+    }
+}
 
-    if let Some((bucket_name, capacity, refill)) = rule {
+/// Middleware protecting auth, AI, chat, class invites, shop, discovery/search, exams, learning, and feedback routes.
+pub async fn rate_limit_middleware(
+    axum::extract::State(limiter): axum::extract::State<RateLimiter>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path().to_string();
+    let method = req.method().as_str();
+
+    if let Some((bucket_name, capacity, refill)) = classify_rate_limit_rule(method, &path) {
         let ip = client_ip(&req);
         let key = format!("{bucket_name}:{ip}");
         if !limiter.check(&key, capacity, refill) {
@@ -241,6 +309,125 @@ mod tests {
         assert!(limiter.check("auth:1.2.3.4", 2.0, 0.01));
         assert!(!limiter.check("auth:1.2.3.4", 2.0, 0.01));
         assert!(limiter.check("auth:5.6.7.8", 2.0, 0.01));
+    }
+
+    #[test]
+    fn dashmap_rate_limiter_is_thread_safe_and_classifies_phase1_routes() {
+        let limiter = RateLimiter::new();
+        let handles: Vec<_> = (0..8)
+            .map(|t| {
+                let lim = limiter.clone();
+                std::thread::spawn(move || {
+                    let mut allowed = 0usize;
+                    for _ in 0..5 {
+                        if lim.check("shared:10.0.0.1", 10.0, 0.0) {
+                            allowed += 1;
+                        }
+                        assert!(lim.check(&format!("isolated:{t}"), 10.0, 0.0));
+                    }
+                    allowed
+                })
+            })
+            .collect();
+        let total_allowed: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        assert_eq!(total_allowed, 10);
+
+        assert_eq!(
+            classify_rate_limit_rule("POST", "/api/chat/channels/c1/messages").map(|r| r.0),
+            Some("chat_write")
+        );
+        assert_eq!(
+            classify_rate_limit_rule("POST", "/api/classes/c1/add-student").map(|r| r.0),
+            Some("class_action")
+        );
+        assert_eq!(
+            classify_rate_limit_rule("POST", "/api/economy/purchase").map(|r| r.0),
+            Some("shop_action")
+        );
+        assert_eq!(
+            classify_rate_limit_rule("POST", "/api/exams").map(|r| r.0),
+            Some("exam_write")
+        );
+        assert_eq!(
+            classify_rate_limit_rule("GET", "/api/public/exams").map(|r| r.0),
+            Some("discovery")
+        );
+        assert_eq!(
+            classify_rate_limit_rule("GET", "/api/search/global").map(|r| r.0),
+            Some("discovery")
+        );
+        assert_eq!(
+            classify_rate_limit_rule("GET", "/api/public/classes").map(|r| r.0),
+            Some("discovery")
+        );
+        assert_eq!(
+            classify_rate_limit_rule("GET", "/api/public/study-rooms").map(|r| r.0),
+            Some("discovery")
+        );
+        assert_eq!(
+            classify_rate_limit_rule("POST", "/api/community/invites").map(|r| r.0),
+            Some("class_action")
+        );
+        assert_eq!(
+            classify_rate_limit_rule("POST", "/api/community/join-requests").map(|r| r.0),
+            Some("class_action")
+        );
+        assert_eq!(
+            classify_rate_limit_rule("POST", "/api/chat/rooms").map(|r| r.0),
+            Some("chat_write")
+        );
+        assert_eq!(
+            classify_rate_limit_rule("POST", "/api/chat/channels/g1/members/ban").map(|r| r.0),
+            Some("chat_write")
+        );
+        assert_eq!(
+            classify_rate_limit_rule("POST", "/api/exams/e1/bookmark").map(|r| r.0),
+            Some("exam_write")
+        );
+        assert_eq!(
+            classify_rate_limit_rule("POST", "/api/exams/e1/rate").map(|r| r.0),
+            Some("exam_write")
+        );
+        assert_eq!(
+            classify_rate_limit_rule("PATCH", "/api/exams/e1/visibility").map(|r| r.0),
+            Some("exam_write")
+        );
+        assert_eq!(
+            classify_rate_limit_rule("POST", "/api/exams/e1/restore").map(|r| r.0),
+            Some("exam_write")
+        );
+        assert_eq!(
+            classify_rate_limit_rule("POST", "/api/submissions/s1/sync-mistakes").map(|r| r.0),
+            Some("exam_write")
+        );
+        assert_eq!(
+            classify_rate_limit_rule("GET", "/api/public/exams/e1/preview").map(|r| r.0),
+            Some("discovery")
+        );
+        assert_eq!(
+            classify_rate_limit_rule("GET", "/api/quests/motivation-summary").map(|r| r.0),
+            Some("discovery")
+        );
+        assert_eq!(
+            classify_rate_limit_rule("POST", "/api/quests/claim-all").map(|r| r.0),
+            Some("shop_action")
+        );
+        assert_eq!(
+            classify_rate_limit_rule("POST", "/api/admin/users/u1/resources").map(|r| r.0),
+            Some("admin_write")
+        );
+        assert_eq!(
+            classify_rate_limit_rule("DELETE", "/api/classes/c1").map(|r| r.0),
+            Some("class_action")
+        );
+        assert_eq!(
+            classify_rate_limit_rule("DELETE", "/api/chat/messages/m1").map(|r| r.0),
+            Some("chat_write")
+        );
+        assert_eq!(
+            classify_rate_limit_rule("POST", "/api/library/progress").map(|r| r.0),
+            Some("learning")
+        );
     }
 
     #[test]

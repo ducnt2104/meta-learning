@@ -79,3 +79,89 @@ export function getInitials(name?: string): string {
 export function cn(...classes: Array<string | false | null | undefined>): string {
   return classes.filter(Boolean).join(' ');
 }
+
+const VI_INT_FORMATTER = new Intl.NumberFormat('vi-VN', { maximumFractionDigits: 0 });
+
+/**
+ * Formats an exact integer with Vietnamese thousands separators (e.g. `10.003.940`) for tooltips/detail labels.
+ */
+export function formatExactNumber(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '0';
+  return VI_INT_FORMATTER.format(Math.trunc(value));
+}
+
+/**
+ * Formats large numbers compactly (e.g. `12.5K`, `10M`, `1.2B`) while keeping values < 1,000 exact.
+ * Pair with `formatExactNumber(n)` inside `title` tooltips for full precision.
+ */
+export function formatCompactNumber(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '0';
+  const sign = value < 0 ? '-' : '';
+  const abs = Math.abs(value);
+
+  if (abs < 1000) {
+    return `${sign}${Math.trunc(abs)}`;
+  }
+
+  const formatUnit = (scaled: number, suffix: string): string => {
+    const rounded = Math.round(scaled * 10) / 10;
+    const text = Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1).replace(/\.0$/, '');
+    return `${sign}${text}${suffix}`;
+  };
+
+  if (abs < 999_950) {
+    return formatUnit(abs / 1_000, 'K');
+  }
+  if (abs < 999_950_000) {
+    return formatUnit(abs / 1_000_000, 'M');
+  }
+  return formatUnit(abs / 1_000_000_000, 'B');
+}
+
+export interface RpgLevelInfo {
+  level: number;
+  exp: number;
+  levelExpStart: number;
+  nextLevelExp: number;
+  expInLevel: number;
+  expNeededInLevel: number;
+  progressPct: number;
+}
+
+const RPG_BASE_STEP_EXP = 250;
+
+/**
+ * Nonlinear quadratic RPG level curve:
+ * - Level L starts at `125 * L * (L - 1)` EXP (L1: 0, L2: 250, L3: 750, L4: 1500, ...).
+ * - Each subsequent level requires `250 * L` additional EXP.
+ * - 10,000,000 EXP maps cleanly to Lv.283 instead of linear Lv.40001.
+ */
+export function computeRpgLevel(rawExp: number | null | undefined): RpgLevelInfo {
+  const exp =
+    rawExp !== null && rawExp !== undefined && Number.isFinite(rawExp)
+      ? Math.max(0, Math.floor(rawExp))
+      : 0;
+
+  const level = Math.max(
+    1,
+    Math.floor((Math.sqrt(1 + (8 * exp) / RPG_BASE_STEP_EXP) - 1) / 2) + 1
+  );
+  const levelExpStart = (RPG_BASE_STEP_EXP * level * (level - 1)) / 2;
+  const nextLevelExp = (RPG_BASE_STEP_EXP * (level + 1) * level) / 2;
+  const expInLevel = Math.max(0, exp - levelExpStart);
+  const expNeededInLevel = Math.max(RPG_BASE_STEP_EXP, nextLevelExp - levelExpStart);
+  const progressPct = Math.min(
+    100,
+    Math.max(0, Math.round((expInLevel / expNeededInLevel) * 1000) / 10)
+  );
+
+  return {
+    level,
+    exp,
+    levelExpStart,
+    nextLevelExp,
+    expInLevel,
+    expNeededInLevel,
+    progressPct,
+  };
+}

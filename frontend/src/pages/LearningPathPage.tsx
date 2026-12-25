@@ -3,6 +3,7 @@ import { Link, useLocation, useParams } from 'react-router-dom';
 import {
   AlertTriangle,
   ArrowLeft,
+  BookOpen,
   Brain,
   CheckCircle2,
   FlaskConical,
@@ -166,7 +167,11 @@ export function LearningPathPage() {
     if (!path?.id || !activeModId || !path.modules?.length) return;
     const idx = path.modules.findIndex((m) => m.id === activeModId);
     if (idx >= 0 && idx + 1 < path.modules.length) {
-      api.post(`/api/learning/paths/${path.id}/prefetch-module/${idx + 1}`).catch(() => {});
+      api
+        .post(`/api/learning/paths/${path.id}/prefetch-module/${idx + 1}`)
+        .catch((err) => {
+          console.warn('Background module prefetch skipped:', err);
+        });
     }
   }, [path?.id, activeModId, path?.modules]);
 
@@ -256,7 +261,9 @@ export function LearningPathPage() {
                     ? prev.modules.map((m) => (m.id === mod.id ? { ...m, ...mod } : m))
                     : [...prev.modules, mod];
                   const nextPath = { ...prev, modules: nextModules };
-                  saveLocalLearningPath(nextPath).catch(() => {});
+                  saveLocalLearningPath(nextPath).catch((err) => {
+                    console.warn('Could not save learning path locally:', err);
+                  });
                   return nextPath;
                 });
                 setActiveModId((cur) => cur || mod.id);
@@ -270,7 +277,9 @@ export function LearningPathPage() {
               const fullPath = parsed.path as LearningPath | undefined;
               if (fullPath && fullPath.id) {
                 setPath(fullPath);
-                saveLocalLearningPath(fullPath).catch(() => {});
+                saveLocalLearningPath(fullPath).catch((err) => {
+                  console.warn('Could not cache completed learning path:', err);
+                });
                 if (!activeModId && fullPath.modules?.length) {
                   setActiveModId(fullPath.modules[0].id);
                 }
@@ -405,7 +414,9 @@ export function LearningPathPage() {
         const filtered = Array.isArray(m?.matches) ? m.matches.filter((item) => item.score >= 50) : [];
         if (filtered.length > 0) setRelatedMatches(filtered.slice(0, 3));
       })
-      .catch(() => {});
+      .catch((err) => {
+        console.warn('Related library match lookup skipped:', err);
+      });
 
     try {
       const res = await api.post<{
@@ -650,6 +661,11 @@ export function LearningPathPage() {
               <Sparkles className="h-3.5 w-3.5" />
               {streamingModules ? 'Đang tạo & bổ sung AI...' : 'Tạo / Bổ sung học liệu AI'}
             </button>
+            {user && (
+              <Link to="/lessons/studio" className="btn-secondary px-3 py-1.5 text-xs">
+                <BookOpen className="h-3.5 w-3.5 text-accent-600" /> Studio Bài giảng
+              </Link>
+            )}
             {report && (
               <button type="button" onClick={() => window.print()} className="btn-secondary px-3 py-1.5 text-xs">
                 <Printer className="h-3.5 w-3.5" /> In / Lưu PDF ôn tập
@@ -1166,7 +1182,7 @@ export function LearningPathPage() {
                   </button>
                 )}
                 <Link
-                  to={`/library?open=${encodeURIComponent(previewAsset.slug || previewAsset.id)}`}
+                  to={`/library?lab=${encodeURIComponent(previewAsset.slug || previewAsset.id)}`}
                   className="btn-secondary min-h-[32px] px-2.5 py-1 text-xs"
                 >
                   Mở trong Thư viện

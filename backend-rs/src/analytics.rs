@@ -39,6 +39,16 @@ pub struct LeaderboardEntry {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct MostMissedQuestion {
+    pub question_index: usize,
+    pub question_id: String,
+    pub question_text: String,
+    pub wrong_count: usize,
+    pub total_attempts: usize,
+    pub wrong_rate_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct ExamAnalytics {
     pub total_submissions: usize,
     pub mean: f64,
@@ -47,7 +57,61 @@ pub struct ExamAnalytics {
     pub max: f64,
     pub histogram: Vec<HistogramBucket>,
     pub item_analysis: Vec<ItemAnalysis>,
+    pub most_missed_questions: Vec<MostMissedQuestion>,
     pub leaderboard: Vec<LeaderboardEntry>,
+}
+
+/// Computes the top 10 most-missed questions across all submissions (works for all 4 question types:
+/// MCQ, True/False, Short Answer, Essay) ranked by `wrong_rate_pct` DESC, then `wrong_count` DESC.
+pub fn compute_most_missed_questions(
+    questions: &[Question],
+    submissions: &[Submission],
+) -> Vec<MostMissedQuestion> {
+    if questions.is_empty() || submissions.is_empty() {
+        return Vec::new();
+    }
+    let mut ranked: Vec<MostMissedQuestion> = questions
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, q)| {
+            let mut total_attempts = 0usize;
+            let mut wrong_count = 0usize;
+            for sub in submissions {
+                if let Some(res) = sub.question_results.iter().find(|r| r.question_id == q.id) {
+                    total_attempts += 1;
+                    if !res.is_correct {
+                        wrong_count += 1;
+                    }
+                } else if let Some(ans) = sub.answers.iter().find(|a| a.question_id == q.id) {
+                    total_attempts += 1;
+                    if ans.selected_index != Some(q.correct_index) {
+                        wrong_count += 1;
+                    }
+                }
+            }
+            if total_attempts == 0 || wrong_count == 0 {
+                return None;
+            }
+            let wrong_rate_pct = round2((wrong_count as f64 / total_attempts as f64) * 100.0);
+            Some(MostMissedQuestion {
+                question_index: idx,
+                question_id: q.id.clone(),
+                question_text: q.content.trim().chars().take(240).collect(),
+                wrong_count,
+                total_attempts,
+                wrong_rate_pct,
+            })
+        })
+        .collect();
+
+    ranked.sort_by(|a, b| {
+        b.wrong_rate_pct
+            .total_cmp(&a.wrong_rate_pct)
+            .then_with(|| b.wrong_count.cmp(&a.wrong_count))
+            .then_with(|| a.question_index.cmp(&b.question_index))
+    });
+    ranked.truncate(10);
+    ranked
 }
 
 pub fn round2(v: f64) -> f64 {
@@ -233,6 +297,7 @@ pub fn compute_analytics(questions: &[Question], submissions: &[Submission]) -> 
         })
         .collect();
 
+    let most_missed_questions = compute_most_missed_questions(questions, submissions);
     let leaderboard = build_leaderboard(submissions);
 
     ExamAnalytics {
@@ -243,6 +308,7 @@ pub fn compute_analytics(questions: &[Question], submissions: &[Submission]) -> 
         max,
         histogram,
         item_analysis,
+        most_missed_questions,
         leaderboard,
     }
 }

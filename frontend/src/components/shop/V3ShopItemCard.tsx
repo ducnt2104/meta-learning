@@ -11,6 +11,7 @@ import {
   type StudyPetItem,
 } from '@/catalog';
 import { StudyPetRenderer } from '@/effects/StudyPetRenderer';
+import { useInViewport } from '@/hooks/useInViewport';
 
 export interface V3ShopItemCardProps {
   item: AnyV3ExtensionItem;
@@ -18,15 +19,17 @@ export interface V3ShopItemCardProps {
   equipped: boolean;
   isPreviewing: boolean;
   isPlayingBgm?: boolean;
+  reduceMotion?: boolean;
   onBuy: (item: AnyV3ExtensionItem) => void;
   onEquip: (item: AnyV3ExtensionItem) => void;
   onPreview: (item: AnyV3ExtensionItem) => void;
 }
 
-const V3VisualStage: React.FC<{ item: AnyV3ExtensionItem; isPlayingBgm?: boolean }> = ({
-  item,
-  isPlayingBgm,
-}) => {
+const V3VisualStage: React.FC<{
+  item: AnyV3ExtensionItem;
+  isPlayingBgm?: boolean;
+  allowMotion: boolean;
+}> = ({ item, isPlayingBgm, allowMotion }) => {
   if (item.category === 'banners') {
     const b = item as BannerItem;
     const [c0, c1, c2] = b.config.colors;
@@ -101,7 +104,7 @@ const V3VisualStage: React.FC<{ item: AnyV3ExtensionItem; isPlayingBgm?: boolean
     const pet = item as StudyPetItem;
     return (
       <div className="flex h-24 w-full items-center justify-center rounded-xl border border-line bg-surface-muted/40 p-2">
-        <StudyPetRenderer petId={pet.id} xp={600} mood="happy" size={80} />
+        <StudyPetRenderer petId={pet.id} xp={600} mood="happy" size={80} reduceMotion={!allowMotion} />
       </div>
     );
   }
@@ -119,7 +122,7 @@ const V3VisualStage: React.FC<{ item: AnyV3ExtensionItem; isPlayingBgm?: boolean
           {[0.45, 0.9, 0.65, 1, 0.55, 0.8, 0.5].map((h, i) => (
             <span
               key={i}
-              className={`w-1.5 rounded-full transition-all ${isPlayingBgm ? 'animate-pulse' : ''}`}
+              className={`w-1.5 rounded-full transition-all ${isPlayingBgm && allowMotion ? 'animate-pulse' : ''}`}
               style={{
                 height: `${Math.round(h * 26)}px`,
                 backgroundColor: bgm.config.accentColor,
@@ -158,15 +161,19 @@ export const V3ShopItemCard: React.FC<V3ShopItemCardProps> = ({
   equipped,
   isPreviewing,
   isPlayingBgm = false,
+  reduceMotion = false,
   onBuy,
   onEquip,
   onPreview,
 }) => {
+  const { ref, inView } = useInViewport<HTMLElement>();
   const rarityMeta = RARITY_META[item.rarity];
   const isAudioItem = item.category === 'bgm_packs';
+  const allowMotion = inView && !reduceMotion;
 
   return (
     <article
+      ref={ref}
       className={`card flex flex-col justify-between p-3.5 transition-all ${
         isPreviewing
           ? 'ring-2 ring-accent-500 shadow-lg'
@@ -202,7 +209,7 @@ export const V3ShopItemCard: React.FC<V3ShopItemCardProps> = ({
           ) : null}
         </div>
 
-        <V3VisualStage item={item} isPlayingBgm={isPlayingBgm} />
+        <V3VisualStage item={item} isPlayingBgm={isPlayingBgm} allowMotion={allowMotion} />
 
         <div>
           <h3 className="truncate text-sm font-bold text-ink" title={item.name}>

@@ -1,7 +1,9 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Beaker, Flame, Pause, Play, Plus, RotateCcw } from 'lucide-react';
 import type { LabEngineProps } from '@/labs-catalog/types';
 import { simComputeSync } from '@/labs-catalog/wasmBridge';
+import { useCanvasViewport, type CanvasFrameInfo } from '@/hooks/useCanvasViewport';
+import { clamp, safeDiv, safeSqrt, sanitizeFinite } from '../labMath';
 
 type ChemMode = 'titration' | 'kinetics';
 type IndicatorKind = 'phenolphthalein' | 'bromothymol' | 'methyl_red' | 'universal';
@@ -31,20 +33,25 @@ function pickParam(params: Record<string, number>, keys: string[], fallback: num
 
 function solveTitrationPh(ca: number, va: number, cb: number, vb: number, ka: number): number {
   const kw = 1e-14;
-  const vTot = Math.max(1e-9, va + vb);
-  const cAcid = (ca * va) / vTot;
-  const cBase = (cb * vb) / vTot;
+  const safeCa = Math.max(0, sanitizeFinite(ca, 0.1));
+  const safeVa = Math.max(0, sanitizeFinite(va, 25));
+  const safeCb = Math.max(0, sanitizeFinite(cb, 0.1));
+  const safeVb = Math.max(0, sanitizeFinite(vb, 0));
+  const safeKa = Math.max(1e-14, sanitizeFinite(ka, 1e-5));
+  const vTot = Math.max(1e-9, safeVa + safeVb);
+  const cAcid = safeDiv(safeCa * safeVa, vTot, 0);
+  const cBase = safeDiv(safeCb * safeVb, vTot, 0);
   let lo = 0;
   let hi = 14;
   for (let i = 0; i < 48; i++) {
     const mid = 0.5 * (lo + hi);
     const h = Math.pow(10, -mid);
     const lhs = h + cBase;
-    const rhs = kw / h + (cAcid * ka) / (h + ka);
+    const rhs = safeDiv(kw, h, 0) + safeDiv(cAcid * safeKa, h + safeKa, 0);
     if (lhs > rhs) lo = mid;
     else hi = mid;
   }
-  return 0.5 * (lo + hi);
+  return clamp(0.5 * (lo + hi), 0, 14);
 }
 
 function indicatorColor(ph: number, kind: IndicatorKind): { fill: string; label: string } {
@@ -97,6 +104,7 @@ export const ChemTitrationKineticsEngine: React.FC<LabEngineProps> = ({
   const [mode, setMode] = useState<ChemMode>(initialMode);
   const [indicator, setIndicator] = useState<IndicatorKind>('phenolphthalein');
   const [playing, setPlaying] = useState(false);
+  const [kineticsPlaying, setKineticsPlaying] = useState(!reduceMotion);
   const [localVb, setLocalVb] = useState(10);
   const [convertedPct, setConvertedPct] = useState(0);
 
@@ -109,17 +117,17 @@ export const ChemTitrationKineticsEngine: React.FC<LabEngineProps> = ({
     return keys.find((k) => k in params) ?? null;
   }, [params]);
 
-  const acidM = Math.max(0.01, pickParam(params, ['acid_m', 'ca', 'c_acid', 'c_a', 'conc_a'], 0.1));
-  const acidVol = Math.max(5, pickParam(params, ['acid_vol', 'acid_vol_ml', 'va', 'v_acid', 'v_a'], 25));
-  const baseM = Math.max(0.01, pickParam(params, ['base_m', 'cb', 'c_base', 'c_b', 'conc_b'], 0.1));
+  const acidM = clamp(pickParam(params, ['acid_m', 'ca', 'c_acid', 'c_a', 'conc_a'], 0.1), 0.001, 10);
+  const acidVol = clamp(pickParam(params, ['acid_vol', 'acid_vol_ml', 'va', 'v_acid', 'v_a'], 25), 1, 500);
+  const baseM = clamp(pickParam(params, ['base_m', 'cb', 'c_base', 'c_b', 'conc_b'], 0.1), 0.001, 10);
   const isStrongAcid =
     (item.scene || '').toLowerCase().includes('strong') ||
     pickParam(params, ['is_strong', 'acid_strong'], 0) >= 0.5;
-  const pka = pickParam(params, ['pka', 'pKa'], isStrongAcid ? -3 : 4.76);
+  const pka = clamp(pickParam(params, ['pka', 'pKa'], isStrongAcid ? -3 : 4.76), -6, 14);
   const ka = isStrongAcid ? 1e6 : Math.pow(10, -pka);
-  const vEq = (acidM * acidVol) / baseM;
+  const vEq = clamp(safeDiv(acidM * acidVol, baseM, 25), 0.1, 1000);
   const vMax = Math.max(50, Math.ceil(vEq * 2));
-  const vBase = vbParamKey ? Math.max(0, Math.min(vMax, params[vbParamKey])) : localVb;
+  const vBase = clamp(vbParamKey ? sanitizeFinite(params[vbParamKey], 10) : localVb, 0, vMax);
 
   // Kinetics params
   const tempK = pickParam(
@@ -177,14 +185,14 @@ export const ChemTitrationKineticsEngine: React.FC<LabEngineProps> = ({
     return () => window.clearInterval(id);
   }, [mode, playing, reduceMotion, vBase, vMax]);
 
-  // Canvas 2D renderer (handles both Titration animated apparatus & Kinetics collision box)
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  // Canvas 2D renderer (managed via useCanvasViewport: ResizeObserver + DPR + pause-on-idle)
   const particlesRef = useRef<Particle[]>([]);
   const sparksRef = useRef<Spark[]>([]);
   const dropYRef = useRef<number>(0);
   const lastReportedPctRef = useRef<number>(-1);
+  const frameCountRef = useRef<number>(0);
 
-  const resetParticles = () => {
+  const resetParticles = useCallback(() => {
     const count = Math.round(28 * concFactor);
     const list: Particle[] = [];
     for (let i = 0; i < count; i++) {
@@ -201,34 +209,20 @@ export const ChemTitrationKineticsEngine: React.FC<LabEngineProps> = ({
     }
     particlesRef.current = list;
     sparksRef.current = [];
+    lastReportedPctRef.current = -1;
     setConvertedPct(0);
-  };
+  }, [concFactor]);
 
   useEffect(() => {
     resetParticles();
-  }, [concFactor, item.id]);
+  }, [resetParticles, item.id]);
 
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    let rafId = 0;
-    let t = 0;
-    let frameCount = 0;
-
-    const draw = () => {
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const rect = canvas.getBoundingClientRect();
-      const W = Math.max(320, rect.width);
-      const H = Math.max(300, rect.height);
-      if (canvas.width !== Math.round(W * dpr) || canvas.height !== Math.round(H * dpr)) {
-        canvas.width = Math.round(W * dpr);
-        canvas.height = Math.round(H * dpr);
-      }
-      ctx.save();
-      ctx.scale(dpr, dpr);
+  const drawFrame = useCallback(
+    (ctx: CanvasRenderingContext2D, frame: CanvasFrameInfo) => {
+      const W = Math.max(320, frame.width);
+      const H = Math.max(300, frame.height);
+      const t = frame.time;
+      const animateStep = frame.isAnimating && !reduceMotion;
 
       // Background
       ctx.fillStyle = isDark ? '#020617' : '#f8fafc';
@@ -255,7 +249,7 @@ export const ChemTitrationKineticsEngine: React.FC<LabEngineProps> = ({
         const bTop = 22;
         const bH = 148;
         const bW = 20;
-        const fillFrac = Math.max(0.05, 1 - vBase / vMax);
+        const fillFrac = clamp(1 - safeDiv(vBase, vMax, 0), 0.05, 1);
         ctx.fillStyle = isDark ? 'rgba(56, 189, 248, 0.28)' : 'rgba(14, 165, 233, 0.25)';
         ctx.fillRect(bx - bW / 2 + 2, bTop + bH * (1 - fillFrac), bW - 4, bH * fillFrac);
 
@@ -284,14 +278,12 @@ export const ChemTitrationKineticsEngine: React.FC<LabEngineProps> = ({
         ctx.fillRect(bx - 12, bTop + bH + 8, 24, 6);
 
         // Animated falling drop
-        if ((playing || vBase > 0) && !reduceMotion) {
-          dropYRef.current = (dropYRef.current + (playing ? 3.2 : 1.1)) % 56;
-          if (playing) {
-            ctx.fillStyle = '#38bdf8';
-            ctx.beginPath();
-            ctx.arc(bx, bTop + bH + 30 + dropYRef.current, 3.2, 0, Math.PI * 2);
-            ctx.fill();
-          }
+        if (animateStep && playing) {
+          dropYRef.current = (dropYRef.current + Math.max(1.2, frame.dt * 190)) % 56;
+          ctx.fillStyle = '#38bdf8';
+          ctx.beginPath();
+          ctx.arc(bx, bTop + bH + 30 + dropYRef.current, 3.2, 0, Math.PI * 2);
+          ctx.fill();
         }
 
         // Erlenmeyer Flask
@@ -311,13 +303,13 @@ export const ChemTitrationKineticsEngine: React.FC<LabEngineProps> = ({
         ctx.clip();
 
         // Liquid inside flask (level rises slightly with vBase)
-        const liqH = 44 + (vBase / vMax) * 32;
+        const liqH = 44 + safeDiv(vBase, vMax, 0) * 32;
         const liqTop = flaskBottom - liqH;
         ctx.fillStyle = ind.fill;
         ctx.beginPath();
         ctx.moveTo(bx - 64, flaskBottom + 4);
         for (let x = -64; x <= 64; x += 6) {
-          const wave = reduceMotion ? 0 : Math.sin(t * 4.5 + x * 0.14) * (playing ? 2.8 : 1.0);
+          const wave = !animateStep ? 0 : Math.sin(t * 4.5 + x * 0.14) * (playing ? 2.8 : 1.0);
           ctx.lineTo(bx + x, liqTop + wave);
         }
         ctx.lineTo(bx + 64, flaskBottom + 4);
@@ -387,7 +379,7 @@ export const ChemTitrationKineticsEngine: React.FC<LabEngineProps> = ({
         ctx.setLineDash([]);
 
         // Equivalence vertical marker
-        const xEq = padL + (Math.min(vEq, vMax) / vMax) * cw;
+        const xEq = padL + safeDiv(Math.min(vEq, vMax), vMax, 0.5) * cw;
         ctx.setLineDash([4, 4]);
         ctx.strokeStyle = 'rgba(245, 158, 11, 0.7)';
         ctx.beginPath();
@@ -404,16 +396,16 @@ export const ChemTitrationKineticsEngine: React.FC<LabEngineProps> = ({
         ctx.lineWidth = 2.6;
         ctx.beginPath();
         titrationCurve.forEach((pt, idx) => {
-          const x = padL + (pt.v_base_ml / vMax) * cw;
-          const y = padB - (pt.ph / 14) * ch;
+          const x = padL + safeDiv(pt.v_base_ml, vMax, 0) * cw;
+          const y = padB - safeDiv(clamp(pt.ph, 0, 14), 14, 0.5) * ch;
           if (idx === 0) ctx.moveTo(x, y);
           else ctx.lineTo(x, y);
         });
         ctx.stroke();
 
         // Current point highlight
-        const curX = padL + (vBase / vMax) * cw;
-        const curY = padB - (currentPh / 14) * ch;
+        const curX = padL + safeDiv(vBase, vMax, 0) * cw;
+        const curY = padB - safeDiv(currentPh, 14, 0.5) * ch;
         ctx.fillStyle = '#f43f5e';
         ctx.beginPath();
         ctx.arc(curX, curY, 6, 0, Math.PI * 2);
@@ -442,9 +434,14 @@ export const ChemTitrationKineticsEngine: React.FC<LabEngineProps> = ({
         ctx.fill();
         ctx.stroke();
 
-        const speedScale = Math.sqrt(Math.max(200, tempNorm) / 298.15);
+        const speedScale = safeSqrt(safeDiv(Math.max(200, tempNorm), 298.15, 1));
+        const stepRatio = clamp(frame.dt * 60, 0, 2);
         // Boltzmann reaction probability per A+B collision
-        const reactProb = Math.min(0.92, Math.exp(-effEa / (0.008314 * Math.max(220, tempNorm)) * 0.14));
+        const reactProb = clamp(
+          Math.exp(-safeDiv(effEa, 0.008314 * Math.max(220, tempNorm), 20) * 0.14),
+          0.01,
+          0.92,
+        );
         const reverseProb = 0.0022;
 
         const parts = particlesRef.current;
@@ -452,11 +449,11 @@ export const ChemTitrationKineticsEngine: React.FC<LabEngineProps> = ({
         let countB = 0;
         let countC = 0;
 
-        if (!reduceMotion) {
+        if (animateStep && stepRatio > 0) {
           for (let i = 0; i < parts.length; i++) {
             const p = parts[i];
-            p.x += p.vx * speedScale;
-            p.y += p.vy * speedScale;
+            p.x += p.vx * speedScale * stepRatio;
+            p.y += p.vy * speedScale * stepRatio;
             if (p.x < boxX + p.r + 4) {
               p.x = boxX + p.r + 4;
               p.vx = Math.abs(p.vx);
@@ -486,9 +483,9 @@ export const ChemTitrationKineticsEngine: React.FC<LabEngineProps> = ({
               const dy = p2.y - p1.y;
               const dist = Math.hypot(dx, dy);
               const minD = p1.r + p2.r;
-              if (dist > 0 && dist < minD) {
-                const nx = dx / dist;
-                const ny = dy / dist;
+              if (dist > 1e-6 && dist < minD) {
+                const nx = safeDiv(dx, dist, 1);
+                const ny = safeDiv(dy, dist, 0);
                 const dvx = p1.vx - p2.vx;
                 const dvy = p1.vy - p2.vy;
                 const imp = dvx * nx + dvy * ny;
@@ -530,7 +527,7 @@ export const ChemTitrationKineticsEngine: React.FC<LabEngineProps> = ({
 
         // Collision sparks
         sparksRef.current = sparksRef.current.filter((s) => {
-          s.life -= 0.05;
+          if (animateStep) s.life -= 0.05;
           if (s.life <= 0) return false;
           ctx.strokeStyle = `rgba(250, 204, 21, ${s.life.toFixed(2)})`;
           ctx.lineWidth = 2;
@@ -542,10 +539,11 @@ export const ChemTitrationKineticsEngine: React.FC<LabEngineProps> = ({
 
         // Right panel: Energy barrier + Live concentration bars
         const rx = boxX + boxW + 18;
-        const rw = W - rx - 14;
+        const rw = Math.max(40, W - rx - 14);
         const total = Math.max(1, parts.length);
-        const pctC = Math.round((countC / total) * 100);
-        if (frameCount % 20 === 0 && pctC !== lastReportedPctRef.current) {
+        const pctC = Math.round(safeDiv(countC, total, 0) * 100);
+        frameCountRef.current += 1;
+        if (frameCountRef.current % 16 === 0 && pctC !== lastReportedPctRef.current) {
           lastReportedPctRef.current = pctC;
           setConvertedPct(pctC);
         }
@@ -556,8 +554,8 @@ export const ChemTitrationKineticsEngine: React.FC<LabEngineProps> = ({
 
         // Energy barrier curve
         const eBaseY = 128;
-        const peakH = Math.min(82, (effEa / 100) * 84);
-        const origH = Math.min(82, (eaKj / 100) * 84);
+        const peakH = Math.min(82, safeDiv(effEa, 100, 0.5) * 84);
+        const origH = Math.min(82, safeDiv(eaKj, 100, 0.5) * 84);
 
         if (hasCatalyst) {
           ctx.setLineDash([4, 4]);
@@ -584,9 +582,9 @@ export const ChemTitrationKineticsEngine: React.FC<LabEngineProps> = ({
 
         // Live species bars
         const bars = [
-          { label: 'Chất A', val: countA / total, color: '#38bdf8' },
-          { label: 'Chất B', val: countB / total, color: '#f59e0b' },
-          { label: 'Sản phẩm C', val: countC / total, color: '#10b981' },
+          { label: 'Chất A', val: safeDiv(countA, total, 0), color: '#38bdf8' },
+          { label: 'Chất B', val: safeDiv(countB, total, 0), color: '#f59e0b' },
+          { label: 'Sản phẩm C', val: safeDiv(countC, total, 0), color: '#10b981' },
         ];
         bars.forEach((b, idx) => {
           const by = 200 + idx * 36;
@@ -596,23 +594,57 @@ export const ChemTitrationKineticsEngine: React.FC<LabEngineProps> = ({
           ctx.fillStyle = isDark ? '#1e293b' : '#e2e8f0';
           ctx.fillRect(rx, by + 6, rw, 12);
           ctx.fillStyle = b.color;
-          ctx.fillRect(rx, by + 6, rw * b.val, 12);
+          ctx.fillRect(rx, by + 6, rw * clamp(b.val, 0, 1), 12);
         });
       }
+    },
+    [
+      mode,
+      isDark,
+      reduceMotion,
+      vBase,
+      vMax,
+      vEq,
+      currentPh,
+      indicator,
+      playing,
+      titrationCurve,
+      tempNorm,
+      effEa,
+      eaKj,
+      hasCatalyst,
+    ],
+  );
 
-      ctx.restore();
-      t += 0.016;
-      frameCount += 1;
-      if (!reduceMotion) {
-        rafId = window.requestAnimationFrame(draw);
-      }
-    };
+  const shouldAnimate =
+    !reduceMotion && (mode === 'titration' ? playing : kineticsPlaying);
 
-    draw();
-    return () => {
-      if (rafId) window.cancelAnimationFrame(rafId);
-    };
-  }, [mode, isDark, reduceMotion, vBase, vMax, vEq, currentPh, indicator, playing, titrationCurve, tempNorm, effEa, eaKj, hasCatalyst]);
+  const viewport = useCanvasViewport({
+    playing: shouldAnimate,
+    defaultWidth: 640,
+    defaultHeight: 360,
+    onFrame: drawFrame,
+  });
+
+  useEffect(() => {
+    viewport.redraw();
+  }, [drawFrame, viewport.redraw]);
+
+  const handleLocalReset = () => {
+    setPlaying(false);
+    setKineticsPlaying(!reduceMotion && !viewport.effectiveReducedMotion);
+    setIndicator('phenolphthalein');
+    setLocalVb(0);
+    dropYRef.current = 0;
+    for (const p of item.preset_params) {
+      setParam(p.key, p.default);
+    }
+    if (vbParamKey) {
+      setParam(vbParamKey, 0);
+    }
+    resetParticles();
+    viewport.resetClock();
+  };
 
   const indInfo = indicatorColor(currentPh, indicator);
 
@@ -690,37 +722,49 @@ export const ChemTitrationKineticsEngine: React.FC<LabEngineProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => {
-                setPlaying(false);
-                updateVb(0);
-              }}
-              className={`p-1.5 rounded-lg border ${
+              onClick={handleLocalReset}
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border ${
                 isDark ? 'border-slate-700 hover:bg-slate-800' : 'border-slate-300 hover:bg-slate-100'
               }`}
-              title="Đổ lại từ đầu"
+              title="Đặt lại chuẩn độ từ đầu"
             >
-              <RotateCcw className="w-3.5 h-3.5" />
+              <RotateCcw className="w-3.5 h-3.5" /> Đặt lại
             </button>
           </div>
         ) : (
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="text-[11px] font-mono text-emerald-400">Hiệu suất tạo C: {convertedPct}%</span>
             <button
               type="button"
-              onClick={resetParticles}
+              onClick={() => setKineticsPlaying((p) => !p)}
+              disabled={reduceMotion || viewport.effectiveReducedMotion}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border ${
+                isDark ? 'border-slate-700 hover:bg-slate-800' : 'border-slate-300 hover:bg-slate-100'
+              } disabled:opacity-40`}
+            >
+              {kineticsPlaying && !reduceMotion && !viewport.effectiveReducedMotion ? (
+                <Pause className="w-3.5 h-3.5" />
+              ) : (
+                <Play className="w-3.5 h-3.5" />
+              )}
+              {kineticsPlaying ? 'Tạm dừng' : 'Chạy'}
+            </button>
+            <button
+              type="button"
+              onClick={handleLocalReset}
               className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border ${
                 isDark ? 'border-slate-700 hover:bg-slate-800' : 'border-slate-300 hover:bg-slate-100'
               }`}
             >
-              <RotateCcw className="w-3.5 h-3.5" /> Nạp lại chất
+              <RotateCcw className="w-3.5 h-3.5" /> Đặt lại
             </button>
           </div>
         )}
       </div>
 
       {/* Main Canvas Stage */}
-      <div className="relative h-[340px] sm:h-[380px] w-full">
-        <canvas ref={canvasRef} className="w-full h-full block" />
+      <div ref={viewport.containerRef} className="relative h-[340px] sm:h-[380px] w-full">
+        <canvas ref={viewport.canvasRef} className="w-full h-full block" />
       </div>
 
       {/* Interactive Volume Scrubber & Status Bar */}

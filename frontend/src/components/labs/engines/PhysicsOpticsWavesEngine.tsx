@@ -1,8 +1,10 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Eye, Pause, Play, Sparkles, Waves } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Eye, Pause, Play, RotateCcw, Sparkles, Waves } from 'lucide-react';
 import type { LabEngineProps } from '@/labs-catalog/types';
 import { formatLabNumber } from '@/labs-catalog/expr';
 import { simComputeSync, simEvalF32Sync } from '@/labs-catalog/wasmBridge';
+import { useCanvasViewport, type CanvasFrameInfo } from '@/hooks/useCanvasViewport';
+import { clamp, safeAsin, safeDiv, safeMod, safeSqrt } from '../labMath';
 
 type OpticsMode = 'snell' | 'thin_lens' | 'young' | 'wave_2d';
 
@@ -67,10 +69,7 @@ export const PhysicsOpticsWavesEngine: React.FC<LabEngineProps> = ({
   const [localAngle, setLocalAngle] = useState(42);
   const [localObjDist, setLocalObjDist] = useState(28);
 
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const offscreenRef = useRef<HTMLCanvasElement | null>(null);
-  const sizeRef = useRef({ w: 680, h: 390 });
   const timeRef = useRef(0);
   const draggingRef = useRef(false);
 
@@ -82,26 +81,28 @@ export const PhysicsOpticsWavesEngine: React.FC<LabEngineProps> = ({
     if (reduceMotion) setPlaying(false);
   }, [reduceMotion]);
 
-  const angleKey = item.preset_params.find((p) => ['incident_deg', 'i_deg', 'angle', 'i', 'theta_i'].includes(p.key.toLowerCase()))?.key;
-  const distKey = item.preset_params.find((p) => ['obj_dist', 'd', 'd_obj', 'u'].includes(p.key.toLowerCase()))?.key;
+  const angleSpec = item.preset_params.find((p) => ['incident_deg', 'i_deg', 'angle', 'i', 'theta_i'].includes(p.key.toLowerCase()));
+  const distSpec = item.preset_params.find((p) => ['obj_dist', 'd', 'd_obj', 'u'].includes(p.key.toLowerCase()));
+  const angleKey = angleSpec?.key;
+  const distKey = distSpec?.key;
 
   const opt = useMemo(() => {
     // Snell
     const n1 = Math.max(1.0, pickParam(params, ['n1', 'n_1'], 1.5));
     const n2 = Math.max(1.0, pickParam(params, ['n2', 'n_2'], 1.0));
-    const incDeg = Math.max(1, Math.min(89, angleKey && Number.isFinite(params[angleKey]) ? params[angleKey] : localAngle));
+    const incDeg = clamp(angleKey && Number.isFinite(params[angleKey]) ? params[angleKey] : localAngle, 1, 89);
     const incRad = (incDeg * Math.PI) / 180;
-    const sinT = (n1 / n2) * Math.sin(incRad);
+    const sinT = safeDiv(n1, n2, 1) * Math.sin(incRad);
     const isTir = Math.abs(sinT) > 1;
-    const refrDeg = isTir ? null : (Math.asin(sinT) * 180) / Math.PI;
-    const critDeg = n1 > n2 ? (Math.asin(n2 / n1) * 180) / Math.PI : null;
+    const refrDeg = isTir ? null : (safeAsin(sinT) * 180) / Math.PI;
+    const critDeg = n1 > n2 ? (safeAsin(safeDiv(n2, n1, 1)) * 180) / Math.PI : null;
     let reflectance = 1;
     if (!isTir) {
       const cosI = Math.cos(incRad);
-      const cosT = Math.sqrt(Math.max(0, 1 - sinT * sinT));
-      const rs = ((n1 * cosI - n2 * cosT) / (n1 * cosI + n2 * cosT)) ** 2;
-      const rp = ((n1 * cosT - n2 * cosI) / (n1 * cosT + n2 * cosI)) ** 2;
-      reflectance = 0.5 * (rs + rp);
+      const cosT = safeSqrt(1 - sinT * sinT);
+      const rs = safeDiv(n1 * cosI - n2 * cosT, n1 * cosI + n2 * cosT, 0) ** 2;
+      const rp = safeDiv(n1 * cosT - n2 * cosI, n1 * cosT + n2 * cosI, 0) ** 2;
+      reflectance = clamp(0.5 * (rs + rp), 0, 1);
     }
 
     // Thin lens
@@ -110,17 +111,17 @@ export const PhysicsOpticsWavesEngine: React.FC<LabEngineProps> = ({
     const dObj = Math.max(2, distKey && Number.isFinite(params[distKey]) ? params[distKey] : localObjDist);
     const hObj = Math.max(2, pickParam(params, ['obj_height', 'h', 'AB'], 6));
     const denom = dObj - safeF;
-    const dImg = Math.abs(denom) < 0.2 ? Infinity : (dObj * safeF) / denom;
-    const mag = Number.isFinite(dImg) ? -dImg / dObj : Infinity;
+    const dImg = Math.abs(denom) < 0.2 ? Infinity : safeDiv(dObj * safeF, denom, Infinity);
+    const mag = Number.isFinite(dImg) ? safeDiv(-dImg, dObj, 0) : Infinity;
     const hImg = Number.isFinite(mag) ? mag * hObj : Infinity;
 
     // Young Double-Slit
     const lambdaRaw = pickParam(params, ['wavelength_nm', 'lambda', 'lambda_nm', 'buoc_song'], 550);
-    const lambdaNm = lambdaRaw < 10 ? lambdaRaw * 1000 : Math.max(380, Math.min(780, lambdaRaw)); // support µm or nm
+    const lambdaNm = lambdaRaw < 10 ? clamp(lambdaRaw * 1000, 380, 780) : clamp(lambdaRaw, 380, 780); // support µm or nm
     const slitSep = Math.max(0.15, pickParam(params, ['slit_sep_mm', 'a', 'a_mm', 'd_slit'], 1.0));
     const screenD = Math.max(0.4, pickParam(params, ['screen_dist_m', 'D', 'D_m'], 2.0));
     const slitW = Math.max(0.02, Math.min(slitSep * 0.7, pickParam(params, ['slit_width_mm', 'b', 'b_mm'], 0.16)));
-    const fringeMm = (lambdaNm * 1e-6 * screenD * 1000) / slitSep;
+    const fringeMm = safeDiv(lambdaNm * 1e-6 * screenD * 1000, slitSep, 0.5);
 
     // 2D Wave
     const waveLen = Math.max(0.4, pickParam(params, ['wavelength', 'lambda_wave', 'lambda'], 1.6));
@@ -166,48 +167,16 @@ export const PhysicsOpticsWavesEngine: React.FC<LabEngineProps> = ({
     };
   }, [params, mode, item.scene, angleKey, distKey, localAngle, localObjDist]);
 
-  useEffect(() => {
-    const el = containerRef.current;
-    if (!el) return;
-    const ro = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        sizeRef.current = {
-          w: Math.max(280, Math.floor(entry.contentRect.width)),
-          h: Math.max(280, Math.floor(entry.contentRect.height)),
-        };
-      }
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
-
-  useEffect(() => {
-    let rafId = 0;
-    let last = performance.now();
-
-    const draw = (now: number) => {
-      const dt = Math.min(0.05, (now - last) / 1000);
-      last = now;
-      if (playing && !reduceMotion) {
-        timeRef.current += dt;
+  const onFrame = useCallback(
+    (ctx: CanvasRenderingContext2D, frame: CanvasFrameInfo) => {
+      if (frame.isAnimating) {
+        timeRef.current += frame.dt;
       }
 
-      const canvas = canvasRef.current;
-      if (!canvas) {
-        rafId = requestAnimationFrame(draw);
-        return;
-      }
-      const { w, h } = sizeRef.current;
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
-        canvas.width = Math.floor(w * dpr);
-        canvas.height = Math.floor(h * dpr);
-      }
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
+      const w = frame.width;
+      const h = frame.height;
 
       ctx.save();
-      ctx.scale(dpr, dpr);
       ctx.fillStyle = isDark ? '#0b1120' : '#f8fafc';
       ctx.fillRect(0, 0, w, h);
 
@@ -279,7 +248,7 @@ export const PhysicsOpticsWavesEngine: React.FC<LabEngineProps> = ({
         ctx.shadowBlur = 0;
 
         // Animated laser photons
-        const pulse = (timeRef.current * 0.9) % 1;
+        const pulse = safeMod(timeRef.current * 0.9, 1, 0);
         ctx.fillStyle = '#fef08a';
         ctx.beginPath();
         ctx.arc(sx + (cx - sx) * pulse, sy + (cy - sy) * pulse, 4, 0, Math.PI * 2);
@@ -407,7 +376,7 @@ export const PhysicsOpticsWavesEngine: React.FC<LabEngineProps> = ({
           ctx.lineTo(toX(opt.dImg), toY(opt.hImg));
         } else {
           // Extend to right edge using slope through focal point
-          const slope = (cy - lensTopY) / (toX(opt.safeF) - cx);
+          const slope = safeDiv(cy - lensTopY, toX(opt.safeF) - cx, 0);
           ctx.lineTo(w - 10, lensTopY + slope * (w - 10 - cx));
         }
         ctx.stroke();
@@ -419,7 +388,7 @@ export const PhysicsOpticsWavesEngine: React.FC<LabEngineProps> = ({
         if (Number.isFinite(opt.dImg) && opt.dImg > 0) {
           ctx.lineTo(toX(opt.dImg), toY(opt.hImg));
         } else {
-          const slope = (cy - oyTop) / (cx - ox);
+          const slope = safeDiv(cy - oyTop, cx - ox, 0);
           ctx.lineTo(w - 10, cy + slope * (w - 10 - cx));
         }
         ctx.stroke();
@@ -475,7 +444,7 @@ export const PhysicsOpticsWavesEngine: React.FC<LabEngineProps> = ({
 
         // Animated coherent circular wavefronts from S1 & S2
         const waveStep = 14 + (opt.lambdaNm - 380) * 0.025;
-        const offset = (timeRef.current * 42) % waveStep;
+        const offset = safeMod(timeRef.current * 42, waveStep, 0);
         ctx.save();
         ctx.beginPath();
         ctx.rect(slitX, 14, screenX - slitX, h - 28);
@@ -513,9 +482,9 @@ export const PhysicsOpticsWavesEngine: React.FC<LabEngineProps> = ({
 
         for (let py = 0; py < plotH; py++) {
           const xMm = -xMaxMm + (2 * xMaxMm * py) / Math.max(1, plotH - 1);
-          const phi = (Math.PI * opt.slitSep * xMm) / (lambdaMm * dMm);
-          const beta = (Math.PI * opt.slitW * xMm) / (lambdaMm * dMm);
-          const sinc = Math.abs(beta) < 1e-5 ? 1 : Math.sin(beta) / beta;
+          const phi = safeDiv(Math.PI * opt.slitSep * xMm, lambdaMm * dMm, 0);
+          const beta = safeDiv(Math.PI * opt.slitW * xMm, lambdaMm * dMm, 0);
+          const sinc = Math.abs(beta) < 1e-5 ? 1 : safeDiv(Math.sin(beta), beta, 1);
           const intensity = Math.cos(phi) ** 2 * sinc * sinc;
           ctx.fillStyle = `rgba(${rC},${gC},${bC},${Math.max(0.03, intensity).toFixed(3)})`;
           ctx.fillRect(screenX, 18 + py, stripW, 1.5);
@@ -533,9 +502,9 @@ export const PhysicsOpticsWavesEngine: React.FC<LabEngineProps> = ({
         for (let i = 0; i <= 180; i++) {
           const u = i / 180;
           const xMm = -xMaxMm + 2 * xMaxMm * u;
-          const phi = (Math.PI * opt.slitSep * xMm) / (lambdaMm * dMm);
-          const beta = (Math.PI * opt.slitW * xMm) / (lambdaMm * dMm);
-          const sinc = Math.abs(beta) < 1e-5 ? 1 : Math.sin(beta) / beta;
+          const phi = safeDiv(Math.PI * opt.slitSep * xMm, lambdaMm * dMm, 0);
+          const beta = safeDiv(Math.PI * opt.slitW * xMm, lambdaMm * dMm, 0);
+          const sinc = Math.abs(beta) < 1e-5 ? 1 : safeDiv(Math.sin(beta), beta, 1);
           const intensity = Math.cos(phi) ** 2 * sinc * sinc;
           const px = gx + intensity * gw;
           const py = 18 + u * plotH;
@@ -573,7 +542,7 @@ export const PhysicsOpticsWavesEngine: React.FC<LabEngineProps> = ({
         const octx = off.getContext('2d');
         if (octx) {
           const img = octx.createImageData(grid, grid);
-          const k = (2 * Math.PI) / opt.waveLen;
+          const k = safeDiv(2 * Math.PI, opt.waveLen, 1);
           const omegaT = 2 * Math.PI * timeRef.current * 0.85;
           for (let iy = 0; iy < grid; iy++) {
             const y = -extent + (2 * extent * iy) / (grid - 1);
@@ -587,8 +556,8 @@ export const PhysicsOpticsWavesEngine: React.FC<LabEngineProps> = ({
                 const r1 = Math.max(0.28, Math.hypot(x + opt.srcSep * 0.5, y));
                 const r2 = Math.max(0.28, Math.hypot(x - opt.srcSep * 0.5, y));
                 u =
-                  Math.sin(k * r1 - omegaT) / Math.sqrt(r1) +
-                  Math.sin(k * r2 - omegaT + opt.phaseDiff) / Math.sqrt(r2);
+                  safeDiv(Math.sin(k * r1 - omegaT), safeSqrt(r1), 0) +
+                  safeDiv(Math.sin(k * r2 - omegaT + opt.phaseDiff), safeSqrt(r2), 0);
               }
               const norm = Math.max(-1, Math.min(1, u * 0.72));
               const pIdx = idx * 4;
@@ -629,28 +598,37 @@ export const PhysicsOpticsWavesEngine: React.FC<LabEngineProps> = ({
       }
 
       ctx.restore();
-      rafId = requestAnimationFrame(draw);
-    };
+    },
+    [mode, opt, isDark]
+  );
 
-    rafId = requestAnimationFrame(draw);
-    return () => cancelAnimationFrame(rafId);
-  }, [mode, opt, playing, reduceMotion, isDark]);
+  const { containerRef, canvasRef, redraw, resetClock } = useCanvasViewport({
+    playing: playing && !reduceMotion && mode !== 'thin_lens',
+    defaultWidth: 680,
+    defaultHeight: 390,
+    onFrame,
+  });
+
+  useEffect(() => {
+    redraw();
+  }, [mode, opt, isDark, redraw]);
 
   const handleDrag = (clientX: number, clientY: number, el: HTMLCanvasElement) => {
     const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
     if (mode === 'snell') {
       const cx = rect.width * 0.5;
       const cy = rect.height * 0.5;
       const dx = cx - (clientX - rect.left);
       const dy = Math.max(8, cy - (clientY - rect.top));
-      const deg = Math.max(2, Math.min(88, Math.round((Math.atan2(Math.max(1, dx), dy) * 180) / Math.PI)));
+      const deg = clamp(Math.round((Math.atan2(Math.max(1, dx), dy) * 180) / Math.PI), 2, 88);
       setLocalAngle(deg);
       if (angleKey) setParam(angleKey, deg);
     } else if (mode === 'thin_lens') {
       const cx = rect.width * 0.5;
       const span = Math.max(55, Math.abs(opt.safeF) * 3.2, opt.dObj * 1.45);
-      const pxPerCm = (rect.width * 0.44) / span;
-      const dCm = Math.max(4, Math.min(90, Number(((cx - (clientX - rect.left)) / pxPerCm).toFixed(1))));
+      const pxPerCm = safeDiv(rect.width * 0.44, span, 1);
+      const dCm = clamp(Number(safeDiv(cx - (clientX - rect.left), pxPerCm, 28).toFixed(1)), 4, 90);
       setLocalObjDist(dCm);
       if (distKey) setParam(distKey, dCm);
     }
@@ -686,14 +664,35 @@ export const PhysicsOpticsWavesEngine: React.FC<LabEngineProps> = ({
           ))}
         </div>
 
-        <button
-          type="button"
-          onClick={() => setPlaying((p) => !p)}
-          className="inline-flex items-center gap-1 rounded-lg bg-sky-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-sky-500"
-        >
-          {playing ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
-          {playing ? 'Tạm dừng' : 'Chạy sóng'}
-        </button>
+        <div className="flex items-center gap-1.5">
+          {mode !== 'thin_lens' && (
+            <button
+              type="button"
+              onClick={() => setPlaying((p) => !p)}
+              className="inline-flex items-center gap-1 rounded-lg bg-sky-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-sky-500"
+            >
+              {playing ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+              {playing ? 'Tạm dừng' : 'Chạy sóng'}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              const defAngle = angleSpec ? angleSpec.default : 42;
+              const defDist = distSpec ? distSpec.default : 28;
+              setLocalAngle(defAngle);
+              setLocalObjDist(defDist);
+              if (angleKey) setParam(angleKey, defAngle);
+              if (distKey) setParam(distKey, defDist);
+              timeRef.current = 0;
+              resetClock();
+            }}
+            className={`rounded-lg p-1.5 text-xs ${isDark ? 'bg-slate-800 hover:bg-slate-700' : 'bg-slate-100 hover:bg-slate-200'}`}
+            title="Đặt lại thí nghiệm quang học"
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+          </button>
+        </div>
       </div>
 
       <div ref={containerRef} className="relative h-[350px] sm:h-[400px] w-full overflow-hidden rounded-xl border border-sky-500/20">
@@ -782,7 +781,7 @@ export const PhysicsOpticsWavesEngine: React.FC<LabEngineProps> = ({
             <div className={`rounded-xl px-3 py-2 ${isDark ? 'bg-indigo-500/10 text-indigo-300' : 'bg-indigo-50 text-indigo-800'}`}>
               <div className="text-[10px] opacity-75">{mode === 'young' ? 'Khoảng cách màn D' : 'Số cực đại trên S₁S₂'}</div>
               <div className="font-mono font-bold">
-                {mode === 'young' ? `${formatLabNumber(opt.screenD, 2)} m` : `${2 * Math.floor(opt.srcSep / opt.waveLen) + 1} vân`}
+                {mode === 'young' ? `${formatLabNumber(opt.screenD, 2)} m` : `${2 * Math.floor(safeDiv(opt.srcSep, opt.waveLen, 0)) + 1} vân`}
               </div>
             </div>
           </>

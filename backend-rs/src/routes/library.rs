@@ -1,8 +1,10 @@
 use crate::auth::{extract_guest_header, AuthUser, OptionalAuthUser};
 use crate::error::{AppError, AppResult};
+use crate::http_cache::{json_response_with_etag, CachePolicy};
 use crate::labs::sanitize_virtual_lab_html;
 use crate::matching::{badge_for_score, extract_keywords, match_tier, normalize_vn, rank_matches};
 use crate::models::{now_iso, LabFlagEntry, Role, SharedLabItem, SharedLabManifestItem};
+use crate::pagination::compute_total_pages;
 use crate::state::AppState;
 use crate::worker::BgJob;
 use axum::extract::{Path, Query, State};
@@ -25,6 +27,7 @@ pub struct LibraryQuery {
     pub chapter: Option<String>,
     pub content_type: Option<String>,
     pub q: Option<String>,
+    pub status: Option<String>, // "all" | "completed" | "uncompleted"
     pub verified: Option<bool>,
     pub sort: Option<String>,
     pub include_hidden: Option<bool>,
@@ -365,7 +368,17 @@ pub async fn list_library_manifest(
         .map(SharedLabManifestItem::from)
         .collect();
     let manifest = attach_user_meta(manifest, actor.as_deref(), opt_auth.0.as_ref(), &all_items);
-    Ok(json_with_cache(manifest, if hit { "HIT" } else { "MISS" }))
+    let policy = if actor.is_some() {
+        CachePolicy::PRIVATE_REVALIDATE
+    } else {
+        CachePolicy::PUBLIC_DISCOVERY
+    };
+    Ok(json_response_with_etag(
+        &headers,
+        &manifest,
+        policy,
+        Some(if hit { "HIT" } else { "MISS" }),
+    ))
 }
 
 fn normalize_subject_vn(raw: &str) -> String {
@@ -431,6 +444,9 @@ fn build_library_list_filter(
         and_clauses.push(doc! {
             "$or": [
                 { "chapter": { "$regex": &esc_ch, "$options": "i" } },
+                { "topic": { "$regex": &esc_ch, "$options": "i" } },
+                { "tags": { "$regex": &esc_ch, "$options": "i" } },
+                { "keywords": { "$regex": &esc_ch, "$options": "i" } },
                 { "title": { "$regex": &esc_ch, "$options": "i" } },
                 { "normalized_keywords": { "$regex": regex::escape(&norm_ch), "$options": "i" } },
             ]
@@ -577,6 +593,12 @@ pub async fn list_library(
         .trim()
         .to_ascii_lowercase();
     let query = q.q.as_deref().unwrap_or("").trim().to_string();
+    let status_filter = q
+        .status
+        .as_deref()
+        .unwrap_or("all")
+        .trim()
+        .to_ascii_lowercase();
     let verified = q.verified;
     let sort_mode = q
         .sort
@@ -589,6 +611,40 @@ pub async fn list_library(
     let limit = q.limit.unwrap_or(24).clamp(1, 100);
     let actor = actor_key_opt(&opt_auth, &headers);
 
+    // Batch-fetch caller's lab completion status in ONE single MongoDB query when authenticated (ZERO N+1!)
+    let mut completed_slugs: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Some(ref user) = opt_auth.0 {
+        if let Ok(db) = state.db.get().await {
+            if let Ok(cur) = db
+                .collection::<crate::models_v3::LabProgressDoc>("lab_progress")
+                .find(doc! { "user_id": &user.id, "quiz_passed": true })
+                .await
+            {
+                if let Ok(docs) = cur.try_collect::<Vec<_>>().await {
+                    for p in docs {
+                        completed_slugs.insert(p.lab_slug);
+                    }
+                }
+            }
+        }
+    }
+
+    let apply_completion_and_status = |list: Vec<SharedLabManifestItem>| -> Vec<SharedLabManifestItem> {
+        list.into_iter()
+            .filter_map(|mut item| {
+                let done = completed_slugs.contains(&item.id)
+                    || (!item.slug.is_empty() && completed_slugs.contains(&item.slug));
+                item.is_completed = done;
+                item.quiz_passed = done;
+                match status_filter.as_str() {
+                    "completed" if !done => None,
+                    "uncompleted" if done => None,
+                    _ => Some(item),
+                }
+            })
+            .collect()
+    };
+
     let cache_key = format!(
         "t={asset_type}|el={education_level}|s={}|g={}|ch={}|ct={content_type}|q={}|v={:?}|sort={sort_mode}|h={show_hidden}",
         normalize_subject_vn(&subject),
@@ -599,10 +655,11 @@ pub async fn list_library(
     );
     if let Some(cached) = state.cache.shared_library_list.get(&cache_key).await {
         state.cache.record_hit();
-        let total = cached.len();
+        let filtered_list = apply_completion_and_status(cached);
+        let total = filtered_list.len();
         let start = (page - 1).saturating_mul(limit);
         let page_slice = if start < total {
-            cached[start..(start + limit).min(total)].to_vec()
+            filtered_list[start..(start + limit).min(total)].to_vec()
         } else {
             Vec::new()
         };
@@ -617,15 +674,24 @@ pub async fn list_library(
             opt_auth.0.as_ref(),
             &all_items,
         );
-        return Ok(json_with_cache(
-            json!({
-                "items": enriched,
-                "total": total,
-                "page": page,
-                "limit": limit,
-            }),
-            "HIT",
-        ));
+        let total_pages = compute_total_pages(total as u64, limit as u64);
+        let has_more = (page as u64) < total_pages;
+        let policy = if actor.is_some() {
+            CachePolicy::PRIVATE_REVALIDATE
+        } else {
+            CachePolicy::PUBLIC_DISCOVERY
+        };
+        let payload = json!({
+            "items": enriched,
+            "total": total,
+            "page": page,
+            "limit": limit,
+            "totalPages": total_pages,
+            "total_pages": total_pages,
+            "hasMore": has_more,
+            "has_more": has_more,
+        });
+        return Ok(json_response_with_etag(&headers, &payload, policy, Some("HIT")));
     }
     state.cache.record_miss();
 
@@ -659,30 +725,40 @@ pub async fn list_library(
 
     let list: Vec<SharedLabManifestItem> =
         items.iter().map(SharedLabManifestItem::from).collect();
-    let total = list.len();
     state
         .cache
         .shared_library_list
         .insert(cache_key, list.clone())
         .await;
 
+    let filtered_list = apply_completion_and_status(list);
+    let total = filtered_list.len();
     let start = (page - 1).saturating_mul(limit);
     let page_slice = if start < total {
-        list[start..(start + limit).min(total)].to_vec()
+        filtered_list[start..(start + limit).min(total)].to_vec()
     } else {
         Vec::new()
     };
     let enriched = attach_user_meta(page_slice, actor.as_deref(), opt_auth.0.as_ref(), &items);
+    let total_pages = compute_total_pages(total as u64, limit as u64);
+    let has_more = (page as u64) < total_pages;
+    let policy = if actor.is_some() {
+        CachePolicy::PRIVATE_REVALIDATE
+    } else {
+        CachePolicy::PUBLIC_DISCOVERY
+    };
+    let payload = json!({
+        "items": enriched,
+        "total": total,
+        "page": page,
+        "limit": limit,
+        "totalPages": total_pages,
+        "total_pages": total_pages,
+        "hasMore": has_more,
+        "has_more": has_more,
+    });
 
-    Ok(json_with_cache(
-        json!({
-            "items": enriched,
-            "total": total,
-            "page": page,
-            "limit": limit,
-        }),
-        "MISS",
-    ))
+    Ok(json_response_with_etag(&headers, &payload, policy, Some("MISS")))
 }
 
 pub async fn get_library_item(

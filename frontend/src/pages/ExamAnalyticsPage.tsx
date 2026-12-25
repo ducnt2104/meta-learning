@@ -822,7 +822,82 @@ export function ExamAnalyticsPage() {
               </div>
             )}
 
-            {hardest.length > 0 && (
+            {data.most_missed_questions && data.most_missed_questions.length > 0 ? (
+              <div className="card space-y-4 p-5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-base font-semibold text-ink">
+                      Top câu hỏi thí sinh sai nhiều nhất ({data.most_missed_questions.length} câu)
+                    </h2>
+                    <p className="text-xs text-ink-muted">
+                      Xếp hạng theo tỉ lệ sai cao nhất để giáo viên tập trung chữa bài trên lớp.
+                    </p>
+                  </div>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-line text-ink-muted">
+                        <th className="pb-2 pr-3 font-medium">Câu</th>
+                        <th className="pb-2 pr-3 font-medium">Nội dung câu hỏi</th>
+                        <th className="pb-2 pr-3 text-center font-medium">Số lượt sai</th>
+                        <th className="pb-2 text-right font-medium">Tỉ lệ sai</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-line">
+                      {data.most_missed_questions.map((item) => {
+                        const pct = Math.min(100, Math.max(0, Math.round(item.wrong_rate_pct)));
+                        return (
+                          <tr key={item.question_id || item.question_index}>
+                            <td className="whitespace-nowrap py-3 pr-3 align-top">
+                              <span className="badge-neutral font-mono">
+                                Câu {item.question_index + 1}
+                              </span>
+                            </td>
+                            <td className="max-w-md py-3 pr-3 align-top text-ink">
+                              <MathText
+                                text={item.question_text}
+                                className="line-clamp-3 reading-prose text-xs text-ink"
+                              />
+                            </td>
+                            <td className="whitespace-nowrap py-3 pr-3 text-center align-top font-mono font-semibold text-ink-secondary">
+                              {item.wrong_count}/{item.total_attempts}
+                            </td>
+                            <td className="w-40 py-3 align-top text-right">
+                              <div className="flex flex-col items-end gap-1">
+                                <span
+                                  className={
+                                    pct >= 60
+                                      ? 'badge-danger font-mono'
+                                      : pct >= 35
+                                      ? 'badge-warning font-mono'
+                                      : 'badge-neutral font-mono'
+                                  }
+                                >
+                                  {pct}% sai
+                                </span>
+                                <div className="h-1.5 w-28 overflow-hidden rounded-full bg-surface-muted">
+                                  <div
+                                    className={
+                                      pct >= 60
+                                        ? 'h-full bg-rose-500'
+                                        : pct >= 35
+                                        ? 'h-full bg-amber-500'
+                                        : 'h-full bg-emerald-500'
+                                    }
+                                    style={{ width: `${pct}%` }}
+                                  />
+                                </div>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            ) : hardest.length > 0 ? (
               <div className="card p-5">
                 <h2 className="mb-4 text-base font-semibold text-ink">
                   Top câu hỏi thí sinh sai nhiều nhất
@@ -859,7 +934,7 @@ export function ExamAnalyticsPage() {
                   ))}
                 </div>
               </div>
-            )}
+            ) : null}
           </div>
         )}
       </div>

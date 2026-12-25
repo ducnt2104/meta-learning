@@ -1,9 +1,13 @@
-import React, { useMemo, useRef, useState } from 'react';
-import { Canvas, useFrame } from '@react-three/fiber';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import { Html, Line, OrbitControls } from '@react-three/drei';
 import * as THREE from 'three';
-import { Atom, Box, Globe2, Pause, Play, RotateCcw, Tag } from 'lucide-react';
+import { Atom, Box, Globe2, Pause, Play, RotateCcw, Sparkles, Tag } from 'lucide-react';
+import { MathText } from '@/components/MathText';
 import { useTheme } from '@/contexts/ThemeContext';
+import { attachWebGLContextLossGuard, useCanvasViewport } from '@/hooks/useCanvasViewport';
+import { clamp, safeDiv, safeSqrt, safeTanDeg } from './labMath';
+import { LabQuickQuizCard, type QuickQuizQuestion } from './LabQuickQuizCard';
 
 export type ThreeDDomain = 'geometry' | 'chemistry' | 'bio_astro';
 export type GeometryModelId = 'pyramid' | 'prism' | 'sphere';
@@ -14,6 +18,59 @@ export interface ThreeDLabViewerProps {
   initialDomain?: ThreeDDomain;
   initialModel?: string;
   compact?: boolean;
+  showQuiz?: boolean;
+}
+
+const THREED_QUIZ: QuickQuizQuestion[] = [
+  {
+    id: '3d-legacy-q1',
+    question: 'Cắt hình cầu bán kính $R$ bằng mặt phẳng cách tâm khoảng $h < R$. Bán kính $r$ của đường tròn thiết diện được tính bằng công thức nào?',
+    options: ['$r = R - h$', '$r = \\sqrt{R^2 - h^2}$', '$r = \\sqrt{R^2 + h^2}$', '$r = \\frac{R^2}{h}$'],
+    answerIndex: 1,
+    explanation: 'Theo định lí Pytago trong tam giác vuông tạo bởi tâm $O$, hình chiếu $H$ và điểm trên đường tròn cắt: $r = \\sqrt{R^2 - h^2}$.',
+  },
+  {
+    id: '3d-legacy-q2',
+    question: 'Phân tử metan $\\text{CH}_4$ có hình học không gian nào và góc liên kết $\\angle \\text{H–C–H}$ bằng bao nhiêu?',
+    options: ['Đường thẳng, $180^\\circ$', 'Tam giác phẳng, $120^\\circ$', 'Tứ diện đều, $109.5^\\circ$', 'Chữ V, $104.5^\\circ$'],
+    answerIndex: 2,
+    explanation: 'Nguyên tử C trong $\\text{CH}_4$ lai hóa $sp^3$ với 4 cặp electron liên kết đẩy nhau đều tạo tứ diện đều góc $109.5^\\circ$.',
+  },
+  {
+    id: '3d-legacy-q3',
+    question: 'Trong cấu trúc xoắn kép ADN, các cặp bazơ nitơ liên kết bổ sung theo nguyên tắc nào?',
+    options: [
+      'A liên kết với G (2 liên kết H), T với C (3 liên kết H)',
+      'A liên kết với T (2 liên kết H), G liên kết với C (3 liên kết H)',
+      'A liên kết với C (3 liên kết H), T với G (2 liên kết H)',
+      'Các bazơ bắt cặp ngẫu nhiên theo chiều xoắn',
+    ],
+    answerIndex: 1,
+    explanation: 'Theo nguyên tắc bổ sung của Chargaff và Watson–Crick: A bắt cặp T bằng 2 liên kết hiđro, G bắt cặp C bằng 3 liên kết hiđro.',
+  },
+];
+
+function SceneDisposeGuard() {
+  const { scene } = useThree();
+  useEffect(() => {
+    return () => {
+      scene.traverse((obj) => {
+        if (obj instanceof THREE.Mesh || obj instanceof THREE.Line) {
+          obj.geometry?.dispose();
+          const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+          for (const mat of mats) {
+            if (!mat) continue;
+            const std = mat as THREE.MeshStandardMaterial;
+            std.map?.dispose?.();
+            std.normalMap?.dispose?.();
+            std.roughnessMap?.dispose?.();
+            mat.dispose();
+          }
+        }
+      });
+    };
+  }, [scene]);
+  return null;
 }
 
 const UP_VEC = new THREE.Vector3(0, 1, 0);
@@ -80,6 +137,12 @@ function PolygonFill({ points, color, opacity = 0.65 }: { points: Array<[number,
     return geo;
   }, [points]);
 
+  useEffect(() => {
+    return () => {
+      geometry.dispose();
+    };
+  }, [geometry]);
+
   return (
     <mesh geometry={geometry}>
       <meshStandardMaterial color={color} transparent opacity={opacity} side={THREE.DoubleSide} roughness={0.25} />
@@ -97,7 +160,7 @@ function intersectSegmentWithTiltedPlane(
   const f0 = f(p0);
   const f1 = f(p1);
   const denom = f0 - f1;
-  const t = Math.abs(denom) < 1e-5 ? 0.5 : Math.max(0.02, Math.min(0.98, f0 / denom));
+  const t = Math.abs(denom) < 1e-5 ? 0.5 : clamp(safeDiv(f0, denom, 0.5), 0.02, 0.98);
   return [
     p0[0] + (p1[0] - p0[0]) * t,
     p0[1] + (p1[1] - p0[1]) * t,
@@ -125,7 +188,7 @@ function GeometryScene({
     }
   });
 
-  const slopeX = Math.tan((cutTiltDeg * Math.PI) / 180);
+  const slopeX = clamp(safeTanDeg(cutTiltDeg, 10), -10, 10);
 
   if (model === 'pyramid') {
     const S: [number, number, number] = [0, 1.55, 0];
@@ -255,7 +318,7 @@ function GeometryScene({
   // Sphere with circular cross-section
   const R = 1.6;
   const h = (cutHeight - 0.5) * 2 * (R * 0.92);
-  const rCut = Math.sqrt(Math.max(0.02, R * R - h * h));
+  const rCut = safeSqrt(Math.max(0.02, R * R - h * h));
   const ringPts = useMemo(() => {
     const pts: Array<[number, number, number]> = [];
     for (let i = 0; i <= 48; i++) {
@@ -719,6 +782,7 @@ export function ThreeDLabViewer({
   initialDomain = 'geometry',
   initialModel,
   compact = false,
+  showQuiz = !compact,
 }: ThreeDLabViewerProps) {
   const { settings } = useTheme();
   const [domain, setDomain] = useState<ThreeDDomain>(initialDomain);
@@ -738,13 +802,39 @@ export function ThreeDLabViewer({
   const [cutTiltDeg, setCutTiltDeg] = useState(0);
   const [orbitSpeed, setOrbitSpeed] = useState(1);
   const [showLabels, setShowLabels] = useState(true);
-  const [autoSpin, setAutoSpin] = useState(!settings.lowSpecMode);
+  const [autoSpin, setAutoSpin] = useState(!settings.lowSpecMode && !settings.reduceMotion);
   const [camResetKey, setCamResetKey] = useState(0);
+  const [contextLost, setContextLost] = useState(false);
+  const contextCleanupRef = useRef<(() => void) | null>(null);
+
+  const viewport = useCanvasViewport({
+    playing: autoSpin && !settings.lowSpecMode && !settings.reduceMotion && !contextLost,
+    defaultWidth: 640,
+    defaultHeight: compact ? 340 : 430,
+  });
+  const effectiveReduce = settings.lowSpecMode || settings.reduceMotion || viewport.effectiveReducedMotion;
+
+  useEffect(() => {
+    return () => {
+      contextCleanupRef.current?.();
+      contextCleanupRef.current = null;
+    };
+  }, []);
+
+  const handleReset = () => {
+    setCutHeight(0.5);
+    setCutTiltDeg(0);
+    setOrbitSpeed(1);
+    setShowLabels(true);
+    setAutoSpin(!effectiveReduce);
+    setContextLost(false);
+    setCamResetKey((k) => k + 1);
+  };
 
   const sphereRadius = 1.6;
   const sphereH = (cutHeight - 0.5) * 2 * (sphereRadius * 0.92);
-  const sphereCutR = Math.sqrt(Math.max(0.02, sphereRadius * sphereRadius - sphereH * sphereH));
-  const pyramidScale = 1 - cutHeight;
+  const sphereCutR = safeSqrt(Math.max(0.02, sphereRadius * sphereRadius - sphereH * sphereH));
+  const pyramidScale = clamp(1 - cutHeight, 0, 1);
 
   const cameraPos: [number, number, number] =
     domain === 'bio_astro' && bioModel === 'solar' ? [0, 4.6, 6.8] : [3.8, 2.7, 4.4];
@@ -786,11 +876,12 @@ export function ThreeDLabViewer({
         <div className="flex items-center gap-1.5">
           <button
             type="button"
+            disabled={effectiveReduce}
             onClick={() => setAutoSpin((v) => !v)}
-            className="btn-secondary min-h-[32px] px-2.5 py-1 text-xs"
+            className="btn-secondary min-h-[32px] px-2.5 py-1 text-xs disabled:opacity-45"
           >
-            {autoSpin ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
-            {autoSpin ? 'Dừng xoay' : 'Tự xoay'}
+            {autoSpin && !effectiveReduce ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+            {autoSpin && !effectiveReduce ? 'Dừng xoay' : 'Tự xoay'}
           </button>
           <button
             type="button"
@@ -801,11 +892,11 @@ export function ThreeDLabViewer({
           </button>
           <button
             type="button"
-            onClick={() => setCamResetKey((k) => k + 1)}
+            onClick={handleReset}
             className="btn-secondary min-h-[32px] px-2.5 py-1 text-xs"
-            title="Đặt lại góc nhìn 3D"
+            title="Đặt lại tham số & góc nhìn 3D"
           >
-            <RotateCcw className="h-3.5 w-3.5" />
+            <RotateCcw className="h-3.5 w-3.5" /> Đặt lại
           </button>
         </div>
       </div>
@@ -877,38 +968,76 @@ export function ThreeDLabViewer({
 
       {/* 3D Canvas Viewport */}
       <div
+        ref={viewport.containerRef}
         className={`relative w-full overflow-hidden rounded-2xl border border-line bg-slate-950 ${
           compact ? 'h-[340px]' : 'h-[430px]'
         }`}
       >
-        <Canvas
-          key={`${domain}-${geoModel}-${chemModel}-${bioModel}-${camResetKey}`}
-          camera={{ position: cameraPos, fov: 45 }}
-          dpr={settings.lowSpecMode ? [1, 1] : [1, 2]}
-        >
-          <color attach="background" args={['#090d16']} />
-          <ambientLight intensity={0.75} />
-          <directionalLight position={[6, 8, 6]} intensity={1.2} />
-          <pointLight position={[-5, -4, -5]} intensity={0.5} color="#818cf8" />
+        {contextLost ? (
+          <div className="flex h-full w-full flex-col items-center justify-center gap-3 p-6 text-center text-xs text-slate-200">
+            <p className="font-semibold text-amber-400">
+              Ngữ cảnh WebGL 3D tạm thời bị mất (context lost).
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setContextLost(false);
+                setCamResetKey((k) => k + 1);
+              }}
+              className="btn-accent min-h-[34px] px-3 py-1.5 text-xs"
+            >
+              <RotateCcw className="h-3.5 w-3.5" /> Khởi động lại khung hình 3D
+            </button>
+          </div>
+        ) : (
+          <Canvas
+            key={`${domain}-${geoModel}-${chemModel}-${bioModel}-${camResetKey}`}
+            frameloop={viewport.frameloop}
+            camera={{ position: cameraPos, fov: 45 }}
+            dpr={[1, viewport.dpr]}
+            onCreated={({ gl }) => {
+              contextCleanupRef.current?.();
+              contextCleanupRef.current = attachWebGLContextLossGuard(
+                gl.domElement,
+                () => setContextLost(true),
+                () => setContextLost(false),
+              );
+            }}
+          >
+            <SceneDisposeGuard />
+            <color attach="background" args={['#090d16']} />
+            <ambientLight intensity={0.75} />
+            <directionalLight position={[6, 8, 6]} intensity={1.2} />
+            <pointLight position={[-5, -4, -5]} intensity={0.5} color="#818cf8" />
 
-          {domain === 'geometry' && (
-            <GeometryScene
-              model={geoModel}
-              cutHeight={cutHeight}
-              cutTiltDeg={cutTiltDeg}
-              showLabels={showLabels}
-              autoSpin={autoSpin}
-            />
-          )}
-          {domain === 'chemistry' && (
-            <MoleculeScene model={chemModel} showLabels={showLabels} autoSpin={autoSpin} />
-          )}
-          {domain === 'bio_astro' && (
-            <BioAstroScene model={bioModel} speed={orbitSpeed} showLabels={showLabels} autoSpin={autoSpin} />
-          )}
+            {domain === 'geometry' && (
+              <GeometryScene
+                model={geoModel}
+                cutHeight={cutHeight}
+                cutTiltDeg={cutTiltDeg}
+                showLabels={showLabels}
+                autoSpin={autoSpin && !effectiveReduce}
+              />
+            )}
+            {domain === 'chemistry' && (
+              <MoleculeScene
+                model={chemModel}
+                showLabels={showLabels}
+                autoSpin={autoSpin && !effectiveReduce}
+              />
+            )}
+            {domain === 'bio_astro' && (
+              <BioAstroScene
+                model={bioModel}
+                speed={orbitSpeed}
+                showLabels={showLabels}
+                autoSpin={autoSpin && !effectiveReduce}
+              />
+            )}
 
-          <OrbitControls enableDamping dampingFactor={0.08} minDistance={2.2} maxDistance={14} />
-        </Canvas>
+            <OrbitControls enableDamping={!effectiveReduce} dampingFactor={0.08} minDistance={2.2} maxDistance={14} />
+          </Canvas>
+        )}
 
         <div className="pointer-events-none absolute bottom-2.5 left-3 rounded-lg bg-slate-900/80 px-2.5 py-1 text-[11px] text-slate-200">
           Kéo chuột để xoay 360° • Cuộn để phóng to / thu nhỏ
@@ -1008,6 +1137,65 @@ export function ThreeDLabViewer({
             )}
           </div>
         </div>
+      )}
+
+      {/* Formula & Live Readout Panel */}
+      <div className="rounded-xl border border-line bg-surface p-3.5 text-xs">
+        <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+          <span className="inline-flex items-center gap-1 font-semibold text-ink-muted">
+            <Sparkles className="h-3.5 w-3.5 text-accent-500" /> Công thức & Thông số hình học 3D
+          </span>
+          {domain === 'geometry' && (
+            <div className="flex flex-wrap gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setCutHeight(0.5);
+                  setCutTiltDeg(0);
+                }}
+                className="rounded-md border border-line bg-surface-muted px-2 py-0.5 text-[11px] hover:border-accent-500"
+              >
+                Mặt cắt giữa (50%)
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setCutHeight(0.35);
+                  setCutTiltDeg(12);
+                }}
+                className="rounded-md border border-line bg-surface-muted px-2 py-0.5 text-[11px] hover:border-accent-500"
+              >
+                Mặt cắt nghiêng 12°
+              </button>
+            </div>
+          )}
+        </div>
+        <div className="overflow-x-auto text-sm text-ink">
+          <MathText
+            text={
+              domain === 'geometry'
+                ? geoModel === 'sphere'
+                  ? `$$r = \\sqrt{R^2 - h^2} = ${sphereCutR.toFixed(2)}, \\quad S = \\pi r^2 = ${(Math.PI * sphereCutR * sphereCutR).toFixed(2)}$$`
+                  : `$$k = 1 - t = ${pyramidScale.toFixed(2)}, \\quad \\frac{S_{\\text{td}}}{S_{\\text{đáy}}} = k^2 = ${(pyramidScale * pyramidScale).toFixed(2)}$$`
+                : domain === 'chemistry'
+                  ? `$$\\text{${MOLECULES[chemModel].formula}} : \\quad ${MOLECULES[chemModel].angleLabel}$$`
+                  : bioModel === 'dna'
+                    ? '$$\\text{A} = \\text{T}\\;(2\\text{ lk H}), \\quad \\text{G} \\equiv \\text{C}\\;(3\\text{ lk H})$$'
+                    : bioModel === 'solar'
+                      ? '$$T^2 \\propto a^3 \\quad (\\text{Định luật Kepler III})$$'
+                      : '$$\\text{Tế bào nhân thực: Màng sinh chất + Nhân + Ti thể (ATP) + Bộ máy Golgi}$$'
+            }
+          />
+        </div>
+      </div>
+
+      {showQuiz && (
+        <LabQuickQuizCard
+          labId="legacy-3d"
+          subject={domain === 'chemistry' ? 'hoa_hoc' : domain === 'bio_astro' ? 'sinh_hoc' : 'toan'}
+          title="Kiểm tra nhanh Mô hình 3D (+30 MLC · +40 EXP)"
+          questions={THREED_QUIZ}
+        />
       )}
     </div>
   );

@@ -1,10 +1,16 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Canvas, useFrame } from '@react-three/fiber';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import { Line, OrbitControls } from '@react-three/drei';
 import * as THREE from 'three';
-import { CloudRain, Globe2, Mountain, Pause, Play, Waves } from 'lucide-react';
+import { CloudRain, Globe2, Mountain, Pause, Play, RotateCcw, Waves } from 'lucide-react';
 import type { LabEngineProps } from '@/labs-catalog/types';
 import { simComputeSync } from '@/labs-catalog/wasmBridge';
+import {
+  attachWebGLContextLossGuard,
+  useCanvasViewport,
+  type CanvasFrameInfo,
+} from '@/hooks/useCanvasViewport';
+import { clamp, safeAcos, safeDiv, safeMod, safeTanDeg } from '../labMath';
 
 type GeoViewMode = 'globe_solar' | 'globe_tectonics' | 'globe_tides' | 'terrain_monsoon';
 
@@ -208,9 +214,31 @@ function EarthGlobeScene({
   );
 }
 
+function SceneDisposeGuard() {
+  const { scene } = useThree();
+  useEffect(() => {
+    return () => {
+      scene.traverse((obj) => {
+        if (obj instanceof THREE.Mesh || obj instanceof THREE.Line) {
+          obj.geometry?.dispose();
+          const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+          for (const mat of mats) {
+            if (!mat) continue;
+            const std = mat as THREE.MeshStandardMaterial;
+            std.map?.dispose?.();
+            mat.dispose();
+          }
+        }
+      });
+    };
+  }, [scene]);
+  return null;
+}
+
 export const GeoEarthClimate3DEngine: React.FC<LabEngineProps> = ({
   item,
   params,
+  setParam,
   reduceMotion,
   isDark,
 }) => {
@@ -239,18 +267,28 @@ export const GeoEarthClimate3DEngine: React.FC<LabEngineProps> = ({
 
   const [mode, setMode] = useState<GeoViewMode>(initialMode);
   const [autoSpin, setAutoSpin] = useState(!reduceMotion);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [terrainPlaying, setTerrainPlaying] = useState(!reduceMotion);
+  const [contextLost, setContextLost] = useState(false);
+  const [canvasKey, setCanvasKey] = useState(0);
+  const contextCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      contextCleanupRef.current?.();
+      contextCleanupRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     setMode(initialMode);
   }, [initialMode]);
 
-  const latDeg = Math.max(-85, Math.min(85, pickParam(params, ['latitude_deg', 'lat', 'latitude', 'phi'], 21)));
-  const dayOfYear = Math.max(1, Math.min(365, pickParam(params, ['day_of_year', 'day', 'doy', 'ngay'], 172)));
-  const tiltDeg = Math.max(0, Math.min(45, pickParam(params, ['axial_tilt_deg', 'tilt', 'obliquity'], 23.44)));
-  const moonPhaseDeg = pickParam(params, ['moon_phase_deg', 'moon_phase', 'phase_deg', 'angle'], 0) % 360;
-  const elevM = Math.max(200, Math.min(4500, pickParam(params, ['elevation_m', 'elev', 'height', 'altitude', 'h'], 2200)));
-  const monsoonStrength = Math.max(0.1, Math.min(1.8, pickParam(params, ['monsoon_strength', 'monsoon', 'wind', 'humidity'], 0.9)));
+  const latDeg = clamp(pickParam(params, ['latitude_deg', 'lat', 'latitude', 'phi'], 21), -85, 85);
+  const dayOfYear = clamp(pickParam(params, ['day_of_year', 'day', 'doy', 'ngay'], 172), 1, 365);
+  const tiltDeg = clamp(pickParam(params, ['axial_tilt_deg', 'tilt', 'obliquity'], 23.44), 0, 45);
+  const moonPhaseDeg = safeMod(pickParam(params, ['moon_phase_deg', 'moon_phase', 'phase_deg', 'angle'], 0), 360);
+  const elevM = clamp(pickParam(params, ['elevation_m', 'elev', 'height', 'altitude', 'h'], 2200), 200, 4500);
+  const monsoonStrength = clamp(pickParam(params, ['monsoon_strength', 'monsoon', 'wind', 'humidity'], 0.9), 0.1, 1.8);
 
   const solarMetrics = useMemo(() => {
     const wasm = simComputeSync<{
@@ -265,9 +303,9 @@ export const GeoEarthClimate3DEngine: React.FC<LabEngineProps> = ({
     });
     if (wasm && Number.isFinite(wasm.day_length_hours)) return wasm;
     const decl = tiltDeg * Math.sin((2 * Math.PI * (dayOfYear - 81)) / 365);
-    const cosH = Math.max(-1, Math.min(1, -Math.tan((latDeg * Math.PI) / 180) * Math.tan((decl * Math.PI) / 180)));
-    const dayH = (2 * ((Math.acos(cosH) * 180) / Math.PI)) / 15;
-    const noonAlt = Math.max(0, Math.min(90, 90 - Math.abs(latDeg - decl)));
+    const cosH = clamp(-safeTanDeg(latDeg) * safeTanDeg(decl), -1, 1);
+    const dayH = safeDiv(2 * ((safeAcos(cosH) * 180) / Math.PI), 15, 12);
+    const noonAlt = clamp(90 - Math.abs(latDeg - decl), 0, 90);
     return {
       declination_deg: Number(decl.toFixed(2)),
       noon_altitude_deg: Number(noonAlt.toFixed(1)),
@@ -288,36 +326,20 @@ export const GeoEarthClimate3DEngine: React.FC<LabEngineProps> = ({
     });
     if (wasm && wasm.koppen_zone) return wasm;
     return {
-      mean_temp_c: Number((27.5 - 0.56 * Math.abs(latDeg) - (elevM * 0.25 / 1000) * 6.5).toFixed(1)),
+      mean_temp_c: Number((27.5 - 0.56 * Math.abs(latDeg) - ((elevM * 0.25) / 1000) * 6.5).toFixed(1)),
       annual_precip_mm: Math.round(1450 * monsoonStrength),
       koppen_zone: 'Aw/Am (Nhiệt đới gió mùa)',
     };
   }, [latDeg, elevM, monsoonStrength]);
 
-  // 2D Terrain Cross-Section & Foehn / Monsoon Airflow Canvas
-  useEffect(() => {
-    if (mode !== 'terrain_monsoon') return;
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
+  // 2D Terrain Cross-Section & Foehn / Monsoon Airflow managed by useCanvasViewport
+  const drawTerrainFrame = useCallback(
+    (ctx: CanvasRenderingContext2D, frame: CanvasFrameInfo) => {
+      if (mode !== 'terrain_monsoon') return;
+      const W = Math.max(320, frame.width);
+      const H = Math.max(300, frame.height);
+      const t = frame.time;
 
-    let rafId = 0;
-    let t = 0;
-
-    const draw = () => {
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const rect = canvas.getBoundingClientRect();
-      const W = Math.max(320, rect.width);
-      const H = Math.max(300, rect.height);
-      if (canvas.width !== Math.round(W * dpr) || canvas.height !== Math.round(H * dpr)) {
-        canvas.width = Math.round(W * dpr);
-        canvas.height = Math.round(H * dpr);
-      }
-      ctx.save();
-      ctx.scale(dpr, dpr);
-
-      // Sky gradient (moist blue windward -> warm amber leeward Foehn)
       const sky = ctx.createLinearGradient(0, 0, W, 0);
       sky.addColorStop(0, isDark ? '#082f49' : '#bae6fd');
       sky.addColorStop(0.55, isDark ? '#0f172a' : '#e0f2fe');
@@ -327,14 +349,12 @@ export const GeoEarthClimate3DEngine: React.FC<LabEngineProps> = ({
 
       const groundY = H - 46;
       const peakX = W * 0.52;
-      const peakH = Math.min(H * 0.58, 70 + (elevM / 4500) * 140);
+      const peakH = Math.min(H * 0.58, 70 + safeDiv(elevM, 4500, 0.5) * 140);
       const peakY = groundY - peakH;
 
-      // Sea on far left
       ctx.fillStyle = '#0284c7';
       ctx.fillRect(0, groundY - 8, W * 0.16, 54);
 
-      // Mountain Ridge (Trường Sơn)
       ctx.fillStyle = isDark ? '#334155' : '#78716c';
       ctx.beginPath();
       ctx.moveTo(W * 0.14, groundY + 46);
@@ -346,16 +366,15 @@ export const GeoEarthClimate3DEngine: React.FC<LabEngineProps> = ({
       ctx.closePath();
       ctx.fill();
 
-      // Animated Moist Air Streamlines rising Windward & Dry Warm Foehn descending Leeward
       for (let i = 0; i < 6; i++) {
-        const u = ((i / 6 + t * 0.25 * monsoonStrength) % 1);
+        const u = safeMod(i / 6 + t * 0.25 * monsoonStrength, 1);
         const ax = W * 0.08 + u * (W * 0.84);
         let ay = groundY - 26;
         if (ax < peakX) {
-          const frac = Math.max(0, (ax - W * 0.14) / (peakX - W * 0.14));
+          const frac = clamp(safeDiv(ax - W * 0.14, peakX - W * 0.14, 0), 0, 1);
           ay = groundY - 26 - frac * (peakH + 14);
         } else {
-          const frac = Math.min(1, (ax - peakX) / (W * 0.88 - peakX));
+          const frac = clamp(safeDiv(ax - peakX, W * 0.88 - peakX, 0), 0, 1);
           ay = peakY - 22 + frac * (peakH + 8);
         }
 
@@ -366,7 +385,6 @@ export const GeoEarthClimate3DEngine: React.FC<LabEngineProps> = ({
         ctx.fill();
       }
 
-      // Condensing Orographic Rain Clouds on Windward Slope
       const cloudCx = peakX - 66;
       const cloudCy = peakY - 12;
       ctx.fillStyle = isDark ? 'rgba(148,163,184,0.85)' : 'rgba(241,245,249,0.92)';
@@ -380,19 +398,17 @@ export const GeoEarthClimate3DEngine: React.FC<LabEngineProps> = ({
         ctx.fill();
       });
 
-      // Rain streaks under cloud
       ctx.strokeStyle = '#38bdf8';
       ctx.lineWidth = 1.6;
       for (let r = 0; r < 9; r++) {
         const rx = cloudCx - 36 + r * 9;
-        const dropOff = ((t * 70 + r * 17) % 44);
+        const dropOff = safeMod(t * 70 + r * 17, 44);
         ctx.beginPath();
         ctx.moveTo(rx, cloudCy + 26 + dropOff);
         ctx.lineTo(rx - 3, cloudCy + 35 + dropOff);
         ctx.stroke();
       }
 
-      // Lapse rate temperature callouts
       const tSea = 28;
       const tPeak = tSea - (elevM / 100) * 0.6;
       const tLee = tPeak + (elevM / 100) * 1.0;
@@ -408,19 +424,36 @@ export const GeoEarthClimate3DEngine: React.FC<LabEngineProps> = ({
       ctx.font = '10px ui-monospace, monospace';
       ctx.fillText('−0.6°C / 100m (ẩm)', W * 0.2, H - 14);
       ctx.fillText('+1.0°C / 100m (khô nóng)', W * 0.66, H - 14);
+    },
+    [mode, isDark, elevM, monsoonStrength],
+  );
 
-      ctx.restore();
-      if (!reduceMotion) {
-        t += 0.016;
-        rafId = window.requestAnimationFrame(draw);
-      }
-    };
+  const isTerrain = mode === 'terrain_monsoon';
+  const viewport = useCanvasViewport({
+    playing: !reduceMotion && (isTerrain ? terrainPlaying : autoSpin && !contextLost),
+    defaultWidth: 640,
+    defaultHeight: 370,
+    onFrame: isTerrain ? drawTerrainFrame : undefined,
+  });
+  const effectiveReduce = reduceMotion || viewport.effectiveReducedMotion;
 
-    draw();
-    return () => {
-      if (rafId) window.cancelAnimationFrame(rafId);
-    };
-  }, [mode, isDark, reduceMotion, elevM, monsoonStrength]);
+  useEffect(() => {
+    if (isTerrain) {
+      viewport.redraw();
+    }
+  }, [isTerrain, drawTerrainFrame, viewport.redraw]);
+
+  const handleLocalReset = () => {
+    setMode(initialMode);
+    setAutoSpin(!effectiveReduce);
+    setTerrainPlaying(!effectiveReduce);
+    setContextLost(false);
+    setCanvasKey((k) => k + 1);
+    for (const p of item.preset_params) {
+      setParam(p.key, p.default);
+    }
+    viewport.resetClock();
+  };
 
   return (
     <div
@@ -460,27 +493,81 @@ export const GeoEarthClimate3DEngine: React.FC<LabEngineProps> = ({
           ))}
         </div>
 
-        {mode !== 'terrain_monsoon' && (
+        <div className="flex items-center gap-1.5">
+          {isTerrain ? (
+            <button
+              type="button"
+              onClick={() => setTerrainPlaying((p) => !p)}
+              disabled={effectiveReduce}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border ${
+                isDark ? 'border-slate-700 hover:bg-slate-800' : 'border-slate-300 hover:bg-slate-100'
+              } disabled:opacity-40`}
+            >
+              {terrainPlaying && !effectiveReduce ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+              {terrainPlaying ? 'Tạm dừng' : 'Chạy gió'}
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setAutoSpin((s) => !s)}
+              disabled={effectiveReduce}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border ${
+                isDark ? 'border-slate-700 hover:bg-slate-800' : 'border-slate-300 hover:bg-slate-100'
+              } disabled:opacity-40`}
+            >
+              {autoSpin && !effectiveReduce ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+              {autoSpin ? 'Dừng quay' : 'Tự quay'}
+            </button>
+          )}
           <button
             type="button"
-            onClick={() => setAutoSpin((s) => !s)}
-            disabled={reduceMotion}
-            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border ${
+            onClick={handleLocalReset}
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border ${
               isDark ? 'border-slate-700 hover:bg-slate-800' : 'border-slate-300 hover:bg-slate-100'
-            } disabled:opacity-40`}
+            }`}
+            title="Đặt lại mô phỏng Địa lí"
           >
-            {autoSpin && !reduceMotion ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-            Tự quay
+            <RotateCcw className="w-3.5 h-3.5" /> Đặt lại
           </button>
-        )}
+        </div>
       </div>
 
       {/* Main 3D Globe or 2D Terrain Stage */}
-      <div className="relative h-[350px] sm:h-[385px] w-full">
-        {mode === 'terrain_monsoon' ? (
-          <canvas ref={canvasRef} className="w-full h-full block" />
+      <div ref={viewport.containerRef} className="relative h-[350px] sm:h-[385px] w-full">
+        {isTerrain ? (
+          <canvas ref={viewport.canvasRef} className="w-full h-full block" />
+        ) : contextLost ? (
+          <div className="flex h-full w-full flex-col items-center justify-center gap-3 p-6 text-center text-xs">
+            <p className="font-semibold text-amber-400">
+              Ngữ cảnh đồ họa WebGL tạm thời bị gián đoạn.
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setContextLost(false);
+                setCanvasKey((k) => k + 1);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-lime-500 px-3 py-1.5 font-semibold text-slate-950 hover:bg-lime-600"
+            >
+              <RotateCcw className="h-3.5 w-3.5" /> Khởi động lại Địa cầu 3D
+            </button>
+          </div>
         ) : (
-          <Canvas camera={{ position: [0, 1.4, 5.2], fov: 44 }} dpr={[1, 2]}>
+          <Canvas
+            key={canvasKey}
+            frameloop={viewport.frameloop}
+            camera={{ position: [0, 1.4, 5.2], fov: 44 }}
+            dpr={[1, viewport.dpr]}
+            onCreated={({ gl }) => {
+              contextCleanupRef.current?.();
+              contextCleanupRef.current = attachWebGLContextLossGuard(
+                gl.domElement,
+                () => setContextLost(true),
+                () => setContextLost(false),
+              );
+            }}
+          >
+            <SceneDisposeGuard />
             <color attach="background" args={[isDark ? '#020617' : '#0f172a']} />
             <EarthGlobeScene
               mode={mode}
@@ -489,9 +576,9 @@ export const GeoEarthClimate3DEngine: React.FC<LabEngineProps> = ({
               dayOfYear={dayOfYear}
               moonPhaseDeg={moonPhaseDeg}
               autoSpin={autoSpin}
-              reduceMotion={reduceMotion}
+              reduceMotion={effectiveReduce}
             />
-            <OrbitControls enableDamping={!reduceMotion} minDistance={2.8} maxDistance={9} />
+            <OrbitControls enableDamping={!effectiveReduce} minDistance={2.8} maxDistance={9} />
           </Canvas>
         )}
       </div>

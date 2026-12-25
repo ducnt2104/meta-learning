@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   BookMarked,
   CheckCircle2,
@@ -63,10 +63,22 @@ function visLabel(v?: Visibility): string {
 export function QuestionBankPage() {
   const toast = useToast();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const { user } = useAuth();
 
-  const [mainTab, setMainTab] = useState<BankPageTab>('mine');
-  const [communityTab, setCommunityTab] = useState<CommunitySubTab>('banks');
+  const [mainTab, setMainTab] = useState<BankPageTab>(() =>
+    searchParams.get('tab') === 'community' ? 'community' : 'mine'
+  );
+  const [communityTab, setCommunityTab] = useState<CommunitySubTab>(() =>
+    searchParams.get('sub') === 'matrices' ? 'matrices' : 'banks'
+  );
+
+  useEffect(() => {
+    const t = searchParams.get('tab');
+    const sub = searchParams.get('sub');
+    if (t === 'community' || t === 'mine') setMainTab(t);
+    if (sub === 'matrices' || sub === 'banks') setCommunityTab(sub);
+  }, [searchParams]);
 
   // My workspace state
   const [banks, setBanks] = useState<QuestionBank[]>([]);

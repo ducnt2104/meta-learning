@@ -1,5 +1,5 @@
 use super::common::{
-    get_f64, get_str, get_usize, round4, round6, solve_linear_real, Xorshift64,
+    get_f64, get_str, get_usize, round4, round6, sanitize_f32, solve_linear_real, Xorshift64,
 };
 use serde_json::{json, Value};
 use std::f64::consts::{E, PI};
@@ -391,10 +391,10 @@ pub fn compute_fn_2d_3d(p: &Value) -> Result<Value, String> {
         "3d" => {
             let expr_str = get_str(p, "expr", "sin(sqrt(x^2 + y^2)) * a");
             let ast = parse_expr(expr_str)?;
-            let x_min = get_f64(p, "x_min", -5.0, -1e4, 1e4);
-            let x_max = get_f64(p, "x_max", 5.0, x_min + 1e-4, 1e4);
-            let y_min = get_f64(p, "y_min", -5.0, -1e4, 1e4);
-            let y_max = get_f64(p, "y_max", 5.0, y_min + 1e-4, 1e4);
+            let x_min = get_f64(p, "x_min", -5.0, -1e4, 9999.0);
+            let x_max = get_f64(p, "x_max", 5.0, x_min + 1e-2, 1e4);
+            let y_min = get_f64(p, "y_min", -5.0, -1e4, 9999.0);
+            let y_max = get_f64(p, "y_max", 5.0, y_min + 1e-2, 1e4);
             let gx = get_usize(p, "grid_x", 24, 4, 96);
             let gy = get_usize(p, "grid_y", 24, 4, 96);
 
@@ -459,8 +459,8 @@ pub fn compute_fn_2d_3d(p: &Value) -> Result<Value, String> {
             let expr_y = get_str(p, "expr_y", "b * sin(c * t)");
             let ast_x = parse_expr(expr_x)?;
             let ast_y = parse_expr(expr_y)?;
-            let t_min = get_f64(p, "t_min", 0.0, -1e4, 1e4);
-            let t_max = get_f64(p, "t_max", 2.0 * PI, t_min + 1e-4, 1e4);
+            let t_min = get_f64(p, "t_min", 0.0, -1e4, 9999.0);
+            let t_max = get_f64(p, "t_max", 2.0 * PI, t_min + 1e-2, 1e4);
             let samples = get_usize(p, "samples", 240, 8, 1024);
 
             let mut points = Vec::with_capacity(samples);
@@ -484,8 +484,8 @@ pub fn compute_fn_2d_3d(p: &Value) -> Result<Value, String> {
         _ => {
             let expr_str = get_str(p, "expr", "a*x^3 + b*x^2 + c*x + d");
             let ast = parse_expr(expr_str)?;
-            let x_min = get_f64(p, "x_min", -6.0, -1e4, 1e4);
-            let x_max = get_f64(p, "x_max", 6.0, x_min + 1e-4, 1e4);
+            let x_min = get_f64(p, "x_min", -6.0, -1e4, 9999.0);
+            let x_max = get_f64(p, "x_max", 6.0, x_min + 1e-2, 1e4);
             let samples = get_usize(p, "samples", 240, 10, 1024);
 
             let eval_at = |x: f64| {
@@ -582,10 +582,10 @@ pub fn eval_f32_fn_2d_3d(p: &Value) -> Vec<f32> {
             let Ok(ast) = parse_expr(get_str(p, "expr", "sin(sqrt(x^2 + y^2)) * a")) else {
                 return Vec::new();
             };
-            let x_min = get_f64(p, "x_min", -5.0, -1e4, 1e4);
-            let x_max = get_f64(p, "x_max", 5.0, x_min + 1e-4, 1e4);
-            let y_min = get_f64(p, "y_min", -5.0, -1e4, 1e4);
-            let y_max = get_f64(p, "y_max", 5.0, y_min + 1e-4, 1e4);
+            let x_min = get_f64(p, "x_min", -5.0, -1e4, 9999.0);
+            let x_max = get_f64(p, "x_max", 5.0, x_min + 1e-2, 1e4);
+            let y_min = get_f64(p, "y_min", -5.0, -1e4, 9999.0);
+            let y_max = get_f64(p, "y_max", 5.0, y_min + 1e-2, 1e4);
             let gx = get_usize(p, "grid_x", 32, 4, 96);
             let gy = get_usize(p, "grid_y", 32, 4, 96);
             let dx = (x_max - x_min) / (gx - 1) as f64;
@@ -635,16 +635,16 @@ pub fn eval_f32_fn_2d_3d(p: &Value) -> Vec<f32> {
             let Ok(ast_y) = parse_expr(get_str(p, "expr_y", "b * sin(c * t)")) else {
                 return Vec::new();
             };
-            let t_min = get_f64(p, "t_min", 0.0, -1e4, 1e4);
-            let t_max = get_f64(p, "t_max", 2.0 * PI, t_min + 1e-4, 1e4);
+            let t_min = get_f64(p, "t_min", 0.0, -1e4, 9999.0);
+            let t_max = get_f64(p, "t_max", 2.0 * PI, t_min + 1e-2, 1e4);
             let samples = get_usize(p, "samples", 240, 8, 1024);
             let mut out = Vec::with_capacity(samples * 2);
             for i in 0..samples {
                 let t = t_min + (t_max - t_min) * (i as f64 / (samples - 1) as f64);
                 let mut env = base_env;
                 env.t = t;
-                out.push(eval_expr(&ast_x, &env) as f32);
-                out.push(eval_expr(&ast_y, &env) as f32);
+                out.push(sanitize_f32(eval_expr(&ast_x, &env)));
+                out.push(sanitize_f32(eval_expr(&ast_y, &env)));
             }
             out
         }
@@ -652,8 +652,8 @@ pub fn eval_f32_fn_2d_3d(p: &Value) -> Vec<f32> {
             let Ok(ast) = parse_expr(get_str(p, "expr", "a*x^3 + b*x^2 + c*x + d")) else {
                 return Vec::new();
             };
-            let x_min = get_f64(p, "x_min", -6.0, -1e4, 1e4);
-            let x_max = get_f64(p, "x_max", 6.0, x_min + 1e-4, 1e4);
+            let x_min = get_f64(p, "x_min", -6.0, -1e4, 9999.0);
+            let x_max = get_f64(p, "x_max", 6.0, x_min + 1e-2, 1e4);
             let samples = get_usize(p, "samples", 240, 10, 1024);
             let mut out = Vec::with_capacity(samples * 2);
             for i in 0..samples {
@@ -1169,7 +1169,12 @@ pub fn eval_f32_calculus(p: &Value) -> Vec<f32> {
         let y = f(x);
         let yp = (f(x + h) - f(x - h)) / (2.0 * h);
         let ty = fx0 + df1 * (x - x0);
-        out.extend_from_slice(&[x as f32, y as f32, yp as f32, ty as f32]);
+        out.extend_from_slice(&[
+            sanitize_f32(x),
+            sanitize_f32(y),
+            sanitize_f32(yp),
+            sanitize_f32(ty),
+        ]);
     }
     out
 }
@@ -1430,9 +1435,21 @@ pub fn compute_linalg(p: &Value) -> Result<Value, String> {
                     .and_then(Value::as_array)
                     .map(|arr| {
                         [
-                            arr.first().and_then(Value::as_f64).unwrap_or(def[0]),
-                            arr.get(1).and_then(Value::as_f64).unwrap_or(def[1]),
-                            arr.get(2).and_then(Value::as_f64).unwrap_or(def[2]),
+                            arr.first()
+                                .and_then(Value::as_f64)
+                                .filter(|x| x.is_finite())
+                                .unwrap_or(def[0])
+                                .clamp(-1e6, 1e6),
+                            arr.get(1)
+                                .and_then(Value::as_f64)
+                                .filter(|x| x.is_finite())
+                                .unwrap_or(def[1])
+                                .clamp(-1e6, 1e6),
+                            arr.get(2)
+                                .and_then(Value::as_f64)
+                                .filter(|x| x.is_finite())
+                                .unwrap_or(def[2])
+                                .clamp(-1e6, 1e6),
                         ]
                     })
                     .unwrap_or(def)
@@ -1484,14 +1501,27 @@ pub fn compute_linalg(p: &Value) -> Result<Value, String> {
                     .as_array()
                     .ok_or("Hàng ma trận không hợp lệ.")?
                     .iter()
-                    .map(|v| v.as_f64().unwrap_or(0.0))
+                    .map(|v| {
+                        v.as_f64()
+                            .filter(|x| x.is_finite())
+                            .unwrap_or(0.0)
+                            .clamp(-1e6, 1e6)
+                    })
                     .collect();
                 if r.len() != n {
                     return Err("Ma trận phải là ma trận vuông NxN.".to_string());
                 }
                 a.push(r);
             }
-            let mut b: Vec<f64> = b_raw.iter().map(|v| v.as_f64().unwrap_or(0.0)).collect();
+            let mut b: Vec<f64> = b_raw
+                .iter()
+                .map(|v| {
+                    v.as_f64()
+                        .filter(|x| x.is_finite())
+                        .unwrap_or(0.0)
+                        .clamp(-1e6, 1e6)
+                })
+                .collect();
             let orig_a = a.clone();
             let orig_b = b.clone();
             if let Some(sol) = solve_linear_real(&mut a, &mut b) {
@@ -1522,7 +1552,11 @@ pub fn compute_linalg(p: &Value) -> Result<Value, String> {
                 .map(|arr| {
                     let mut out = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
                     for (i, v) in arr.iter().take(9).enumerate() {
-                        out[i] = v.as_f64().unwrap_or(out[i]);
+                        out[i] = v
+                            .as_f64()
+                            .filter(|x| x.is_finite())
+                            .unwrap_or(out[i])
+                            .clamp(-1e6, 1e6);
                     }
                     out
                 })

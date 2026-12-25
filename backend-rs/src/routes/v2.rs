@@ -4,8 +4,8 @@ use crate::access::{
     ReviewAccessLevel,
 };
 use crate::auth::{
-    generate_share_code_8_12, generate_short_code, normalize_custom_code, AuthUser,
-    OptionalAuthUser,
+    extract_guest_header, generate_share_code_8_12, generate_short_code, normalize_custom_code,
+    AuthUser, OptionalAuthUser,
 };
 use crate::docx_parser::{
     compute_missing_fields, convert_doc_to_docx_if_available, inspect_zip_kind, is_legacy_doc,
@@ -16,6 +16,7 @@ use crate::docx_parser::{
 use crate::error::{AppError, AppResult};
 use crate::extract::{extract_document, MAX_UPLOAD_BYTES};
 use crate::gemini::{strip_json_fences, wrap_untrusted_input};
+use crate::http_cache::{json_response_with_etag, CachePolicy};
 use crate::leaderboard::{build_azota_leaderboard_v2, AzotaLeaderboardResponse};
 use crate::matrix::{generate_static_sub_exams, sample_questions_by_matrix};
 use crate::media::{load_media, save_media};
@@ -26,6 +27,7 @@ use crate::models::{
     QuestionType, ReviewPolicy, Role, RubricCriterion, ScoringRule, SharedMistakeDeck,
     SharedMistakeQuestion, SubExam, Submission, TrueFalseSubItem, Visibility,
 };
+use crate::pagination::compute_total_pages;
 use crate::routes::exams::{
     bank_item_to_question, exam_to_public_meta, find_owned_exam, load_exam_by_code_cached,
     sanitize_questions, serialize_rich_submission_detail, snapshot_q_to_started, start_exam_inner,
@@ -100,6 +102,9 @@ pub async fn get_exam_take(
         })
         .await?
         .ok_or_else(|| AppError::not_found("Không tìm thấy đề thi."))?;
+    if exam.deleted_at.is_some() {
+        return Err(AppError::gone("EXAM_DELETED", "Đề thi này đã bị xóa."));
+    }
     if exam.visibility == Visibility::Private {
         let allowed = opt_auth
             .0
@@ -139,6 +144,9 @@ pub async fn start_exam_by_id(
         })
         .await?
         .ok_or_else(|| AppError::not_found("Không tìm thấy đề thi."))?;
+    if exam.deleted_at.is_some() {
+        return Err(AppError::gone("EXAM_DELETED", "Đề thi này đã bị xóa."));
+    }
     start_exam_inner(&state, &db, exam, opt_auth, headers, req).await
 }
 
@@ -429,6 +437,7 @@ pub async fn check_practice_question(
 pub async fn get_submission_review(
     State(state): State<AppState>,
     opt_auth: OptionalAuthUser,
+    headers: axum::http::HeaderMap,
     Path(submission_id): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
     let db = state.db.get().await?;
@@ -465,11 +474,128 @@ pub async fn get_submission_review(
         })
         .unwrap_or(false);
 
+    // Strict RBAC: Submission student owner OR Exam owner OR Admin ONLY
+    // (For legacy guest submissions with `student_id == None`, allow matching `x-guest-session-id` or Exam owner/Admin).
+    if !is_owner_or_admin {
+        if let Some(ref sub_sid) = sub.student_id {
+            let caller = opt_auth.0.as_ref().ok_or_else(|| {
+                AppError::unauthorized("Vui lòng đăng nhập để xem lại bài làm này.")
+            })?;
+            if &caller.id != sub_sid {
+                return Err(AppError::forbidden(
+                    "FORBIDDEN",
+                    "Bạn chỉ có quyền xem lại bài làm của chính mình.",
+                ));
+            }
+        } else {
+            let caller_guest = extract_guest_header(&headers);
+            let guest_matches = sub
+                .guest_session_id
+                .as_deref()
+                .zip(caller_guest.as_deref())
+                .is_some_and(|(a, b)| !a.is_empty() && a == b);
+            if !guest_matches {
+                return Err(AppError::forbidden(
+                    "FORBIDDEN",
+                    "Bạn không có quyền xem lại bài nộp này.",
+                ));
+            }
+        }
+    }
+
+    // Batch-check which questions in this submission are already in the viewer's Mistake Notebook (1 query!)
+    let mut in_mistake_qids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Some(ref viewer) = opt_auth.0 {
+        let qids: Vec<String> = sub
+            .question_results
+            .iter()
+            .map(|r| r.question_id.clone())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !qids.is_empty() {
+            if let Ok(cur) = db
+                .collection::<Document>("mistake_notebook")
+                .find(doc! {
+                    "user_id": &viewer.id,
+                    "question_id": { "$in": &qids },
+                })
+                .projection(doc! { "question_id": 1, "_id": 0 })
+                .await
+            {
+                if let Ok(docs) = cur.try_collect::<Vec<Document>>().await {
+                    for d in docs {
+                        if let Ok(qid) = d.get_str("question_id") {
+                            in_mistake_qids.insert(qid.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Build lookup maps to hydrate legacy details that may lack embedded content/options/explanation
+    let exam_q_map: HashMap<&str, &Question> = exam_opt
+        .as_ref()
+        .map(|e| e.questions.iter().map(|q| (q.id.as_str(), q)).collect())
+        .unwrap_or_default();
+    let snap_q_map: HashMap<&str, &crate::models::QuestionSnapshot> = snap_opt
+        .as_ref()
+        .map(|s| s.questions.iter().map(|q| (q.id.as_str(), q)).collect())
+        .unwrap_or_default();
+
     let rich_details: Vec<serde_json::Value> = sub
         .question_results
         .iter()
-        .map(serialize_rich_submission_detail)
+        .enumerate()
+        .map(|(idx, d)| {
+            let mut hydrated = d.clone();
+            if hydrated.content.trim().is_empty() {
+                if let Some(sq) = snap_q_map.get(d.question_id.as_str()) {
+                    hydrated.content = sq.content.clone();
+                    if hydrated.options.is_empty() {
+                        hydrated.options = sq.options.clone();
+                    }
+                    if hydrated.explanation.trim().is_empty() {
+                        hydrated.explanation = sq.explanation.clone();
+                    }
+                } else if let Some(eq) = exam_q_map.get(d.question_id.as_str()) {
+                    hydrated.content = eq.content.clone();
+                    if hydrated.options.is_empty() {
+                        hydrated.options = eq.options.clone();
+                    }
+                    if hydrated.explanation.trim().is_empty() {
+                        hydrated.explanation = eq.explanation.clone();
+                    }
+                }
+            }
+            let (user_ans_str, correct_ans_str) =
+                crate::routes::exam_studio::format_detail_answer_pair(&hydrated);
+            let mut obj = serialize_rich_submission_detail(&hydrated);
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("question_index".to_string(), json!(idx));
+                map.insert("user_answer".to_string(), json!(user_ans_str));
+                map.insert("correct_answer".to_string(), json!(correct_ans_str));
+                map.insert(
+                    "in_mistake_notebook".to_string(),
+                    json!(in_mistake_qids.contains(&hydrated.question_id)),
+                );
+            }
+            obj
+        })
         .collect();
+
+    let exam_code = if !sub.share_code.trim().is_empty() {
+        sub.share_code.clone()
+    } else {
+        exam_opt
+            .as_ref()
+            .map(|e| e.share_code.clone())
+            .unwrap_or_default()
+    };
+    let max_score = sub
+        .total_score_snapshot
+        .or_else(|| sub.max_score_centi.map(centi_to_points))
+        .unwrap_or(10.0);
 
     if is_owner_or_admin {
         let mut sub_val = serde_json::to_value(&sub).unwrap_or_else(|_| json!({}));
@@ -479,6 +605,17 @@ pub async fn get_submission_review(
         }
         return Ok(Json(json!({
             "review_access": "FULL",
+            "answers_hidden": false,
+            "submission_id": sub.id,
+            "exam_id": sub.exam_id,
+            "exam_title": sub.exam_title,
+            "exam_code": exam_code,
+            "score": sub.score,
+            "max_score": max_score,
+            "correct_count": sub.correct_count,
+            "total_questions": sub.total_questions,
+            "submitted_at": sub.submitted_at,
+            "question_results": rich_details,
             "details": rich_details,
             "submission": sub_val,
         })));
@@ -508,6 +645,17 @@ pub async fn get_submission_review(
             Ok(Json(json!({
                 "review_access": "FULL",
                 "review_policy": policy,
+                "answers_hidden": false,
+                "submission_id": sub.id,
+                "exam_id": sub.exam_id,
+                "exam_title": sub.exam_title,
+                "exam_code": exam_code,
+                "score": sub.score,
+                "max_score": max_score,
+                "correct_count": sub.correct_count,
+                "total_questions": sub.total_questions,
+                "submitted_at": sub.submitted_at,
+                "question_results": rich_details,
                 "details": rich_details,
                 "submission": sub_val,
             })))
@@ -516,6 +664,17 @@ pub async fn get_submission_review(
             "review_access": "SCORE_ONLY",
             "review_policy": policy,
             "review_available_at": avail_to_iso,
+            "answers_hidden": true,
+            "submission_id": sub.id,
+            "exam_id": sub.exam_id,
+            "exam_title": sub.exam_title,
+            "exam_code": exam_code,
+            "score": sub.score,
+            "max_score": max_score,
+            "correct_count": sub.correct_count,
+            "total_questions": sub.total_questions,
+            "submitted_at": sub.submitted_at,
+            "question_results": [],
             "submission": {
                 "id": sub.id,
                 "exam_id": sub.exam_id,
@@ -1659,8 +1818,9 @@ pub async fn check_bank_slug(
 
 pub async fn list_public_banks(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Query(q): Query<PublicCatalogQuery>,
-) -> AppResult<Json<serde_json::Value>> {
+) -> AppResult<Response> {
     let page = q.page.max(1);
     let limit = q.limit.clamp(1, 50);
     let cache_key = format!(
@@ -1671,7 +1831,12 @@ pub async fn list_public_banks(
     );
     if let Some(cached) = state.cache.public_banks.get(&cache_key).await {
         state.cache.record_hit();
-        return Ok(Json(cached));
+        return Ok(json_response_with_etag(
+            &headers,
+            &cached,
+            CachePolicy::PUBLIC_DISCOVERY,
+            Some("HIT"),
+        ));
     }
     state.cache.record_miss();
 
@@ -1711,10 +1876,37 @@ pub async fn list_public_banks(
         .try_collect::<Vec<_>>()
         .await?;
 
-    let q_col = db.collection::<Document>("question_bank");
+    // Single `$group` aggregation eliminates per-bank N+1 `count_documents` queries
+    let mut qcounts: HashMap<String, u64> = HashMap::with_capacity(banks.len());
+    if !banks.is_empty() {
+        let bank_ids: Vec<String> = banks.iter().map(|b| b.id.clone()).collect();
+        let pipeline = vec![
+            doc! { "$match": { "bank_id": { "$in": &bank_ids } } },
+            doc! { "$group": { "_id": "$bank_id", "count": { "$sum": 1_i64 } } },
+        ];
+        if let Ok(cur) = db
+            .collection::<Document>("question_bank")
+            .aggregate(pipeline)
+            .await
+        {
+            if let Ok(rows) = cur.try_collect::<Vec<Document>>().await {
+                for row in rows {
+                    if let Ok(bid) = row.get_str("_id") {
+                        let cnt = row
+                            .get_i64("count")
+                            .map(|c| c.max(0) as u64)
+                            .or_else(|_| row.get_i32("count").map(|c| c.max(0) as u64))
+                            .unwrap_or(0);
+                        qcounts.insert(bid.to_string(), cnt);
+                    }
+                }
+            }
+        }
+    }
+
     let mut items = Vec::with_capacity(banks.len());
     for b in banks {
-        let qcount = q_col.count_documents(doc! { "bank_id": &b.id }).await.unwrap_or(0);
+        let qcount = qcounts.get(&b.id).copied().unwrap_or(0);
         let mut val = serde_json::to_value(&b).unwrap_or_else(|_| json!({}));
         if let Some(m) = val.as_object_mut() {
             m.insert("question_count".to_string(), json!(qcount));
@@ -1722,14 +1914,25 @@ pub async fn list_public_banks(
         items.push(val);
     }
 
+    let total_pages = compute_total_pages(total, limit);
+    let has_more = page < total_pages;
     let payload = json!({
         "items": items,
         "total": total,
         "page": page,
         "limit": limit,
+        "totalPages": total_pages,
+        "total_pages": total_pages,
+        "hasMore": has_more,
+        "has_more": has_more,
     });
     state.cache.public_banks.insert(cache_key, payload.clone()).await;
-    Ok(Json(payload))
+    Ok(json_response_with_etag(
+        &headers,
+        &payload,
+        CachePolicy::PUBLIC_DISCOVERY,
+        Some("MISS"),
+    ))
 }
 
 async fn find_bank_by_slug_or_id(db: &mongodb::Database, slug: &str) -> AppResult<QuestionBank> {
@@ -2217,8 +2420,9 @@ async fn find_matrix_by_slug_or_id(db: &mongodb::Database, slug: &str) -> AppRes
 
 pub async fn list_public_matrices(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Query(q): Query<PublicCatalogQuery>,
-) -> AppResult<Json<serde_json::Value>> {
+) -> AppResult<Response> {
     let page = q.page.max(1);
     let limit = q.limit.clamp(1, 50);
     let cache_key = format!(
@@ -2229,7 +2433,12 @@ pub async fn list_public_matrices(
     );
     if let Some(cached) = state.cache.public_matrices.get(&cache_key).await {
         state.cache.record_hit();
-        return Ok(Json(cached));
+        return Ok(json_response_with_etag(
+            &headers,
+            &cached,
+            CachePolicy::PUBLIC_DISCOVERY,
+            Some("HIT"),
+        ));
     }
     state.cache.record_miss();
 
@@ -2266,14 +2475,25 @@ pub async fn list_public_matrices(
         .try_collect::<Vec<_>>()
         .await?;
 
+    let total_pages = compute_total_pages(total, limit);
+    let has_more = page < total_pages;
     let payload = json!({
         "items": items,
         "total": total,
         "page": page,
         "limit": limit,
+        "totalPages": total_pages,
+        "total_pages": total_pages,
+        "hasMore": has_more,
+        "has_more": has_more,
     });
     state.cache.public_matrices.insert(cache_key, payload.clone()).await;
-    Ok(Json(payload))
+    Ok(json_response_with_etag(
+        &headers,
+        &payload,
+        CachePolicy::PUBLIC_DISCOVERY,
+        Some("MISS"),
+    ))
 }
 
 pub async fn get_public_matrix_by_slug(
@@ -2490,6 +2710,15 @@ pub async fn create_exam_from_public_matrix(
         creator_id: auth.user.id.clone(),
         creator_name: auth.user.full_name.clone(),
         class_id: None,
+        class_ids: Vec::new(),
+        chapter: String::new(),
+        difficulty: String::new(),
+        rating_sum: 0,
+        rating_count: 0,
+        rating_avg: 0.0,
+        bookmark_count: 0,
+        deleted_at: None,
+        deleted_by: None,
         share_code,
         share_code_normalized,
         custom_slug,
@@ -2724,6 +2953,8 @@ pub async fn list_mistakes(
         }
     }
 
+    let total_pages = compute_total_pages(total, limit);
+    let has_more = page < total_pages;
     Ok(Json(json!({
         "items": items,
         "total": total,
@@ -2731,6 +2962,10 @@ pub async fn list_mistakes(
         "mastered_count": mastered_count,
         "page": page,
         "limit": limit,
+        "totalPages": total_pages,
+        "total_pages": total_pages,
+        "hasMore": has_more,
+        "has_more": has_more,
     })))
 }
 
@@ -2874,6 +3109,41 @@ pub async fn review_mistake_sm2(
         .find_one(doc! { "id": id.trim() })
         .await?
         .ok_or_else(|| AppError::not_found("Missing"))?;
+
+    // Keep matching `sm2_reviews` card synchronized with Mistake Notebook SM-2 state
+    let concept_key = format!("mistake:{}", updated.id);
+    let topic_label = if !updated.subject.trim().is_empty() {
+        updated.subject.clone()
+    } else if !updated.topic_tag.trim().is_empty() {
+        updated.topic_tag.clone()
+    } else {
+        "Sổ tay câu sai".to_string()
+    };
+    let _ = db
+        .collection::<crate::models::Sm2ReviewItem>("sm2_reviews")
+        .update_one(
+            doc! { "user_id": &auth.user.id, "concept": &concept_key },
+            doc! {
+                "$set": {
+                    "topic": topic_label,
+                    "ease_factor": next_ease,
+                    "interval_days": next_interval as i64,
+                    "repetitions": next_reps as i64,
+                    "next_review_at_ms": next_review_at_ms,
+                    "last_quality": req.quality as i64,
+                    "updated_at": &updated.updated_at,
+                },
+                "$setOnInsert": {
+                    "id": Uuid::new_v4().to_string(),
+                    "user_id": &auth.user.id,
+                    "concept": &concept_key,
+                    "source_path_id": mongodb::bson::Bson::Null,
+                }
+            },
+        )
+        .upsert(true)
+        .await;
+
     let _ = crate::routes::quests::record_quest_action(
         &db,
         &state.realtime,
@@ -2994,6 +3264,15 @@ pub async fn create_mistake_review_exam(
         creator_id: auth.user.id.clone(),
         creator_name: auth.user.full_name.clone(),
         class_id: None,
+        class_ids: Vec::new(),
+        chapter: String::new(),
+        difficulty: String::new(),
+        rating_sum: 0,
+        rating_count: 0,
+        rating_avg: 0.0,
+        bookmark_count: 0,
+        deleted_at: None,
+        deleted_by: None,
         share_code,
         share_code_normalized,
         custom_slug: None,
@@ -3472,8 +3751,9 @@ pub struct PublicMistakeDeckQuery {
 
 pub async fn list_public_mistake_decks(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Query(q): Query<PublicMistakeDeckQuery>,
-) -> AppResult<Json<serde_json::Value>> {
+) -> AppResult<Response> {
     let db = state.db.get().await?;
     let mut filter = doc! {};
     if let Some(sub) = q.subject.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -3524,12 +3804,24 @@ pub async fn list_public_mistake_decks(
         })
         .collect();
 
-    Ok(Json(json!({
+    let total_pages = compute_total_pages(total, limit);
+    let has_more = page < total_pages;
+    let payload = json!({
         "items": items,
         "total": total,
         "page": page,
         "limit": limit,
-    })))
+        "totalPages": total_pages,
+        "total_pages": total_pages,
+        "hasMore": has_more,
+        "has_more": has_more,
+    });
+    Ok(json_response_with_etag(
+        &headers,
+        &payload,
+        CachePolicy::PUBLIC_DISCOVERY,
+        None,
+    ))
 }
 
 pub async fn get_public_mistake_deck_by_slug(

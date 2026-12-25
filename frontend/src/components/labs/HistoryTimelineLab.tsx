@@ -1,7 +1,49 @@
-import { useMemo, useState } from 'react';
-import { Calendar, ChevronLeft, ChevronRight, MapPin, Plus, Sparkles, Trash2 } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { Calendar, ChevronLeft, ChevronRight, MapPin, Pause, Play, Plus, RotateCcw, Sparkles, Trash2 } from 'lucide-react';
 import { InteractiveMindmap } from '@/components/InteractiveMindmap';
+import { useTheme } from '@/contexts/ThemeContext';
 import type { MindmapNode } from '@/types';
+import { safeDiv } from './labMath';
+import { LabQuickQuizCard, type QuickQuizQuestion } from './LabQuickQuizCard';
+
+const HISTORY_QUIZ: QuickQuizQuestion[] = [
+  {
+    id: 'hist-legacy-q1',
+    question: 'Chiến thắng Điện Biên Phủ (07/05/1954) đã tạo điều kiện quyết định cho sự kiện ngoại giao quan trọng nào sau đây?',
+    options: [
+      'Ký kết Hiệp định Sơ bộ 1946',
+      'Ký kết Hiệp định Giơnevơ 1954 về chấm dứt chiến tranh ở Đông Dương',
+      'Ký kết Hiệp định Pari 1973',
+      'Thành lập Mặt trận Việt Minh 1941',
+    ],
+    answerIndex: 1,
+    explanation: 'Chiến thắng Điện Biên Phủ đập tan kế hoạch Nava, buộc thực dân Pháp ký Hiệp định Giơnevơ (7/1954) công nhận độc lập, chủ quyền ba nước Đông Dương.',
+  },
+  {
+    id: 'hist-legacy-q2',
+    question: 'Trong lịch sử khoa học thế giới, công trình Principia (1687) của Isaac Newton đặt nền tảng cho lĩnh vực nào?',
+    options: [
+      'Cơ học cổ điển và định luật vạn vật hấp dẫn',
+      'Bảng tuần hoàn các nguyên tố hóa học',
+      'Cấu trúc xoắn kép ADN',
+      'Hệ thống World Wide Web',
+    ],
+    answerIndex: 0,
+    explanation: 'Principia (1687) trình bày ba định luật chuyển động Newton và định luật vạn vật hấp dẫn — nền móng vật lí cổ điển.',
+  },
+  {
+    id: 'hist-legacy-q3',
+    question: 'Sự kiện ngày 30/04/1975 đánh dấu mốc lịch sử trọng đại nào của dân tộc Việt Nam?',
+    options: [
+      'Khai sinh nước Việt Nam Dân chủ Cộng hòa',
+      'Chiến dịch Hồ Chí Minh toàn thắng, giải phóng hoàn toàn miền Nam, thống nhất đất nước',
+      'Bắt đầu công cuộc Đổi mới toàn diện',
+      'Gia nhập Hiệp hội các quốc gia Đông Nam Á (ASEAN)',
+    ],
+    answerIndex: 1,
+    explanation: 'Đại thắng Mùa Xuân 30/04/1975 kết thúc thắng lợi 21 năm kháng chiến chống Mỹ, thu non sông về một mối.',
+  },
+];
 
 interface TimelineMilestone {
   id: string;
@@ -125,11 +167,13 @@ const PRESET_DECKS: TimelineDeck[] = [
 ];
 
 export default function HistoryTimelineLab() {
+  const { effectiveReducedMotion } = useTheme();
   const [deckId, setDeckId] = useState<string>('vn_modern');
   const [customItems, setCustomItems] = useState<TimelineMilestone[]>([]);
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [viewMode, setViewMode] = useState<'timeline' | 'mindmap'>('timeline');
   const [showAdd, setShowAdd] = useState(false);
+  const [playing, setPlaying] = useState(false);
   const [draft, setDraft] = useState({ year: '', title: '', era: '', location: '', summary: '', significance: '' });
 
   const items = useMemo(() => {
@@ -140,6 +184,35 @@ export default function HistoryTimelineLab() {
 
   const safeIdx = items.length > 0 ? Math.min(selectedIdx, items.length - 1) : 0;
   const active = items[safeIdx] || null;
+  const timelinePct = items.length <= 1 ? 100 : Math.round(safeDiv(safeIdx, items.length - 1, 0) * 100);
+
+  useEffect(() => {
+    if (effectiveReducedMotion && playing) {
+      setPlaying(false);
+    }
+  }, [effectiveReducedMotion, playing]);
+
+  useEffect(() => {
+    if (!playing || effectiveReducedMotion || items.length <= 1) return;
+    const id = window.setInterval(() => {
+      setSelectedIdx((prev) => {
+        if (prev >= items.length - 1) {
+          setPlaying(false);
+          return prev;
+        }
+        return prev + 1;
+      });
+    }, 1800);
+    return () => window.clearInterval(id);
+  }, [playing, effectiveReducedMotion, items.length]);
+
+  const handleReset = () => {
+    setPlaying(false);
+    setDeckId('vn_modern');
+    setSelectedIdx(0);
+    setViewMode('timeline');
+    setShowAdd(false);
+  };
 
   const mindmapTree: MindmapNode = useMemo(() => {
     const label =
@@ -229,7 +302,7 @@ export default function HistoryTimelineLab() {
           </button>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
           <div className="flex rounded-lg bg-surface-muted p-0.5 text-xs">
             <button
               type="button"
@@ -246,6 +319,28 @@ export default function HistoryTimelineLab() {
               Bản đồ kiến thức
             </button>
           </div>
+          {viewMode === 'timeline' && items.length > 1 && (
+            <button
+              type="button"
+              disabled={effectiveReducedMotion}
+              onClick={() => {
+                if (safeIdx >= items.length - 1) setSelectedIdx(0);
+                setPlaying((p) => !p);
+              }}
+              className="btn-secondary min-h-[32px] px-2.5 py-1 text-xs disabled:opacity-45"
+            >
+              {playing && !effectiveReducedMotion ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+              {playing && !effectiveReducedMotion ? 'Dừng' : 'Tự chạy'}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleReset}
+            className="btn-secondary min-h-[32px] px-2.5 py-1 text-xs"
+            title="Đặt lại dòng thời gian"
+          >
+            <RotateCcw className="h-3.5 w-3.5" /> Đặt lại
+          </button>
           <button type="button" onClick={() => setShowAdd((v) => !v)} className="btn-accent min-h-[32px] px-2.5 py-1 text-xs">
             <Plus className="h-3.5 w-3.5" /> Thêm mốc sự kiện
           </button>
@@ -387,6 +482,24 @@ export default function HistoryTimelineLab() {
           )}
         </div>
       )}
+
+      {/* Historical Metrics Readout */}
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-surface px-4 py-2.5 text-xs">
+        <span className="font-medium text-ink-secondary">
+          Mốc hiện tại: <strong className="font-mono text-ink">{items.length > 0 ? `${safeIdx + 1}/${items.length}` : '0/0'}</strong>
+          {active ? ` · ${active.year}` : ''}
+        </span>
+        <span className="font-mono text-ink-muted">
+          Tiến độ trục lịch sử: <strong className="text-accent-600">{timelinePct}%</strong>
+        </span>
+      </div>
+
+      <LabQuickQuizCard
+        labId="legacy-history-timeline"
+        subject="lich_su"
+        title="Kiểm tra nhanh Dòng thời gian Lịch sử (+30 MLC · +40 EXP)"
+        questions={HISTORY_QUIZ}
+      />
     </div>
   );
 }

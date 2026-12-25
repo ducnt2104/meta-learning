@@ -214,6 +214,9 @@ async fn ensure_indexes(db: &Database) {
             IndexModel::builder().keys(doc! { "teacher_id": 1 }).build(),
             IndexModel::builder().keys(doc! { "student_ids": 1 }).build(),
             IndexModel::builder().keys(doc! { "co_teacher_ids": 1 }).build(),
+            IndexModel::builder()
+                .keys(doc! { "is_public": 1, "subject": 1, "grade": 1, "created_at": -1 })
+                .build(),
         ],
     )
     .await;
@@ -237,8 +240,22 @@ async fn ensure_indexes(db: &Database) {
                 .build(),
             IndexModel::builder().keys(doc! { "creator_id": 1 }).build(),
             IndexModel::builder().keys(doc! { "class_id": 1 }).build(),
+            IndexModel::builder().keys(doc! { "class_ids": 1 }).build(),
             IndexModel::builder()
                 .keys(doc! { "visibility": 1, "is_published": 1, "created_at": -1 })
+                .build(),
+            IndexModel::builder()
+                .keys(doc! {
+                    "visibility": 1,
+                    "is_published": 1,
+                    "deleted_at": 1,
+                    "subject": 1,
+                    "grade": 1,
+                    "created_at": -1
+                })
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "creator_id": 1, "deleted_at": 1, "created_at": -1 })
                 .build(),
         ],
     )
@@ -255,6 +272,9 @@ async fn ensure_indexes(db: &Database) {
                 .build(),
             IndexModel::builder().keys(doc! { "exam_id": 1 }).build(),
             IndexModel::builder().keys(doc! { "student_id": 1 }).build(),
+            IndexModel::builder()
+                .keys(doc! { "student_id": 1, "submitted_at_ms": -1 })
+                .build(),
             IndexModel::builder()
                 .keys(doc! { "exam_id": 1, "score": -1, "time_spent_seconds": 1 })
                 .build(),
@@ -903,6 +923,12 @@ async fn ensure_indexes(db: &Database) {
                 .keys(doc! { "channel_id": 1, "created_at_ms": -1 })
                 .build(),
             IndexModel::builder()
+                .keys(doc! { "channel_id": 1, "deleted": 1, "created_at_ms": -1 })
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "channel_id": 1, "id": 1 })
+                .build(),
+            IndexModel::builder()
                 .keys(doc! { "sender_id": 1, "created_at_ms": -1 })
                 .build(),
         ],
@@ -951,6 +977,74 @@ async fn ensure_indexes(db: &Database) {
             IndexModel::builder()
                 .keys(doc! { "user_id": 1, "lab_slug": 1 })
                 .options(IndexOptions::builder().unique(true).build())
+                .build(),
+        ],
+    )
+    .await;
+
+    // exam_bookmarks (Phase 4 Public Exam Library bookmarks/favorites)
+    create_indexes_resilient(
+        db,
+        "exam_bookmarks",
+        vec![
+            IndexModel::builder()
+                .keys(doc! { "user_id": 1, "exam_id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "user_id": 1, "created_at_ms": -1 })
+                .build(),
+        ],
+    )
+    .await;
+
+    // exam_ratings (Phase 4 Public Exam Library 1..5 star ratings)
+    create_indexes_resilient(
+        db,
+        "exam_ratings",
+        vec![
+            IndexModel::builder()
+                .keys(doc! { "user_id": 1, "exam_id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder().keys(doc! { "exam_id": 1 }).build(),
+        ],
+    )
+    .await;
+
+    // membership_requests (Phase 3 Two-Way Consent State Machine for classrooms/rooms)
+    create_indexes_resilient(
+        db,
+        "membership_requests",
+        vec![
+            IndexModel::builder()
+                .keys(doc! { "id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "target_id": 1, "user_id": 1, "status": 1 })
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "user_id": 1, "status": 1, "created_at_ms": -1 })
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "expires_at_ms": 1 })
+                .build(),
+        ],
+    )
+    .await;
+
+    // room_audit_logs (Phase 3 Creator/Moderator RBAC audit trail)
+    create_indexes_resilient(
+        db,
+        "room_audit_logs",
+        vec![
+            IndexModel::builder()
+                .keys(doc! { "id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "channel_id": 1, "created_at_ms": -1 })
                 .build(),
         ],
     )

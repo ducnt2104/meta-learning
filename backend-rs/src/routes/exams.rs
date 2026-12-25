@@ -17,6 +17,7 @@ use crate::extract::{
 use crate::gemini::{
     strip_json_fences, wrap_untrusted_input, ModelTier, SYS_PROMPT_EXAM_GEN, SYS_PROMPT_EXPLAIN,
 };
+use crate::http_cache::{json_response_with_etag, CachePolicy};
 use crate::leaderboard::build_azota_leaderboard_v2;
 use crate::matrix::{
     build_attempt_snapshot, draw_fresh_sub_exam_questions, draw_sub_exam_questions,
@@ -31,6 +32,7 @@ use crate::models::{
     ReviewPolicy, Role, ScoringRule, SectionScoreSummary, SubExamConfig, SubExamMode, Submission,
     SubmissionDetail, TrueFalseSubItem, User, Visibility,
 };
+use crate::pagination::{compute_total_pages, PageResponse};
 use crate::scoring::{build_cognitive_and_topic_breakdown, centi_to_points, grade_snapshot};
 use crate::state::AppState;
 use crate::worker::BgJob;
@@ -70,6 +72,14 @@ pub struct ExamListItem {
     pub creator_name: String,
     #[serde(default)]
     pub class_id: Option<String>,
+    #[serde(default)]
+    pub class_ids: Vec<String>,
+    #[serde(default)]
+    pub chapter: String,
+    #[serde(default)]
+    pub difficulty: String,
+    #[serde(default)]
+    pub deleted_at: Option<String>,
     pub share_code: String,
     #[serde(default)]
     pub share_code_normalized: Option<String>,
@@ -153,6 +163,7 @@ pub struct ListExamsQuery {
 #[derive(Deserialize, Default)]
 pub struct MySubmissionsQuery {
     pub summary: Option<bool>,
+    pub page: Option<u64>,
     pub limit: Option<i64>,
 }
 
@@ -182,6 +193,10 @@ pub fn exam_to_list_item(exam: &Exam, submission_count: u64, include_questions: 
         creator_id: exam.creator_id.clone(),
         creator_name: exam.creator_name.clone(),
         class_id: exam.class_id.clone(),
+        class_ids: exam.class_ids.clone(),
+        chapter: exam.chapter.clone(),
+        difficulty: exam.difficulty.clone(),
+        deleted_at: exam.deleted_at.clone(),
         share_code: exam.share_code.clone(),
         share_code_normalized: exam.share_code_normalized.clone(),
         custom_slug: exam.custom_slug.clone(),
@@ -244,6 +259,12 @@ pub struct CreateExamRequest {
     pub grade_level: String,
     #[serde(default)]
     pub class_id: Option<String>,
+    #[serde(default)]
+    pub class_ids: Vec<String>,
+    #[serde(default)]
+    pub chapter: String,
+    #[serde(default)]
+    pub difficulty: String,
     /// Optional unlimited-length custom code / URI slug
     #[serde(default)]
     pub custom_slug: Option<String>,
@@ -313,6 +334,9 @@ pub struct UpdateExamRequest {
     pub education_level: Option<String>,
     pub grade_level: Option<String>,
     pub class_id: Option<String>,
+    pub class_ids: Option<Vec<String>>,
+    pub chapter: Option<String>,
+    pub difficulty: Option<String>,
     pub custom_slug: Option<String>,
     pub share_code: Option<String>,
     pub allow_clone: Option<bool>,
@@ -580,9 +604,9 @@ pub async fn list_exams(
     // Projected aggregation omits `questions[]` by default and batches submission counts in 1 query!
     let db = state.db.get().await?;
     let mut base_filter = if auth.user.role == Role::Admin {
-        doc! {}
+        doc! { "deleted_at": null }
     } else {
-        doc! { "creator_id": &auth.user.id }
+        doc! { "creator_id": &auth.user.id, "deleted_at": null }
     };
 
     if let Some(search) = q.search.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -702,13 +726,18 @@ pub async fn list_exams(
         None
     };
 
+    let total_pages = compute_total_pages(total, limit);
     let mut resp = if paginated {
         Json(json!({
             "items": items,
             "exams": items,
             "next_cursor": next_cursor,
+            "hasMore": has_more,
             "has_more": has_more,
+            "limit": limit,
             "total": total,
+            "totalPages": total_pages,
+            "total_pages": total_pages,
         }))
         .into_response()
     } else {
@@ -814,6 +843,29 @@ pub async fn create_exam(
         grade_trimmed.clone()
     };
 
+    let mut normalized_class_ids: Vec<String> = Vec::new();
+    for raw in req.class_ids {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !normalized_class_ids.iter().any(|x| x == trimmed) {
+            normalized_class_ids.push(trimmed.to_string());
+        }
+    }
+    let legacy_class_id = req.class_id.filter(|s| !s.trim().is_empty()).map(|s| s.trim().to_string());
+    if let Some(ref cid) = legacy_class_id {
+        if !normalized_class_ids.contains(cid) {
+            normalized_class_ids.insert(0, cid.clone());
+        }
+    }
+    if !normalized_class_ids.is_empty() {
+        crate::routes::exam_studio::validate_managed_class_ids(
+            &db,
+            &auth.user,
+            &normalized_class_ids,
+        )
+        .await?;
+    }
+    let primary_class_id = legacy_class_id.or_else(|| normalized_class_ids.first().cloned());
+
     let exam = Exam {
         id: Uuid::new_v4().to_string(),
         title,
@@ -824,7 +876,16 @@ pub async fn create_exam(
         grade_level: grade_level_trimmed,
         creator_id: auth.user.id.clone(),
         creator_name: auth.user.full_name.clone(),
-        class_id: req.class_id.filter(|s| !s.trim().is_empty()),
+        class_id: primary_class_id,
+        class_ids: normalized_class_ids,
+        chapter: req.chapter.trim().to_string(),
+        difficulty: req.difficulty.trim().to_ascii_lowercase(),
+        rating_sum: 0,
+        rating_count: 0,
+        rating_avg: 0.0,
+        bookmark_count: 0,
+        deleted_at: None,
+        deleted_by: None,
         share_code,
         share_code_normalized,
         custom_slug,
@@ -868,6 +929,7 @@ pub async fn create_exam(
             AppError::from(e)
         }
     })?;
+    state.cache.invalidate_public_exams().await;
     Ok(Json(exam))
 }
 
@@ -1068,6 +1130,12 @@ pub async fn get_exam(
 ) -> AppResult<Json<Exam>> {
     let db = state.db.get().await?;
     let exam = find_owned_exam(&db, &id, &auth).await?;
+    if exam.deleted_at.is_some() {
+        return Err(AppError::gone(
+            "EXAM_DELETED",
+            "Đề thi này đang ở trong Thùng rác. Hãy khôi phục trước khi mở chỉnh sửa.",
+        ));
+    }
     Ok(Json(exam))
 }
 
@@ -1079,6 +1147,12 @@ pub async fn update_exam(
 ) -> AppResult<Json<Exam>> {
     let db = state.db.get().await?;
     let existing = find_owned_exam(&db, &id, &auth).await?;
+    if existing.deleted_at.is_some() {
+        return Err(AppError::gone(
+            "EXAM_DELETED",
+            "Không thể chỉnh sửa đề thi đã chuyển vào Thùng rác. Vui lòng khôi phục trước.",
+        ));
+    }
     let col = db.collection::<Exam>("exams");
 
     let mut set_doc = doc! { "updated_at": now_iso() };
@@ -1124,12 +1198,51 @@ pub async fn update_exam(
             set_doc.insert("custom_slug", &norm);
         }
     }
+    let has_explicit_class_ids = req.class_ids.is_some();
     if let Some(v) = req.class_id {
-        if v.trim().is_empty() {
+        let trimmed = v.trim();
+        if trimmed.is_empty() {
             set_doc.insert("class_id", mongodb::bson::Bson::Null);
+            if !has_explicit_class_ids {
+                set_doc.insert("class_ids", Vec::<String>::new());
+            }
         } else {
-            set_doc.insert("class_id", v.trim());
+            let single = vec![trimmed.to_string()];
+            crate::routes::exam_studio::validate_managed_class_ids(&db, &auth.user, &single)
+                .await?;
+            set_doc.insert("class_id", trimmed);
+            if !has_explicit_class_ids {
+                set_doc.insert("class_ids", single);
+            }
         }
+    }
+    if let Some(cids) = req.class_ids {
+        let mut cleaned: Vec<String> = Vec::new();
+        for raw in cids {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !cleaned.iter().any(|x| x == trimmed) {
+                cleaned.push(trimmed.to_string());
+            }
+        }
+        if !cleaned.is_empty() {
+            crate::routes::exam_studio::validate_managed_class_ids(&db, &auth.user, &cleaned)
+                .await?;
+        }
+        set_doc.insert("class_ids", &cleaned);
+        match cleaned.first() {
+            Some(first) => {
+                set_doc.insert("class_id", first);
+            }
+            None => {
+                set_doc.insert("class_id", mongodb::bson::Bson::Null);
+            }
+        }
+    }
+    if let Some(v) = req.chapter {
+        set_doc.insert("chapter", v.trim());
+    }
+    if let Some(v) = req.difficulty {
+        set_doc.insert("difficulty", v.trim().to_ascii_lowercase());
     }
     if let Some(v) = req.duration_minutes {
         set_doc.insert("duration_minutes", v.min(600) as i64); // 0 = Unlimited time!
@@ -1374,18 +1487,112 @@ pub async fn redraw_fixed_sub_exam(
     })))
 }
 
+#[derive(Deserialize, Default)]
+pub struct DeleteExamQuery {
+    #[serde(default)]
+    pub permanent: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExamDeleteAction {
+    SoftDelete,
+    AlreadySoftDeleted,
+    HardDelete,
+}
+
+/// Pure soft-delete vs permanent-delete state guard:
+/// - Default (`permanent == false`): transitions active exam to soft-deleted (`deleted_at = now`).
+/// - Permanent (`permanent == true`): ONLY allowed if exam is ALREADY soft-deleted; active exams
+///   cannot be hard-deleted directly (`409 MUST_SOFT_DELETE_FIRST`).
+pub fn evaluate_exam_delete_action(
+    is_already_deleted: bool,
+    permanent: bool,
+) -> AppResult<ExamDeleteAction> {
+    if permanent {
+        if is_already_deleted {
+            Ok(ExamDeleteAction::HardDelete)
+        } else {
+            Err(AppError::conflict_code(
+                "MUST_SOFT_DELETE_FIRST",
+                "Chỉ có thể xóa vĩnh viễn đề thi đã được chuyển vào Thùng rác trước đó.",
+            ))
+        }
+    } else if is_already_deleted {
+        Ok(ExamDeleteAction::AlreadySoftDeleted)
+    } else {
+        Ok(ExamDeleteAction::SoftDelete)
+    }
+}
+
 pub async fn delete_exam(
     State(state): State<AppState>,
     auth: AuthUser,
     Path(id): Path<String>,
+    Query(q): Query<DeleteExamQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
     let db = state.db.get().await?;
     let existing = find_owned_exam(&db, &id, &auth).await?;
-    db.collection::<Exam>("exams").delete_one(doc! { "id": &id }).await?;
-    db.collection::<Submission>("submissions").delete_many(doc! { "exam_id": &id }).await?;
-    db.collection::<ExamAttempt>("exam_attempts").delete_many(doc! { "exam_id": &id }).await?;
-    state.cache.invalidate_exam(&existing.share_code, &existing.id).await;
-    Ok(Json(json!({ "ok": true })))
+    let action = evaluate_exam_delete_action(existing.deleted_at.is_some(), q.permanent)?;
+
+    match action {
+        ExamDeleteAction::SoftDelete => {
+            let now = now_iso();
+            db.collection::<Exam>("exams")
+                .update_one(
+                    doc! { "id": &id },
+                    doc! {
+                        "$set": {
+                            "deleted_at": &now,
+                            "deleted_by": &auth.user.id,
+                            "updated_at": &now,
+                        }
+                    },
+                )
+                .await?;
+            state
+                .cache
+                .invalidate_exam(&existing.share_code, &existing.id)
+                .await;
+            Ok(Json(json!({
+                "ok": true,
+                "soft_deleted": true,
+                "deleted_at": now,
+            })))
+        }
+        ExamDeleteAction::AlreadySoftDeleted => Ok(Json(json!({
+            "ok": true,
+            "soft_deleted": true,
+            "deleted_at": existing.deleted_at,
+        }))),
+        ExamDeleteAction::HardDelete => {
+            db.collection::<Exam>("exams")
+                .delete_one(doc! { "id": &id })
+                .await?;
+            db.collection::<Submission>("submissions")
+                .delete_many(doc! { "exam_id": &id })
+                .await?;
+            db.collection::<ExamAttempt>("exam_attempts")
+                .delete_many(doc! { "exam_id": &id })
+                .await?;
+            let _ = db
+                .collection::<mongodb::bson::Document>("exam_bookmarks")
+                .delete_many(doc! { "exam_id": &id })
+                .await;
+            let _ = db
+                .collection::<mongodb::bson::Document>("exam_ratings")
+                .delete_many(doc! { "exam_id": &id })
+                .await;
+            state
+                .cache
+                .invalidate_exam(&existing.share_code, &existing.id)
+                .await;
+            Ok(Json(json!({
+                "ok": true,
+                "permanent": true,
+                "deleted": true,
+            })))
+        }
+    }
 }
 
 pub async fn duplicate_exam(
@@ -1395,6 +1602,12 @@ pub async fn duplicate_exam(
 ) -> AppResult<Json<Exam>> {
     let db = state.db.get().await?;
     let existing = find_owned_exam(&db, &id, &auth).await?;
+    if existing.deleted_at.is_some() {
+        return Err(AppError::gone(
+            "EXAM_DELETED",
+            "Không thể nhân bản đề thi đang ở trong Thùng rác. Vui lòng khôi phục trước.",
+        ));
+    }
     let col = db.collection::<Exam>("exams");
     let share_code = unique_share_code(&col).await?;
     let now = now_iso();
@@ -1407,6 +1620,12 @@ pub async fn duplicate_exam(
     copy.share_code = share_code;
     copy.creator_id = auth.user.id.clone();
     copy.creator_name = auth.user.full_name.clone();
+    copy.deleted_at = None;
+    copy.deleted_by = None;
+    copy.rating_sum = 0;
+    copy.rating_count = 0;
+    copy.rating_avg = 0.0;
+    copy.bookmark_count = 0;
     copy.created_at = now.clone();
     copy.updated_at = now;
     copy.questions = copy
@@ -1419,6 +1638,7 @@ pub async fn duplicate_exam(
         .collect();
 
     col.insert_one(&copy).await?;
+    state.cache.invalidate_public_exams().await;
     Ok(Json(copy))
 }
 
@@ -1426,7 +1646,21 @@ pub async fn duplicate_exam(
 // PUBLIC EXAM ACCESS, SERVER-TRACKED START & SUBMIT
 // =========================================================================
 
-pub async fn featured_exams(State(state): State<AppState>) -> AppResult<Json<Vec<PublicExamMeta>>> {
+pub async fn featured_exams(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> AppResult<Response> {
+    if let Some(cached) = state.cache.featured_exams.get("default").await {
+        state.cache.record_hit();
+        return Ok(json_response_with_etag(
+            &headers,
+            &cached,
+            CachePolicy::PUBLIC_DISCOVERY,
+            Some("HIT"),
+        ));
+    }
+    state.cache.record_miss();
+
     let db = state.db.get().await?;
     let col = db.collection::<mongodb::bson::Document>("exams");
     // Return lightweight projected public exam cards (omits full `questions[]` array!).
@@ -1434,6 +1668,7 @@ pub async fn featured_exams(State(state): State<AppState>) -> AppResult<Json<Vec
         doc! {
             "$match": {
                 "is_published": true,
+                "deleted_at": null,
                 "visibility": { "$in": ["PUBLIC_COMMUNITY", "LINK_ONLY"] }
             }
         },
@@ -1528,7 +1763,17 @@ pub async fn featured_exams(State(state): State<AppState>) -> AppResult<Json<Vec
             });
         }
     }
-    Ok(Json(metas))
+    state
+        .cache
+        .featured_exams
+        .insert("default".to_string(), metas.clone())
+        .await;
+    Ok(json_response_with_etag(
+        &headers,
+        &metas,
+        CachePolicy::PUBLIC_DISCOVERY,
+        Some("MISS"),
+    ))
 }
 
 pub fn exam_to_public_meta(exam: Exam) -> PublicExamMeta {
@@ -1640,6 +1885,9 @@ pub async fn load_exam_by_code_cached(state: &AppState, db: &mongodb::Database, 
 
     if let Some(cached) = state.cache.exams_by_code.get(&normalized).await {
         state.cache.record_hit();
+        if cached.deleted_at.is_some() {
+            return Err(AppError::gone("EXAM_DELETED", "Đề thi này đã bị xóa."));
+        }
         return Ok(cached);
     }
     state.cache.record_miss();
@@ -1660,6 +1908,10 @@ pub async fn load_exam_by_code_cached(state: &AppState, db: &mongodb::Database, 
         .await?
         .ok_or_else(|| AppError::not_found("Không tìm thấy đề thi với mã này."))?;
 
+    if exam.deleted_at.is_some() {
+        return Err(AppError::gone("EXAM_DELETED", "Đề thi này đã bị xóa."));
+    }
+
     state
         .cache
         .exams_by_code
@@ -1671,6 +1923,7 @@ pub async fn load_exam_by_code_cached(state: &AppState, db: &mongodb::Database, 
 pub async fn get_public_exam(
     State(state): State<AppState>,
     opt_auth: OptionalAuthUser,
+    headers: axum::http::HeaderMap,
     Path(share_code): Path<String>,
 ) -> AppResult<Response> {
     let raw = share_code.trim();
@@ -1690,33 +1943,33 @@ pub async fn get_public_exam(
             ));
         }
         let meta = exam_to_public_meta(exam);
-        return Ok((
-            StatusCode::OK,
-            [(header::HeaderName::from_static("x-cache"), "BYPASS")],
-            Json(meta),
-        )
-            .into_response());
+        return Ok(json_response_with_etag(
+            &headers,
+            &meta,
+            CachePolicy::PRIVATE_REVALIDATE,
+            Some("BYPASS"),
+        ));
     }
     if let Some(cached) = state.cache.public_exams.get(&cache_key).await {
         state.cache.record_hit();
-        return Ok((
-            StatusCode::OK,
-            [(header::HeaderName::from_static("x-cache"), "HIT")],
-            Json(cached),
-        )
-            .into_response());
+        return Ok(json_response_with_etag(
+            &headers,
+            &cached,
+            CachePolicy::PUBLIC_DISCOVERY,
+            Some("HIT"),
+        ));
     }
     state.cache.record_miss();
 
     let meta = exam_to_public_meta(exam);
     state.cache.public_exams.insert(cache_key, meta.clone()).await;
 
-    Ok((
-        StatusCode::OK,
-        [(header::HeaderName::from_static("x-cache"), "MISS")],
-        Json(meta),
-    )
-        .into_response())
+    Ok(json_response_with_etag(
+        &headers,
+        &meta,
+        CachePolicy::PUBLIC_DISCOVERY,
+        Some("MISS"),
+    ))
 }
 
 pub async fn start_public_exam(
@@ -1739,6 +1992,12 @@ pub async fn start_exam_inner(
     headers: axum::http::HeaderMap,
     req: StartExamRequest,
 ) -> AppResult<Json<StartExamResponse>> {
+    if exam.deleted_at.is_some() {
+        return Err(AppError::gone(
+            "EXAM_DELETED",
+            "Đề thi này đã bị xóa.",
+        ));
+    }
     if !exam.is_published {
         return Err(AppError::forbidden(
             "EXAM_CLOSED",
@@ -2397,6 +2656,7 @@ pub async fn get_analytics(
         "max": analytics.max,
         "histogram": analytics.histogram,
         "item_analysis": analytics.item_analysis,
+        "most_missed_questions": analytics.most_missed_questions,
         "leaderboard": azota_lb.entries,
         "cognitive_breakdown": cognitive_breakdown,
         "topic_breakdown": topic_breakdown,
@@ -2464,12 +2724,36 @@ pub async fn my_submissions(
     State(state): State<AppState>,
     auth: AuthUser,
     Query(q): Query<MySubmissionsQuery>,
-) -> AppResult<Json<Vec<Submission>>> {
+) -> AppResult<Response> {
     let db = state.db.get().await?;
-    let limit = q.limit.unwrap_or(200).clamp(1, 200);
     let col = db.collection::<Submission>("submissions");
+    let filter = doc! { "student_id": &auth.user.id };
+
+    if let Some(raw_page) = q.page {
+        let page = raw_page.max(1);
+        let limit = q.limit.unwrap_or(20).clamp(1, 100) as u64;
+        let skip = (page - 1).saturating_mul(limit);
+        let total = col.count_documents(filter.clone()).await?;
+        let mut find = col
+            .find(filter)
+            .sort(doc! { "submitted_at_ms": -1, "submitted_at": -1 })
+            .skip(skip)
+            .limit(limit as i64);
+        if q.summary.unwrap_or(false) {
+            find = find.projection(doc! {
+                "question_results": 0,
+                "answers": 0,
+                "question_timings": 0,
+                "cheat_logs": 0
+            });
+        }
+        let subs = find.await?.try_collect::<Vec<_>>().await?;
+        return Ok(Json(PageResponse::new(subs, page, limit, total)).into_response());
+    }
+
+    let limit = q.limit.unwrap_or(200).clamp(1, 200);
     let mut find = col
-        .find(doc! { "student_id": &auth.user.id })
+        .find(filter)
         .sort(doc! { "submitted_at": -1 })
         .limit(limit);
     if q.summary.unwrap_or(false) {
@@ -2481,7 +2765,7 @@ pub async fn my_submissions(
         });
     }
     let subs = find.await?.try_collect::<Vec<_>>().await?;
-    Ok(Json(subs))
+    Ok(Json(subs).into_response())
 }
 
 fn build_explain_prompt_and_cache_key(req: &ExplainQuestionRequest) -> (String, String, String) {
@@ -3818,6 +4102,15 @@ mod tests {
             creator_id: "teacher-1".into(),
             creator_name: "GV".into(),
             class_id: None,
+            class_ids: Vec::new(),
+            chapter: "Chương 1".into(),
+            difficulty: "medium".into(),
+            rating_sum: 0,
+            rating_count: 0,
+            rating_avg: 0.0,
+            bookmark_count: 0,
+            deleted_at: None,
+            deleted_by: None,
             share_code: "SEC2026".into(),
             share_code_normalized: None,
             custom_slug: None,

@@ -207,7 +207,9 @@ export function LearnPage() {
           const filtered = Array.isArray(res?.matches) ? res.matches.filter((m) => m.score >= 50) : [];
           if (filtered.length > 0) setRelatedLabs(filtered);
         })
-        .catch(() => {});
+        .catch((err) => {
+          console.warn('Related lab suggestions skipped:', err);
+        });
 
       try {
         const payload = {
@@ -537,8 +539,14 @@ export function LearnPage() {
               created_at: new Date().toISOString(),
               updated_at: new Date().toISOString(),
             };
-            saveLocalLearningPath(finalPath).catch(() => {});
-            api.post(`/api/learning/diagnostic/${pathId}/explain-batch`).catch(() => {});
+            saveLocalLearningPath(finalPath).catch((err) => {
+              console.warn('Could not persist diagnostic path locally:', err);
+            });
+            api
+              .post(`/api/learning/diagnostic/${pathId}/explain-batch`)
+              .catch((err) => {
+                console.warn('Background diagnostic batch explain skipped:', err);
+              });
           }
         }
       };
@@ -580,7 +588,9 @@ export function LearnPage() {
     try {
       await deleteLocalLearningPath(deleteTarget.id);
       if (!deleteTarget.is_local_only) {
-        await api.delete(`/api/learning/paths/${deleteTarget.id}`).catch(() => {});
+        await api.delete(`/api/learning/paths/${deleteTarget.id}`).catch((err) => {
+          console.warn('Remote learning path deletion skipped:', err);
+        });
       }
       setSavedPaths((prev) => prev.filter((p) => p.id !== deleteTarget.id));
       toast.success('Đã xóa lộ trình học');
@@ -649,7 +659,7 @@ export function LearnPage() {
                 {relatedLabs.map((lab) => (
                   <a
                     key={lab.id}
-                    href={`/library?open=${encodeURIComponent(lab.slug || lab.id)}`}
+                    href={`/library?lab=${encodeURIComponent(lab.slug || lab.id)}`}
                     target="_blank"
                     rel="noreferrer"
                     className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-surface px-2.5 py-1 font-medium text-ink hover:bg-amber-100 dark:border-amber-800"

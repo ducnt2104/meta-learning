@@ -45,6 +45,7 @@ import { QrModal } from '@/components/QrModal';
 import { ConfirmModal } from '@/components/ConfirmModal';
 import { openHandbook } from '@/components/HandbookCornerWidget';
 import { KnowledgeRadarCard } from '@/components/KnowledgeRadarCard';
+import { MotivationLoopCard } from '@/components/MotivationLoopCard';
 import { StudyPetWidget } from '@/components/shop/StudyPetWidget';
 import { MiniAudioController } from '@/components/audio/MiniAudioController';
 import { useAuth } from '@/contexts/AuthContext';
@@ -163,7 +164,9 @@ export function StudentDashboardPage() {
     } catch {
       // ignore
     }
-    void saveDashboardLayout(next).catch(() => {});
+    void saveDashboardLayout(next).catch((err) => {
+      console.warn('Could not persist dashboard layout remotely:', err);
+    });
   };
 
   const toggleWidgetVisibility = (id: DashboardWidgetId) => {
@@ -282,12 +285,12 @@ export function StudentDashboardPage() {
     <Layout>
       <div className="space-y-8">
         {/* Header & Equipped Profile Identity + Quick Shortcuts */}
-        <div className="card flex flex-col gap-4 p-5 sm:flex-row sm:items-center sm:justify-between">
+        <div className="card flex flex-col gap-4 p-4 sm:flex-row sm:items-center sm:justify-between sm:p-5">
           <div className="flex min-w-0 items-center gap-3.5">
             <Link
-              to="/shop"
+              to="/profile"
               className="shrink-0 transition-transform hover:scale-[1.03]"
-              title="Đổi Avatar, Khung & Danh hiệu tại Cửa hàng"
+              title="Xem Hồ sơ học tập cá nhân, cấp độ & Thú cưng"
             >
               <AvatarRenderer
                 size={58}
@@ -303,10 +306,14 @@ export function StudentDashboardPage() {
                 <h1 className="truncate text-xl font-bold text-ink sm:text-2xl">
                   Xin chào, {user?.full_name || user?.username}
                 </h1>
-                <BadgeRenderer badgeId={wallet.equipped.badge} size={22} />
+                <span title="Huy hiệu cá nhân — trang bị & mở khóa thêm trong Cửa hàng MLC">
+                  <BadgeRenderer badgeId={wallet.equipped.badge} size={22} />
+                </span>
               </div>
               <div className="mt-1 flex flex-wrap items-center gap-2">
-                <TitleRenderer titleId={wallet.equipped.title} size="xs" />
+                <span title="Danh hiệu hiển thị trên Hồ sơ và Cộng đồng — sưu tầm tại Cửa hàng MLC">
+                  <TitleRenderer titleId={wallet.equipped.title} size="xs" />
+                </span>
                 <span className="text-xs text-ink-muted">
                   Tổng quan tiến độ học tập, lịch ôn hôm nay và bài thi gần đây.
                 </span>
@@ -315,7 +322,10 @@ export function StudentDashboardPage() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <div className="flex items-center gap-2 rounded-xl border border-amber-400/35 bg-amber-500/10 px-3 py-1.5">
+            <div
+              className="flex items-center gap-2 rounded-xl border border-amber-400/35 bg-amber-500/10 px-3 py-1.5"
+              title={`Số dư MetaLearn Coin (MLC) và hệ số thưởng chuỗi ×${streakMultiplier.toFixed(1)} khi điểm danh hằng ngày`}
+            >
               <Coins className="h-4 w-4 text-amber-500" />
               <div className="leading-tight">
                 <p className="font-mono text-sm font-bold tabular-nums text-ink">
@@ -389,6 +399,9 @@ export function StudentDashboardPage() {
           </button>
         </div>
 
+        {/* Unified 4-Stage Motivation Loop */}
+        <MotivationLoopCard />
+
         {/* Customizable Dashboard Widget Drawer */}
         {customizing && (
           <div className="card space-y-2.5 border-accent-300/60 bg-accent-50/30 p-4 text-xs dark:border-accent-800/60 dark:bg-accent-950/20">
@@ -455,7 +468,10 @@ export function StudentDashboardPage() {
             return (
               <div key={wid} className="grid gap-4 lg:grid-cols-[1.5fr_1fr]">
                 <div className="grid gap-4 sm:grid-cols-2">
-                  <div className="card p-5">
+                  <div
+                    className="card p-5"
+                    title="Số ngày học liên tiếp. Duy trì chuỗi để nhân thưởng điểm danh và tiến hóa Thú cưng học tập."
+                  >
                     <p className="flex items-center gap-1.5 text-xs text-ink-muted">
                       <Flame className="h-3.5 w-3.5 text-secondary-500" /> Chuỗi ngày học
                     </p>
@@ -466,7 +482,10 @@ export function StudentDashboardPage() {
                       Tập trung {overview?.focus ? `${(overview.focus.total_effective_seconds / 3600).toFixed(1)} giờ` : '0.0 giờ'}
                     </p>
                   </div>
-                  <div className="card p-5">
+                  <div
+                    className="card p-5"
+                    title="Số thẻ kiến thức đến lịch ôn tập ngắt quãng FSRS hôm nay để giữ trí nhớ dài hạn."
+                  >
                     <p className="text-xs text-ink-muted">Cần ôn hôm nay</p>
                     <p className="mt-1 font-mono text-2xl font-bold tabular-nums text-accent-600">
                       {dueReviewItems.length}
@@ -475,14 +494,20 @@ export function StudentDashboardPage() {
                       Mở sổ tay ôn tập →
                     </Link>
                   </div>
-                  <div className="card p-5">
+                  <div
+                    className="card p-5"
+                    title="Điểm trung bình trên thang 10 của các bài thi đã công bố điểm."
+                  >
                     <p className="text-xs text-ink-muted">Điểm trung bình</p>
                     <p className="mt-1 font-mono text-2xl font-bold tabular-nums text-status-success">
                       {avgScore !== null ? formatScore(avgScore) : '—'}
                     </p>
                     <p className="text-[11px] text-ink-muted">{submissions.length} bài thi đã nộp</p>
                   </div>
-                  <div className="card p-5">
+                  <div
+                    className="card p-5"
+                    title="Tổng số lớp học trực tuyến bạn đang tham gia hoặc quản lý."
+                  >
                     <p className="text-xs text-ink-muted">Lớp học đang tham gia</p>
                     <p className="mt-1 font-mono text-2xl font-bold tabular-nums text-ink">{classes.length}</p>
                     <Link to="/classes" className="text-[11px] font-medium text-accent-600 hover:underline">
@@ -694,9 +719,9 @@ export function StudentDashboardPage() {
                       Tham gia lớp học
                     </h2>
                     <p className="mt-1 text-xs text-ink-muted">Nhập mã mời do giáo viên cung cấp.</p>
-                    <form onSubmit={handleJoinClass} className="mt-3 flex gap-2">
+                    <form onSubmit={handleJoinClass} className="mt-3 flex min-w-0 gap-2">
                       <input
-                        className="input font-mono uppercase tracking-wider"
+                        className="input min-w-0 flex-1 font-mono uppercase tracking-wider"
                         placeholder="Nhập mã lớp..."
                         value={joinCode}
                         onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
@@ -816,7 +841,7 @@ export function StudentDashboardPage() {
               <EmptyState icon={FileCheck2} title="Chưa có bài nộp nào" />
             ) : (
               <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs">
+                <table className="w-full min-w-[420px] text-left text-xs">
                   <thead>
                     <tr className="border-b border-line text-ink-muted">
                       <th className="pb-2 font-medium">Đề thi</th>

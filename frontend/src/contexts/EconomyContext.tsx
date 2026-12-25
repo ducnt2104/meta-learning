@@ -25,12 +25,14 @@ import {
 import { useAuth } from '@/contexts/AuthContext';
 import {
   FREE_THEME_IDS,
+  isPhase2ThemeId,
   resolveCanonicalThemeId,
   useTheme,
   type CanonicalThemeId,
   type ThemeId,
 } from '@/contexts/ThemeContext';
 import { useToast } from '@/contexts/ToastContext';
+import { AnimatedThemeCanvas } from '@/effects/AnimatedThemeCanvas';
 import { EffectsStage } from '@/effects/EffectsStage';
 import { detectDeviceTier, dispatchCoinFly, dispatchTaskEffect } from '@/effects/canvasEngine';
 import {
@@ -40,7 +42,16 @@ import {
   setSoundMasterVolume,
   setSoundMuted as applyEngineSoundMuted,
 } from '@/effects/soundEngine';
-import { getAuthToken, getEconomyLedger, getEconomyWallet } from '@/lib/api';
+import {
+  createEconomyPreset,
+  deleteEconomyPreset as apiDeleteEconomyPreset,
+  equipEconomyPreset,
+  getAuthToken,
+  getEconomyLedger,
+  getEconomyPresets,
+  getEconomyWallet,
+  updateEconomyPreset,
+} from '@/lib/api';
 import { realtimeWs } from '@/lib/ws';
 import {
   getLocalCoinLedger,
@@ -82,6 +93,7 @@ export const AWARD_COIN_EVENT = 'metalearn:award-coin';
 export const ONBOARDING_COMPLETED_EVENT = 'metalearn:onboarding-completed';
 export const HANDBOOK_PROGRESS_EVENT = 'metalearn:handbook-progress';
 export const MAX_LOADOUT_PRESETS = 12;
+export const MAX_NEW_LOADOUT_PRESETS = 5;
 export const MAX_CUSTOM_AVATAR_BYTES = 256 * 1024;
 
 const FREE_STARTER_SET: ReadonlySet<string> = new Set(FREE_STARTER_ITEM_IDS);
@@ -198,10 +210,10 @@ export interface EconomyContextValue {
   nextCheckinReward: number;
   isOwned: (itemId: string) => boolean;
   isItemOwned: (itemId: string) => boolean;
-  isThemeOwned: (themeId: CanonicalThemeId | ThemeId) => boolean;
+  isThemeOwned: (themeId: CanonicalThemeId | ThemeId | string) => boolean;
   isEquipped: (category: ShopCategoryId, itemId: string) => boolean;
   equipV3Slot: (
-    slot: 'banner' | 'chat_bubble' | 'pet_id' | 'bgm_pack',
+    slot: 'banner' | 'chat_bubble' | 'pet_id' | 'bgm_pack' | 'animated_theme',
     itemId: string | null
   ) => boolean;
   setEquippedStickers: (stickerIds: string[]) => boolean;
@@ -212,13 +224,15 @@ export interface EconomyContextValue {
     category: ShopCategoryId | 'themes',
     price: number
   ) => PurchaseActionResult;
-  purchaseTheme: (themeId: CanonicalThemeId, price: number) => PurchaseActionResult;
+  purchaseTheme: (themeId: CanonicalThemeId | string, price: number) => PurchaseActionResult;
   equipItem: (category: ShopCategoryId | 'themes', itemId: string) => boolean;
   unequipCategory: (category: ShopCategoryId) => void;
   shuffleLoadout: () => EquippedLoadout;
-  savePreset: (name: string) => LoadoutPreset | null;
-  applyPreset: (presetId: string) => boolean;
-  deletePreset: (presetId: string) => void;
+  syncPresetsFromServer: () => Promise<LoadoutPreset[]>;
+  savePreset: (name: string) => Promise<LoadoutPreset | null>;
+  renamePreset: (presetId: string, newName: string) => Promise<boolean>;
+  applyPreset: (presetId: string) => Promise<boolean>;
+  deletePreset: (presetId: string) => Promise<void>;
   setCustomAvatarUrl: (url: string | null) => boolean;
   markOnboardingComplete: () => void;
   markHandbookChapterRead: (chapterId: string) => { awarded: number; firstChapter: boolean };
@@ -291,6 +305,7 @@ function createDefaultWallet(): UserWallet {
   return {
     balance: 0,
     total_earned: 0,
+    exp: 0,
     daily_streak: 0,
     last_checkin_date: null,
     owned_items: [...freeThemeKeys],
@@ -312,6 +327,7 @@ function createDefaultWallet(): UserWallet {
       stickers: [],
       pet_id: null,
       bgm_pack: null,
+      animated_theme: null,
     },
     presets: [],
     onboarding_completed_v1: false,
@@ -366,6 +382,8 @@ function normalizeWallet(raw: Partial<UserWallet> | null | undefined): UserWalle
       : [],
     pet_id: equippedRaw.pet_id !== undefined ? equippedRaw.pet_id : null,
     bgm_pack: equippedRaw.bgm_pack !== undefined ? equippedRaw.bgm_pack : null,
+    animated_theme:
+      equippedRaw.animated_theme !== undefined ? equippedRaw.animated_theme : null,
   };
 
   return {
@@ -373,6 +391,7 @@ function normalizeWallet(raw: Partial<UserWallet> | null | undefined): UserWalle
     user_id: raw.user_id,
     balance: Math.max(0, Math.round(Number(raw.balance) || 0)),
     total_earned: Math.max(0, Math.round(Number(raw.total_earned) || 0)),
+    exp: Math.max(0, Math.round(Number(raw.exp) || 0)),
     daily_streak: Math.max(0, Math.round(Number(raw.daily_streak) || 0)),
     last_checkin_date: raw.last_checkin_date ?? null,
     owned_items: Array.from(ownedSet),
@@ -806,8 +825,13 @@ export function EconomyProvider({ children }: { children: React.ReactNode }) {
   const ownedSet = useMemo(() => new Set<string>(wallet.owned_items || []), [wallet.owned_items]);
 
   const isThemeOwned = useCallback(
-    (themeId: CanonicalThemeId | ThemeId): boolean => {
-      const canonical = resolveCanonicalThemeId(themeId);
+    (themeId: CanonicalThemeId | ThemeId | string): boolean => {
+      if (!themeId) return false;
+      const bare = themeId.startsWith('theme:') ? themeId.slice(6) : themeId;
+      if (isPhase2ThemeId(themeId)) {
+        return ownedSet.has(`theme:${bare}`) || ownedSet.has(bare);
+      }
+      const canonical = resolveCanonicalThemeId(themeId as ThemeId);
       if (FREE_THEME_IDS.has(canonical)) return true;
       return ownedSet.has(`theme:${canonical}`) || ownedSet.has(canonical);
     },
@@ -1259,8 +1283,9 @@ export function EconomyProvider({ children }: { children: React.ReactNode }) {
   );
 
   const purchaseTheme = useCallback(
-    (themeId: CanonicalThemeId, price: number): PurchaseActionResult => {
-      return purchaseItem(`theme:${themeId}`, 'themes', price);
+    (themeId: CanonicalThemeId | string, price: number): PurchaseActionResult => {
+      const normalized = themeId.startsWith('theme:') ? themeId : `theme:${themeId}`;
+      return purchaseItem(normalized, 'themes', price);
     },
     [purchaseItem]
   );
@@ -1315,18 +1340,20 @@ export function EconomyProvider({ children }: { children: React.ReactNode }) {
   const equipItem = useCallback(
     (category: ShopCategoryId | 'themes', itemId: string): boolean => {
       if (category === 'themes') {
-        const bare = (itemId.startsWith('theme:') ? itemId.slice(6) : itemId) as CanonicalThemeId;
-        if (!isThemeOwned(bare)) {
+        const bare = itemId.startsWith('theme:') ? itemId.slice(6) : itemId;
+        const p2 = isPhase2ThemeId(itemId);
+        const targetId = p2 ? `theme:${bare}` : (bare as CanonicalThemeId);
+        if (!isThemeOwned(targetId)) {
           playSound('error');
           toast.warning('Bạn chưa mở khóa chủ đề này.');
           return false;
         }
         const nextEquipped: EquippedLoadout = {
           ...walletRef.current.equipped,
-          theme: bare,
+          theme: targetId,
         };
         stopThemePreview();
-        setThemeId(bare);
+        setThemeId(targetId);
         persistEquipChange(nextEquipped);
         playSound('click');
         return true;
@@ -1356,12 +1383,12 @@ export function EconomyProvider({ children }: { children: React.ReactNode }) {
       playSound('click');
       return true;
     },
-    [isOwned, isThemeOwned, persistEquipChange, setThemeId, toast]
+    [isOwned, isThemeOwned, persistEquipChange, setThemeId, stopThemePreview, toast]
   );
 
   const equipV3Slot = useCallback(
     (
-      slot: 'banner' | 'chat_bubble' | 'pet_id' | 'bgm_pack',
+      slot: 'banner' | 'chat_bubble' | 'pet_id' | 'bgm_pack' | 'animated_theme',
       itemId: string | null
     ): boolean => {
       if (itemId && !isOwned(itemId)) {
@@ -1444,55 +1471,173 @@ export function EconomyProvider({ children }: { children: React.ReactNode }) {
     return nextEquipped;
   }, [isOwned, persistEquipChange, toast, triggerTaskCelebration]);
 
+  const syncPresetsFromServer = useCallback(async (): Promise<LoadoutPreset[]> => {
+    if (!getAuthToken()) return walletRef.current.presets;
+    try {
+      const res = await getEconomyPresets();
+      if (Array.isArray(res?.presets)) {
+        const nextWallet: UserWallet = {
+          ...walletRef.current,
+          presets: res.presets.slice(0, MAX_LOADOUT_PRESETS),
+        };
+        commitWalletOptimistically(nextWallet);
+        return nextWallet.presets;
+      }
+    } catch {
+      // Keep local wallet presets when offline or server temporarily unreachable
+    }
+    return walletRef.current.presets;
+  }, [commitWalletOptimistically]);
+
   const savePreset = useCallback(
-    (name: string): LoadoutPreset | null => {
-      const trimmed = name.trim().slice(0, 48);
+    async (name: string): Promise<LoadoutPreset | null> => {
+      const trimmed = name.trim().slice(0, 80);
       if (!trimmed) {
         toast.warning('Vui lòng nhập tên cho bộ trang bị.');
         return null;
       }
       const current = walletRef.current;
-      if (current.presets.length >= MAX_LOADOUT_PRESETS) {
-        toast.warning(`Tối đa ${MAX_LOADOUT_PRESETS} bộ trang bị đã lưu. Hãy xóa bớt bộ cũ.`);
+      if (current.presets.length >= MAX_NEW_LOADOUT_PRESETS) {
+        toast.warning(
+          `Tối đa ${MAX_NEW_LOADOUT_PRESETS} bộ trang bị đã lưu. Hãy cập nhật hoặc xóa bớt một bộ cũ.`
+        );
         return null;
       }
+
+      if (getAuthToken()) {
+        try {
+          const res = await createEconomyPreset({
+            name: trimmed,
+            equipped: { ...current.equipped },
+          });
+          const serverPresets = Array.isArray(res?.presets)
+            ? res.presets.slice(0, MAX_LOADOUT_PRESETS)
+            : res?.preset
+            ? [res.preset, ...current.presets].slice(0, MAX_LOADOUT_PRESETS)
+            : current.presets;
+          commitWalletOptimistically({
+            ...walletRef.current,
+            presets: serverPresets,
+            updated_at_ms: Date.now(),
+          });
+          playSound('success');
+          toast.success(`Đã lưu bộ trang bị "${trimmed}".`);
+          return res?.preset ?? serverPresets[serverPresets.length - 1] ?? null;
+        } catch (err) {
+          toast.error(
+            err instanceof Error && err.message
+              ? err.message
+              : 'Không thể lưu bộ trang bị lên máy chủ.'
+          );
+          return null;
+        }
+      }
+
       const preset: LoadoutPreset = {
         id: generateUuidV7(),
         name: trimmed,
         equipped: { ...current.equipped },
         created_at: new Date().toISOString(),
       };
-      const nextPresets = [preset, ...current.presets].slice(0, MAX_LOADOUT_PRESETS);
+      const nextPresets = [preset, ...current.presets].slice(0, MAX_NEW_LOADOUT_PRESETS);
       persistEquipChange(current.equipped, { presets: nextPresets });
       playSound('success');
       toast.success(`Đã lưu bộ trang bị "${trimmed}".`);
       return preset;
     },
-    [persistEquipChange, toast]
+    [commitWalletOptimistically, persistEquipChange, toast]
+  );
+
+  const renamePreset = useCallback(
+    async (presetId: string, newName: string): Promise<boolean> => {
+      const trimmed = newName.trim().slice(0, 80);
+      if (!trimmed) {
+        toast.warning('Tên bộ trang bị không được để trống.');
+        return false;
+      }
+      const current = walletRef.current;
+      if (!current.presets.some((p) => p.id === presetId)) return false;
+
+      if (getAuthToken()) {
+        try {
+          const res = await updateEconomyPreset(presetId, { name: trimmed });
+          const serverPresets = Array.isArray(res?.presets)
+            ? res.presets.slice(0, MAX_LOADOUT_PRESETS)
+            : current.presets.map((p) => (p.id === presetId ? { ...p, name: trimmed } : p));
+          commitWalletOptimistically({
+            ...walletRef.current,
+            presets: serverPresets,
+            updated_at_ms: Date.now(),
+          });
+          playSound('click');
+          toast.success(`Đã đổi tên bộ trang bị thành "${trimmed}".`);
+          return true;
+        } catch (err) {
+          toast.error(
+            err instanceof Error && err.message
+              ? err.message
+              : 'Không thể đổi tên bộ trang bị lúc này.'
+          );
+          return false;
+        }
+      }
+
+      const nextPresets = current.presets.map((p) =>
+        p.id === presetId ? { ...p, name: trimmed } : p
+      );
+      persistEquipChange(current.equipped, { presets: nextPresets });
+      playSound('click');
+      toast.success(`Đã đổi tên bộ trang bị thành "${trimmed}".`);
+      return true;
+    },
+    [commitWalletOptimistically, persistEquipChange, toast]
   );
 
   const applyPreset = useCallback(
-    (presetId: string): boolean => {
+    async (presetId: string): Promise<boolean> => {
       const current = walletRef.current;
       const target = current.presets.find((p) => p.id === presetId);
       if (!target) return false;
 
-      const sanitized: EquippedLoadout = { ...current.equipped };
-      for (const catMeta of SHOP_CATEGORY_LIST) {
-        const val = target.equipped[catMeta.equipSlot];
-        if (val === null || val === undefined || isOwned(val)) {
-          sanitized[catMeta.equipSlot] = val ?? null;
+      const sanitized = buildSanitizedPresetLoadout(
+        current.equipped,
+        target.equipped,
+        isOwned,
+        isThemeOwned
+      );
+
+      if (getAuthToken()) {
+        try {
+          const res = await equipEconomyPreset(presetId);
+          const mergedWallet = res?.wallet
+            ? normalizeWallet(res.wallet)
+            : { ...walletRef.current, equipped: sanitized, updated_at_ms: Date.now() };
+          commitWalletOptimistically(mergedWallet);
+          if (mergedWallet.equipped.theme) {
+            stopThemePreview();
+            setThemeId(mergedWallet.equipped.theme);
+          }
+          if (mergedWallet.equipped.sound_pack) {
+            setActiveSoundPack(mergedWallet.equipped.sound_pack);
+          }
+          playSound('unlock');
+          triggerTaskCelebration(undefined, undefined, mergedWallet.equipped.task_effect ?? undefined);
+          toast.success(`Đã áp dụng bộ trang bị "${target.name}".`);
+          return true;
+        } catch (err) {
+          toast.error(
+            err instanceof Error && err.message
+              ? err.message
+              : 'Không thể áp dụng bộ trang bị lúc này.'
+          );
+          return false;
         }
       }
-      if (target.equipped.theme && isThemeOwned(target.equipped.theme as ThemeId)) {
-        const bare = resolveCanonicalThemeId(target.equipped.theme as ThemeId);
-        sanitized.theme = bare;
-        setThemeId(bare);
-      }
-      if (target.equipped.custom_avatar_url !== undefined) {
-        sanitized.custom_avatar_url = target.equipped.custom_avatar_url;
-      }
 
+      if (sanitized.theme) {
+        stopThemePreview();
+        setThemeId(sanitized.theme);
+      }
       persistEquipChange(sanitized, {
         custom_avatar_url: sanitized.custom_avatar_url ?? null,
       });
@@ -1504,19 +1649,53 @@ export function EconomyProvider({ children }: { children: React.ReactNode }) {
       toast.success(`Đã áp dụng bộ trang bị "${target.name}".`);
       return true;
     },
-    [isOwned, isThemeOwned, persistEquipChange, setThemeId, toast, triggerTaskCelebration]
+    [
+      commitWalletOptimistically,
+      isOwned,
+      isThemeOwned,
+      persistEquipChange,
+      setThemeId,
+      stopThemePreview,
+      toast,
+      triggerTaskCelebration,
+    ]
   );
 
   const deletePreset = useCallback(
-    (presetId: string) => {
+    async (presetId: string): Promise<void> => {
       const current = walletRef.current;
+      if (!current.presets.some((p) => p.id === presetId)) return;
+
+      if (getAuthToken()) {
+        try {
+          const res = await apiDeleteEconomyPreset(presetId);
+          const serverPresets = Array.isArray(res?.presets)
+            ? res.presets.slice(0, MAX_LOADOUT_PRESETS)
+            : current.presets.filter((p) => p.id !== presetId);
+          commitWalletOptimistically({
+            ...walletRef.current,
+            presets: serverPresets,
+            updated_at_ms: Date.now(),
+          });
+          playSound('click');
+          toast.info('Đã xóa bộ trang bị.');
+          return;
+        } catch (err) {
+          toast.error(
+            err instanceof Error && err.message
+              ? err.message
+              : 'Không thể xóa bộ trang bị lúc này.'
+          );
+          return;
+        }
+      }
+
       const nextPresets = current.presets.filter((p) => p.id !== presetId);
-      if (nextPresets.length === current.presets.length) return;
       persistEquipChange(current.equipped, { presets: nextPresets });
       playSound('click');
       toast.info('Đã xóa bộ trang bị.');
     },
-    [persistEquipChange, toast]
+    [commitWalletOptimistically, persistEquipChange, toast]
   );
 
   const setCustomAvatarUrl = useCallback(
@@ -1721,7 +1900,9 @@ export function EconomyProvider({ children }: { children: React.ReactNode }) {
       equipItem,
       unequipCategory,
       shuffleLoadout,
+      syncPresetsFromServer,
       savePreset,
+      renamePreset,
       applyPreset,
       deletePreset,
       setCustomAvatarUrl,
@@ -1763,7 +1944,9 @@ export function EconomyProvider({ children }: { children: React.ReactNode }) {
       equipItem,
       unequipCategory,
       shuffleLoadout,
+      syncPresetsFromServer,
       savePreset,
+      renamePreset,
       applyPreset,
       deletePreset,
       setCustomAvatarUrl,
@@ -1809,7 +1992,7 @@ export function GlobalEffectsOverlay(): React.ReactElement | null {
     soundMuted,
     previewOverride,
   } = useEconomy();
-  const { settings } = useTheme();
+  const { settings, effectiveReducedMotion } = useTheme();
 
   const stageToggles = useMemo<EffectToggles>(
     () => ({
@@ -1825,17 +2008,77 @@ export function GlobalEffectsOverlay(): React.ReactElement | null {
   );
 
   return (
-    <EffectsStage
-      backgroundId={wallet.equipped.background ?? null}
-      cursorTrailId={wallet.equipped.cursor_trail ?? null}
-      clickEffectId={wallet.equipped.click_effect ?? null}
-      uiEffectId={wallet.equipped.ui_effect ?? null}
-      taskEffectId={wallet.equipped.task_effect ?? null}
-      soundPackId={wallet.equipped.sound_pack ?? null}
-      toggles={stageToggles}
-      intensity={effectIntensity}
-      lowSpecMode={settings.lowSpecMode}
-      previewOverride={previewOverride}
-    />
+    <>
+      {wallet.equipped.animated_theme && effectToggles.backgrounds && (
+        <AnimatedThemeCanvas
+          animatedThemeId={wallet.equipped.animated_theme}
+          reduceMotion={effectiveReducedMotion}
+          lowSpecMode={settings.lowSpecMode}
+          intensity={effectIntensity}
+        />
+      )}
+      <EffectsStage
+        backgroundId={wallet.equipped.background ?? null}
+        cursorTrailId={wallet.equipped.cursor_trail ?? null}
+        clickEffectId={wallet.equipped.click_effect ?? null}
+        uiEffectId={wallet.equipped.ui_effect ?? null}
+        taskEffectId={wallet.equipped.task_effect ?? null}
+        soundPackId={wallet.equipped.sound_pack ?? null}
+        toggles={stageToggles}
+        intensity={effectIntensity}
+        lowSpecMode={settings.lowSpecMode}
+        previewOverride={previewOverride}
+      />
+    </>
   );
+}
+
+/**
+ * Pure preset loadout sanitizer restoring all 10 core slots + theme (incl. Phase 2 `theme:theme_p2_*`)
+ * + `custom_avatar_url` + all v3/v4 slots (`banner`, `chat_bubble`, `pet_id`, `bgm_pack`, `animated_theme`, `stickers`).
+ */
+export function buildSanitizedPresetLoadout(
+  current: EquippedLoadout,
+  presetEquipped: EquippedLoadout,
+  isOwnedFn: (itemId: string) => boolean,
+  isThemeOwnedFn: (themeId: string) => boolean
+): EquippedLoadout {
+  const sanitized: EquippedLoadout = { ...current };
+  for (const catMeta of SHOP_CATEGORY_LIST) {
+    const val = presetEquipped[catMeta.equipSlot];
+    if (val === null || val === undefined || isOwnedFn(val)) {
+      sanitized[catMeta.equipSlot] = val ?? null;
+    }
+  }
+  if (presetEquipped.theme && isThemeOwnedFn(presetEquipped.theme)) {
+    const rawTheme = presetEquipped.theme;
+    if (isPhase2ThemeId(rawTheme)) {
+      sanitized.theme = rawTheme.startsWith('theme:') ? rawTheme : `theme:${rawTheme}`;
+    } else {
+      sanitized.theme = resolveCanonicalThemeId(rawTheme as ThemeId);
+    }
+  }
+  if (presetEquipped.custom_avatar_url !== undefined) {
+    sanitized.custom_avatar_url = presetEquipped.custom_avatar_url;
+  }
+
+  const v3SingleSlots = [
+    'banner',
+    'chat_bubble',
+    'pet_id',
+    'bgm_pack',
+    'animated_theme',
+  ] as const;
+  for (const slot of v3SingleSlots) {
+    const val = presetEquipped[slot];
+    if (val === null || val === undefined || isOwnedFn(val)) {
+      sanitized[slot] = val ?? null;
+    }
+  }
+  if (Array.isArray(presetEquipped.stickers)) {
+    sanitized.stickers = Array.from(
+      new Set(presetEquipped.stickers.filter((id) => Boolean(id) && isOwnedFn(id)))
+    );
+  }
+  return sanitized;
 }

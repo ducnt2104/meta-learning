@@ -3,6 +3,8 @@ import { Activity, Layers, Pause, Play, RotateCcw } from 'lucide-react';
 import type { LabEngineProps } from '@/labs-catalog/types';
 import { evalLabExpr, formatLabNumber } from '@/labs-catalog/expr';
 import { simComputeSync } from '@/labs-catalog/wasmBridge';
+import { useCanvasViewport, type CanvasFrameInfo } from '@/hooks/useCanvasViewport';
+import { safeDiv } from '../labMath';
 
 type IntegralMethod = 'left' | 'midpoint' | 'right' | 'trapezoid' | 'simpson';
 
@@ -72,9 +74,6 @@ export const MathCalculusEngine: React.FC<LabEngineProps> = ({
   const [playing, setPlaying] = useState(false);
   const [localX0, setLocalX0] = useState(1.0);
 
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const sizeRef = useRef({ w: 680, h: 390 });
   const dragRef = useRef(false);
   const sweepRef = useRef(0);
 
@@ -227,62 +226,28 @@ export const MathCalculusEngine: React.FC<LabEngineProps> = ({
             ? calc.trapVal
             : calc.simpVal;
 
-  useEffect(() => {
-    const el = containerRef.current;
-    if (!el) return;
-    const ro = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        sizeRef.current = {
-          w: Math.max(280, Math.floor(entry.contentRect.width)),
-          h: Math.max(280, Math.floor(entry.contentRect.height)),
-        };
-      }
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
+  const renderFrame = (ctx: CanvasRenderingContext2D, frame: CanvasFrameInfo) => {
+    if (frame.isAnimating) {
+      sweepRef.current += frame.dt;
+    }
+    const w = frame.width;
+    const h = frame.height;
 
-  useEffect(() => {
-    let rafId = 0;
-    let last = performance.now();
+    ctx.save();
+    ctx.fillStyle = isDark ? '#0b1120' : '#f8fafc';
+    ctx.fillRect(0, 0, w, h);
 
-    const draw = (now: number) => {
-      const dt = Math.min(0.05, (now - last) / 1000);
-      last = now;
-      if (playing && !reduceMotion) {
-        sweepRef.current += dt;
-      }
+    const padL = 46;
+    const padR = 20;
+    const padT = 22;
+    const padB = 34;
+    const plotW = Math.max(10, w - padL - padR);
+    const plotH = Math.max(10, h - padT - padB);
+    const { xViewMin, xViewMax, yViewMin, yViewMax, strips, curve, f } = calc;
 
-      const canvas = canvasRef.current;
-      if (!canvas) {
-        rafId = requestAnimationFrame(draw);
-        return;
-      }
-      const { w, h } = sizeRef.current;
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
-        canvas.width = Math.floor(w * dpr);
-        canvas.height = Math.floor(h * dpr);
-      }
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
-
-      ctx.save();
-      ctx.scale(dpr, dpr);
-      ctx.fillStyle = isDark ? '#0b1120' : '#f8fafc';
-      ctx.fillRect(0, 0, w, h);
-
-      const padL = 46;
-      const padR = 20;
-      const padT = 22;
-      const padB = 34;
-      const plotW = w - padL - padR;
-      const plotH = h - padT - padB;
-      const { xViewMin, xViewMax, yViewMin, yViewMax, strips, curve, f } = calc;
-
-      const toPx = (x: number) => padL + ((x - xViewMin) / (xViewMax - xViewMin)) * plotW;
-      const toPy = (y: number) => padT + ((yViewMax - y) / (yViewMax - yViewMin)) * plotH;
-      const pyZero = toPy(0);
+    const toPx = (x: number) => padL + safeDiv(x - xViewMin, xViewMax - xViewMin, 0.5) * plotW;
+    const toPy = (y: number) => padT + safeDiv(yViewMax - y, yViewMax - yViewMin, 0.5) * plotH;
+    const pyZero = toPy(0);
 
       // Grid
       ctx.strokeStyle = isDark ? 'rgba(148,163,184,0.12)' : 'rgba(15,23,42,0.08)';
@@ -494,12 +459,19 @@ export const MathCalculusEngine: React.FC<LabEngineProps> = ({
 
       ctx.restore();
       ctx.restore();
-      rafId = requestAnimationFrame(draw);
-    };
+  };
 
-    rafId = requestAnimationFrame(draw);
-    return () => cancelAnimationFrame(rafId);
-  }, [calc, method, showDeriv, playing, reduceMotion, isDark, x0, xLoBound, xHiBound]);
+  const viewport = useCanvasViewport({
+    playing: playing && !reduceMotion,
+    defaultWidth: 680,
+    defaultHeight: 390,
+    onFrame: renderFrame,
+  });
+
+  useEffect(() => {
+    viewport.redraw();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [calc, method, showDeriv, isDark, x0, xLoBound, xHiBound]);
 
   const scrubFromClientX = (clientX: number, target: HTMLCanvasElement) => {
     const rect = target.getBoundingClientRect();
@@ -562,7 +534,9 @@ export const MathCalculusEngine: React.FC<LabEngineProps> = ({
             type="button"
             onClick={() => {
               setPlaying(false);
+              sweepRef.current = 0;
               setLocalX0(1);
+              viewport.resetClock();
             }}
             className={`rounded-lg p-1.5 text-xs ${isDark ? 'bg-slate-800 hover:bg-slate-700' : 'bg-slate-100 hover:bg-slate-200'}`}
             title="Đặt lại"
@@ -572,9 +546,9 @@ export const MathCalculusEngine: React.FC<LabEngineProps> = ({
         </div>
       </div>
 
-      <div ref={containerRef} className="relative h-[350px] sm:h-[400px] w-full overflow-hidden rounded-xl border border-sky-500/20">
+      <div ref={viewport.containerRef} className="relative h-[350px] sm:h-[400px] w-full overflow-hidden rounded-xl border border-sky-500/20">
         <canvas
-          ref={canvasRef}
+          ref={viewport.canvasRef}
           onPointerDown={(e) => {
             e.currentTarget.setPointerCapture(e.pointerId);
             dragRef.current = true;

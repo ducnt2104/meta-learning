@@ -580,6 +580,7 @@ pub async fn adjust_user_resources(
         users_col
             .update_one(doc! { "id": &target.id }, update)
             .await?;
+        state.cache.invalidate_user(&target.id).await;
     }
 
     // 2. Apply ACID wallet MLC / item grants / revocations if requested

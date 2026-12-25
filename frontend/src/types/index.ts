@@ -1,4 +1,6 @@
 export * from './v2';
+export * from './community';
+export * from './exams';
 import type {
   AntiCheatConfig,
   BreakdownEntry,
@@ -416,6 +418,7 @@ export interface ExamAnalytics {
   max: number;
   histogram: HistogramBin[];
   item_analysis: ItemAnalysisEntry[];
+  most_missed_questions?: import('./exams').MostMissedQuestion[];
   leaderboard: LeaderboardEntry[];
   cognitive_breakdown?: BreakdownEntry[];
   topic_breakdown?: BreakdownEntry[];
@@ -635,6 +638,8 @@ export interface LibraryManifestItem {
   is_verified?: boolean;
   verified_by?: string | null;
   is_hidden?: boolean;
+  is_completed?: boolean;
+  quiz_passed?: boolean;
   upvotes?: number;
   usage_count?: number;
   upvoted?: boolean;

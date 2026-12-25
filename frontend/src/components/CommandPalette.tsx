@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   ArrowRight,
@@ -10,30 +10,48 @@ import {
   Cpu,
   FilePlus2,
   FlaskConical,
+  FolderKanban,
   GraduationCap,
   HelpCircle,
+  History,
+  Inbox,
   KeyRound,
   LayoutDashboard,
+  Loader2,
   Lock,
   Maximize2,
+  MessageCircle,
   Search,
   Settings,
   ShieldCheck,
   ShoppingBag,
   SlidersHorizontal,
   Sparkles,
+  Target,
   Timer,
+  UserCircle2,
+  UserPlus,
   Users,
   X,
 } from 'lucide-react';
 import { useAuth } from '@/contexts/AuthContext';
 import { useEconomy } from '@/contexts/EconomyContext';
 import { FONT_SCALE_OPTIONS, THEME_CATALOG, useTheme } from '@/contexts/ThemeContext';
-import { getCachedLibraryManifest, saveLibraryManifest } from '@/lib/indexedDb';
-import { api, getExamsSummary } from '@/lib/api';
+import { getLoadedManifestEntries } from '@/labs-catalog/manifest';
+import { isAbortError } from '@/lib/aiLocalCache';
+import { globalSearch, type GlobalSearchResponse } from '@/lib/api';
+import {
+  buildGlobalSearchGroups,
+  filterQuickNavItems,
+  GROUP_LABELS,
+  normalizeLabUrl,
+  type PaletteGroupId,
+  type PaletteNavDestination,
+} from '@/lib/commandPaletteHelpers';
+import { getCachedLibraryManifest } from '@/lib/indexedDb';
 import { launchOnboardingTour } from './OnboardingTour';
 import { openHandbook } from './HandbookCornerWidget';
-import type { ClassItem, Exam, LibraryManifestItem } from '@/types';
+import type { LibraryManifestItem } from '@/types';
 
 interface CommandPaletteProps {
   open: boolean;
@@ -43,12 +61,56 @@ interface CommandPaletteProps {
 
 interface PaletteResult {
   id: string;
-  group: string;
+  groupId: PaletteGroupId;
+  groupLabel: string;
   label: string;
   meta?: string;
+  badge?: string;
   icon: React.ComponentType<{ className?: string }>;
   action: () => void;
 }
+
+const GROUP_ICON: Record<PaletteGroupId, React.ComponentType<{ className?: string }>> = {
+  lessons: FlaskConical,
+  public_exams: KeyRound,
+  my_exams: FolderKanban,
+  classes: Users,
+  shop_items: ShoppingBag,
+  chat_rooms: MessageCircle,
+  navigation: Compass,
+  utilities: Sparkles,
+};
+
+const NAV_ICON_MAP: Record<
+  PaletteNavDestination['iconKey'],
+  React.ComponentType<{ className?: string }>
+> = {
+  dashboard: LayoutDashboard,
+  profile: UserCircle2,
+  community: Users,
+  discover: Compass,
+  requests: UserPlus,
+  classes: GraduationCap,
+  chat: MessageCircle,
+  inbox: Inbox,
+  library: FlaskConical,
+  learn: Sparkles,
+  studio: BookOpen,
+  mistakes: BookOpenCheck,
+  quests: Target,
+  exams_public: ClipboardCheck,
+  exams_mine: FolderKanban,
+  exams_code: KeyRound,
+  exams_history: History,
+  exams_new: FilePlus2,
+  banks: BookMarked,
+  shop: ShoppingBag,
+  settings: Settings,
+  guide: HelpCircle,
+  about: Compass,
+  teacher: GraduationCap,
+  admin: ShieldCheck,
+};
 
 export function CommandPalette({ open, onClose, onOpenSettings }: CommandPaletteProps) {
   const navigate = useNavigate();
@@ -56,193 +118,173 @@ export function CommandPalette({ open, onClose, onOpenSettings }: CommandPalette
   const { settings, persistedTheme, updateSettings } = useTheme();
   const { isThemeOwned, equipItem } = useEconomy();
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   const [query, setQuery] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);
-  const [manifest, setManifest] = useState<LibraryManifestItem[]>([]);
-  const [myExams, setMyExams] = useState<Exam[]>([]);
-  const [myClasses, setMyClasses] = useState<ClassItem[]>([]);
+  const [cachedManifest, setCachedManifest] = useState<LibraryManifestItem[]>([]);
+  const [serverSearch, setServerSearch] = useState<GlobalSearchResponse | null>(null);
+  const [searching, setSearching] = useState(false);
 
+  const go = useCallback(
+    (to: string) => {
+      navigate(to);
+      onClose();
+    },
+    [navigate, onClose]
+  );
+
+  // Reset state & warm local manifest cache when opened
   useEffect(() => {
     if (!open) return;
     setQuery('');
     setSelectedIndex(0);
+    setServerSearch(null);
+    setSearching(false);
     inputRef.current?.focus();
 
-    getCachedLibraryManifest()
+    let alive = true;
+    void getCachedLibraryManifest()
       .then((cached) => {
-        if (cached.length > 0) setManifest(cached);
+        if (alive && cached.length > 0) setCachedManifest(cached);
       })
-      .catch(() => {});
-
-    api
-      .get<LibraryManifestItem[] | { items?: LibraryManifestItem[] }>('/api/library/manifest', { skipAuth: true })
-      .then((res) => {
-        const list = Array.isArray(res) ? res : res?.items || [];
-        if (list.length > 0) {
-          setManifest(list);
-          saveLibraryManifest(list).catch(() => {});
-        }
-      })
-      .catch(() => {});
-
-    if (isAuthenticated) {
-      Promise.allSettled([
-        getExamsSummary({ limit: 30, include_questions: false }),
-        api.get<ClassItem[] | { classes?: ClassItem[] }>('/api/classes'),
-      ]).then(([exRes, clsRes]) => {
-        if (exRes.status === 'fulfilled') {
-          setMyExams(exRes.value.items);
-        }
-        if (clsRes.status === 'fulfilled') {
-          const v = clsRes.value;
-          setMyClasses(Array.isArray(v) ? v : v?.classes || []);
-        }
+      .catch((err) => {
+        console.warn('CommandPalette cache warm skipped:', err);
       });
+
+    return () => {
+      alive = false;
+    };
+  }, [open]);
+
+  // Live debounced (180ms + AbortController) global search across all 6 backend groups
+  useEffect(() => {
+    if (!open) return;
+    const trimmed = query.trim();
+    if (!trimmed) {
+      setServerSearch(null);
+      setSearching(false);
+      return;
     }
-  }, [open, isAuthenticated]);
 
-  const go = (to: string) => {
-    navigate(to);
-    onClose();
-  };
+    const controller = new AbortController();
+    setSearching(true);
+    const timer = window.setTimeout(() => {
+      void globalSearch(trimmed, 6, controller.signal)
+        .then((res) => {
+          if (!controller.signal.aborted) {
+            setServerSearch(res);
+          }
+        })
+        .catch((err) => {
+          if (!isAbortError(err) && !controller.signal.aborted) {
+            setServerSearch(null);
+          }
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) {
+            setSearching(false);
+          }
+        });
+    }, 180);
 
-  const trimmed = query.trim();
-  const lower = trimmed.toLowerCase();
-  const normalizedCode = trimmed.replace(/\s+/g, '-');
-  const looksLikeRoomCode = trimmed.length >= 3 && !trimmed.includes(' ') && /^[a-zA-Z0-9_-]+$/.test(trimmed);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [open, query]);
+
+  const localLabs = useMemo(() => (open ? getLoadedManifestEntries() : []), [open]);
 
   const results = useMemo<PaletteResult[]>(() => {
     const out: PaletteResult[] = [];
+    const trimmed = query.trim();
+    const lower = trimmed.toLowerCase();
 
-    if (looksLikeRoomCode) {
-      out.push({
-        id: `room-${normalizedCode}`,
-        group: 'Vào nhanh phòng thi',
-        label: `Mở phòng thi mã ${normalizedCode.toUpperCase()}`,
-        meta: 'Nhấn Enter để vào ngay',
-        icon: KeyRound,
-        action: () => go(`/exam/${encodeURIComponent(normalizedCode)}`),
-      });
-    }
-
-    // Real user exams
-    const matchedExams = myExams
-      .filter(
-        (ex) =>
-          !lower ||
-          ex.title.toLowerCase().includes(lower) ||
-          (ex.share_code || '').toLowerCase().includes(lower) ||
-          (ex.subject || '').toLowerCase().includes(lower)
-      )
-      .slice(0, 4);
-    for (const ex of matchedExams) {
-      out.push({
-        id: `exam-${ex.id}`,
-        group: 'Đề thi của bạn',
-        label: ex.title,
-        meta: `Mã: ${ex.share_code}${ex.subject ? ` · ${ex.subject}` : ''}`,
-        icon: ClipboardCheck,
-        action: () => go(`/exam/${encodeURIComponent(ex.share_code)}`),
-      });
-    }
-
-    // Real user classes
-    const matchedClasses = myClasses
-      .filter(
-        (cls) =>
-          !lower ||
-          cls.name.toLowerCase().includes(lower) ||
-          (cls.join_code || '').toLowerCase().includes(lower) ||
-          (cls.subject || '').toLowerCase().includes(lower)
-      )
-      .slice(0, 4);
-    for (const cls of matchedClasses) {
-      out.push({
-        id: `class-${cls.id}`,
-        group: 'Lớp học của bạn',
-        label: cls.name,
-        meta: `Mã lớp: ${cls.join_code}`,
-        icon: Users,
-        action: () => go(`/classes/${encodeURIComponent(cls.id)}`),
-      });
-    }
-
-    // Real Library 2D/3D models & lessons
-    const matchedLibs = manifest
-      .filter((item) => {
-        if (!lower) return true;
-        const hay = `${item.title} ${item.subject} ${item.grade || ''} ${item.description || ''}`.toLowerCase();
-        return hay.includes(lower);
-      })
-      .slice(0, lower ? 6 : 3);
-    for (const item of matchedLibs) {
-      out.push({
-        id: `lib-${item.id}`,
-        group: 'Thư viện & Mô hình 2D/3D',
-        label: item.title,
-        meta: `${item.subject}${item.grade || item.grade_level ? ` · ${item.grade || item.grade_level}` : ''}`,
-        icon: FlaskConical,
-        action: () => go(`/library?open=${encodeURIComponent(item.slug || item.id)}`),
-      });
-    }
-
-    // Navigation items
-    const navItems: Array<{ label: string; to: string; icon: React.ComponentType<{ className?: string }> }> = [
-      { label: 'Cửa hàng MetaLearn Coin', to: '/shop', icon: ShoppingBag },
-      { label: 'Thư viện Học liệu & Mô hình 2D/3D', to: '/library', icon: BookOpen },
-      { label: 'Học thích ứng AI', to: '/learn', icon: Sparkles },
-      { label: 'Vào phòng thi bằng mã', to: '/join', icon: KeyRound },
-      { label: 'Hướng dẫn sử dụng', to: '/guide', icon: HelpCircle },
-      { label: 'Giới thiệu MetaLearn AI', to: '/about', icon: Compass },
-      { label: 'Cài đặt giao diện & hồ sơ', to: '/settings', icon: Settings },
-    ];
-    if (isAuthenticated && user) {
-      navItems.unshift({
-        label: 'Tổng quan',
-        to: user.role === 'TEACHER' ? '/teacher' : '/dashboard',
-        icon: LayoutDashboard,
-      });
-      navItems.push(
-        { label: 'Lớp học', to: '/classes', icon: Users },
-        { label: 'Sổ tay câu sai', to: '/mistakes', icon: BookOpenCheck },
-        { label: 'Ngân hàng & Ma trận đề', to: '/banks', icon: BookMarked },
-        { label: 'Tạo đề thi mới', to: '/exams/new', icon: FilePlus2 }
-      );
-      if (user.role === 'TEACHER' || user.role === 'ADMIN') {
-        navItems.push({ label: 'Quản lý đề & Lớp (Giáo viên)', to: '/teacher', icon: GraduationCap });
-      }
-      if (user.role === 'ADMIN') {
-        navItems.push({ label: 'Quản trị hệ thống', to: '/admin', icon: ShieldCheck });
-      }
-    }
-
-    for (const nav of navItems) {
-      if (!lower || nav.label.toLowerCase().includes(lower)) {
+    // 1. Live 6-group search results (Server + local loaded labs + instant exam code shortcut)
+    if (trimmed) {
+      const grouped = buildGlobalSearchGroups(serverSearch, localLabs, trimmed);
+      for (const hit of grouped) {
         out.push({
-          id: `nav-${nav.to}-${nav.label}`,
-          group: 'Điều hướng nhanh',
-          label: nav.label,
-          icon: nav.icon,
-          action: () => go(nav.to),
+          id: hit.id,
+          groupId: hit.groupId,
+          groupLabel: hit.groupLabel,
+          label: hit.label,
+          meta: hit.meta,
+          badge: hit.badge,
+          icon: GROUP_ICON[hit.groupId],
+          action: () => go(hit.url),
+        });
+      }
+
+      // Offline fallback for cached community library manifest when backend search returned no lessons
+      if (!serverSearch?.lessons?.length && cachedManifest.length > 0) {
+        const matchedCached = cachedManifest
+          .filter((item) => {
+            const hay = `${item.title} ${item.subject} ${item.grade || ''} ${item.description || ''}`.toLowerCase();
+            return hay.includes(lower);
+          })
+          .slice(0, 4);
+        for (const item of matchedCached) {
+          out.push({
+            id: `cached-lib-${item.id}`,
+            groupId: 'lessons',
+            groupLabel: GROUP_LABELS.lessons,
+            label: item.title,
+            meta: [item.subject, item.grade || item.grade_level].filter(Boolean).join(' · '),
+            icon: FlaskConical,
+            action: () =>
+              go(normalizeLabUrl(`/library?lab=${encodeURIComponent(item.slug || item.id)}`)),
+          });
+        }
+      }
+    } else if (cachedManifest.length > 0) {
+      // Quick recent cached labs preview before typing
+      for (const item of cachedManifest.slice(0, 3)) {
+        out.push({
+          id: `recent-lib-${item.id}`,
+          groupId: 'lessons',
+          groupLabel: GROUP_LABELS.lessons,
+          label: item.title,
+          meta: [item.subject, item.grade || item.grade_level].filter(Boolean).join(' · '),
+          icon: FlaskConical,
+          action: () =>
+            go(normalizeLabUrl(`/library?lab=${encodeURIComponent(item.slug || item.id)}`)),
         });
       }
     }
 
-    // Quick utility commands
+    // 2. Complete Quick Navigation Destinations
+    const matchedNav = filterQuickNavItems(trimmed, isAuthenticated, user?.role);
+    const navSlice = trimmed ? matchedNav.slice(0, 10) : matchedNav.slice(0, 12);
+    for (const nav of navSlice) {
+      out.push({
+        id: nav.id,
+        groupId: 'navigation',
+        groupLabel: GROUP_LABELS.navigation,
+        label: nav.label,
+        meta: nav.to,
+        icon: NAV_ICON_MAP[nav.iconKey],
+        action: () => go(nav.to),
+      });
+    }
+
+    // 3. Quick Utility Commands
     const cmds = [
       {
         id: 'cmd-pomo-25',
         label: 'Bắt đầu đồng hồ tập trung 25 phút',
         icon: Timer,
         action: () => {
-          window.dispatchEvent(new CustomEvent('metalearn:start-pomodoro', { detail: { minutes: 25, brk: 5 } }));
+          window.dispatchEvent(
+            new CustomEvent('metalearn:start-pomodoro', { detail: { minutes: 25, brk: 5 } })
+          );
           onClose();
         },
       },
       {
         id: 'cmd-zen',
-        label: 'Bật / tắt Chế độ Tập trung sâu',
+        label: 'Bật / tắt Chế độ Tập trung sâu (Zen Mode)',
         icon: Maximize2,
         action: () => {
           window.dispatchEvent(new CustomEvent('metalearn:toggle-zen'));
@@ -272,7 +314,8 @@ export function CommandPalette({ open, onClose, onOpenSettings }: CommandPalette
       if (!lower || cmd.label.toLowerCase().includes(lower)) {
         out.push({
           id: cmd.id,
-          group: 'Tiện ích nhanh',
+          groupId: 'utilities',
+          groupLabel: GROUP_LABELS.utilities,
           label: cmd.label,
           icon: cmd.icon,
           action: cmd.action,
@@ -281,11 +324,11 @@ export function CommandPalette({ open, onClose, onOpenSettings }: CommandPalette
     }
 
     return out;
-  }, [looksLikeRoomCode, normalizedCode, myExams, myClasses, manifest, lower, isAuthenticated, user]);
+  }, [query, serverSearch, localLabs, cachedManifest, isAuthenticated, user?.role, go, onClose]);
 
   useEffect(() => {
     setSelectedIndex(0);
-  }, [query, open]);
+  }, [query, open, results.length]);
 
   useEffect(() => {
     if (!open) return;
@@ -298,7 +341,9 @@ export function CommandPalette({ open, onClose, onOpenSettings }: CommandPalette
         setSelectedIndex((idx) => (results.length > 0 ? (idx + 1) % results.length : 0));
       } else if (e.key === 'ArrowUp') {
         e.preventDefault();
-        setSelectedIndex((idx) => (results.length > 0 ? (idx - 1 + results.length) % results.length : 0));
+        setSelectedIndex((idx) =>
+          results.length > 0 ? (idx - 1 + results.length) % results.length : 0
+        );
       } else if (e.key === 'Enter' && results[selectedIndex]) {
         e.preventDefault();
         results[selectedIndex].action();
@@ -308,14 +353,27 @@ export function CommandPalette({ open, onClose, onOpenSettings }: CommandPalette
     return () => window.removeEventListener('keydown', onKey);
   }, [open, onClose, results, selectedIndex]);
 
+  // Keep active keyboard selection scrolled into view
+  useEffect(() => {
+    if (!open) return;
+    const node = itemRefs.current[selectedIndex];
+    if (node && typeof node.scrollIntoView === 'function') {
+      node.scrollIntoView({ block: 'nearest' });
+    }
+  }, [open, selectedIndex]);
+
   if (!open) return null;
 
-  // Group results preserving order
-  const groups: Array<{ name: string; items: Array<{ item: PaletteResult; flatIndex: number }> }> = [];
+  // Group results preserving section order
+  const groups: Array<{
+    groupId: PaletteGroupId;
+    name: string;
+    items: Array<{ item: PaletteResult; flatIndex: number }>;
+  }> = [];
   results.forEach((item, flatIndex) => {
-    let g = groups.find((x) => x.name === item.group);
+    let g = groups.find((x) => x.groupId === item.groupId);
     if (!g) {
-      g = { name: item.group, items: [] };
+      g = { groupId: item.groupId, name: item.groupLabel, items: [] };
       groups.push(g);
     }
     g.items.push({ item, flatIndex });
@@ -323,26 +381,39 @@ export function CommandPalette({ open, onClose, onOpenSettings }: CommandPalette
 
   return (
     <div
-      className="no-print fixed inset-0 z-[95] flex items-start justify-center bg-zinc-950/60 px-4 pt-[9vh]"
+      className="no-print fixed inset-0 z-[95] flex items-start justify-center bg-zinc-950/60 px-2.5 pt-[7vh] sm:px-4 sm:pt-[9vh]"
       onClick={onClose}
       role="dialog"
       aria-modal="true"
-      aria-label="Tìm nhanh và điều hướng"
+      aria-label="Tìm nhanh toàn hệ thống và điều hướng"
     >
       <div
         className="w-full max-w-xl overflow-hidden rounded-2xl border border-line bg-surface text-ink shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Search Input */}
-        <div className="flex items-center gap-3 border-b border-line px-4 py-3">
-          <Search className="h-4 w-4 shrink-0 text-ink-muted" />
+        <div className="flex items-center gap-2.5 border-b border-line px-3.5 py-3 sm:px-4">
+          {searching ? (
+            <Loader2 className="h-4 w-4 shrink-0 animate-spin text-accent-600" />
+          ) : (
+            <Search className="h-4 w-4 shrink-0 text-ink-muted" />
+          )}
           <input
             ref={inputRef}
-            className="w-full bg-transparent text-sm text-ink placeholder:text-ink-muted focus:outline-none"
+            className="min-w-0 flex-1 bg-transparent text-sm text-ink placeholder:text-ink-muted focus:outline-none"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Tìm bài học, mô hình 2D/3D, lớp học hoặc nhập mã phòng thi..."
+            placeholder="Tìm bài học, mô phỏng, mã đề, lớp học, cửa hàng, phòng chat..."
           />
+          {query && (
+            <button
+              type="button"
+              onClick={() => setQuery('')}
+              className="rounded-md px-1.5 py-0.5 text-[11px] font-medium text-ink-muted hover:bg-surface-muted hover:text-ink"
+            >
+              Xóa
+            </button>
+          )}
           <button
             type="button"
             onClick={onClose}
@@ -354,45 +425,68 @@ export function CommandPalette({ open, onClose, onOpenSettings }: CommandPalette
         </div>
 
         {/* Results */}
-        <div className="max-h-[58vh] overflow-y-auto p-2 space-y-3">
+        <div className="max-h-[60vh] space-y-3 overflow-y-auto p-2">
           {groups.length === 0 ? (
-            <p className="py-8 text-center text-xs text-ink-muted">Không tìm thấy mục phù hợp.</p>
+            <p className="py-8 text-center text-xs text-ink-muted">
+              {searching
+                ? 'Đang tìm kiếm trên toàn hệ thống...'
+                : 'Không tìm thấy kết quả phù hợp. Thử từ khóa ngắn hơn hoặc nhập mã đề thi.'}
+            </p>
           ) : (
-            groups.map((g) => (
-              <div key={g.name} className="px-1">
-                <p className="mb-1 px-2.5 text-[11px] font-semibold uppercase tracking-wide text-ink-muted">
-                  {g.name}
-                </p>
-                <div className="space-y-0.5">
-                  {g.items.map(({ item, flatIndex }) => {
-                    const Icon = item.icon;
-                    const active = flatIndex === selectedIndex;
-                    return (
-                      <button
-                        key={item.id}
-                        type="button"
-                        onMouseEnter={() => setSelectedIndex(flatIndex)}
-                        onClick={item.action}
-                        className={`flex w-full items-center justify-between gap-3 rounded-xl px-3 py-2 text-left text-sm ${
-                          active
-                            ? 'bg-accent-50 text-accent-800 dark:bg-accent-950/60 dark:text-accent-200'
-                            : 'text-ink hover:bg-surface-muted'
-                        }`}
-                      >
-                        <div className="flex min-w-0 items-center gap-2.5">
-                          <Icon className="h-4 w-4 shrink-0 text-accent-600" />
-                          <div className="min-w-0">
-                            <p className="truncate font-medium">{item.label}</p>
-                            {item.meta && <p className="truncate text-[11px] text-ink-muted">{item.meta}</p>}
+            groups.map((g) => {
+              const GroupIcon = GROUP_ICON[g.groupId];
+              return (
+                <div key={g.groupId} className="px-1">
+                  <p className="mb-1 flex items-center gap-1.5 px-2.5 text-[11px] font-semibold uppercase tracking-wide text-ink-muted">
+                    <GroupIcon className="h-3 w-3 text-accent-600" />
+                    <span className="truncate">{g.name}</span>
+                    <span className="ml-auto font-mono text-[10px] opacity-70">
+                      {g.items.length}
+                    </span>
+                  </p>
+                  <div className="space-y-0.5">
+                    {g.items.map(({ item, flatIndex }) => {
+                      const Icon = item.icon;
+                      const active = flatIndex === selectedIndex;
+                      return (
+                        <button
+                          key={item.id}
+                          ref={(el) => {
+                            itemRefs.current[flatIndex] = el;
+                          }}
+                          type="button"
+                          onMouseEnter={() => setSelectedIndex(flatIndex)}
+                          onClick={item.action}
+                          className={`flex w-full items-center justify-between gap-2.5 rounded-xl px-3 py-2 text-left text-sm transition-colors ${
+                            active
+                              ? 'bg-accent-50 text-accent-800 dark:bg-accent-950/60 dark:text-accent-200'
+                              : 'text-ink hover:bg-surface-muted'
+                          }`}
+                        >
+                          <div className="flex min-w-0 items-center gap-2.5">
+                            <Icon className="h-4 w-4 shrink-0 text-accent-600" />
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5">
+                                <p className="truncate font-medium">{item.label}</p>
+                                {item.badge && (
+                                  <span className="shrink-0 rounded-full bg-accent-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-accent-700 dark:text-accent-300">
+                                    {item.badge}
+                                  </span>
+                                )}
+                              </div>
+                              {item.meta && (
+                                <p className="truncate text-[11px] text-ink-muted">{item.meta}</p>
+                              )}
+                            </div>
                           </div>
-                        </div>
-                        <ArrowRight className="h-3.5 w-3.5 shrink-0 opacity-60" />
-                      </button>
-                    );
-                  })}
+                          <ArrowRight className="h-3.5 w-3.5 shrink-0 opacity-60" />
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
-              </div>
-            ))
+              );
+            })
           )}
 
           {/* Quick Owned Themes + Font Scales + Low-Spec */}
@@ -415,7 +509,7 @@ export function CommandPalette({ open, onClose, onOpenSettings }: CommandPalette
               )}
             </div>
 
-            <div className="grid max-h-40 grid-cols-2 gap-1.5 overflow-y-auto pr-0.5 sm:grid-cols-4">
+            <div className="grid max-h-36 grid-cols-2 gap-1.5 overflow-y-auto pr-0.5 sm:grid-cols-4">
               {THEME_CATALOG.map((t) => {
                 const owned = t.free || isThemeOwned(t.id);
                 const active = owned && persistedTheme === t.id;
@@ -492,7 +586,7 @@ export function CommandPalette({ open, onClose, onOpenSettings }: CommandPalette
           </div>
         </div>
 
-        <div className="flex items-center justify-between border-t border-line bg-surface-muted/50 px-4 py-2 text-[11px] text-ink-muted">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line bg-surface-muted/50 px-3.5 py-2 text-[11px] text-ink-muted sm:px-4">
           <span>↑↓ chọn • Enter mở • Esc đóng</span>
           <span className="font-mono">Ctrl + K</span>
         </div>

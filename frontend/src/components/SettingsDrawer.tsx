@@ -23,6 +23,7 @@ import { useEconomy } from '@/contexts/EconomyContext';
 import {
   BORDER_RADIUS_OPTIONS,
   FONT_SCALE_OPTIONS,
+  PERFORMANCE_MODE_OPTIONS,
   THEME_CATALOG,
   useTheme,
   type FontFamilyOption,
@@ -80,8 +81,16 @@ export function writeAudioMixerPrefs(prefs: LocalAudioMixerPrefs): void {
 
 export function SettingsDrawer({ open, onClose }: SettingsDrawerProps) {
   const navigate = useNavigate();
-  const { settings, persistedTheme, isDark, updateSettings, setBorderRadius, resetSettings } =
-    useTheme();
+  const {
+    settings,
+    persistedTheme,
+    isDark,
+    updateSettings,
+    setBorderRadius,
+    resetSettings,
+    performanceMode,
+    setPerformanceMode,
+  } = useTheme();
   const {
     isThemeOwned,
     equipItem,
@@ -417,11 +426,37 @@ export function SettingsDrawer({ open, onClose }: SettingsDrawerProps) {
             </div>
           </section>
 
-          {/* Reduce Motion & Low-Spec */}
-          <section className="space-y-2.5 border-t border-line pt-5">
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-ink-muted">
-              Hiệu năng & Trợ năng
+          {/* Performance Mode, Reduce Motion & Low-Spec */}
+          <section className="space-y-3 border-t border-line pt-5">
+            <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-ink-muted">
+              <Cpu className="h-3.5 w-3.5" /> Hiệu năng & Trợ năng
             </h3>
+
+            <div className="space-y-1.5">
+              <p className="text-[11px] font-semibold text-ink-secondary">Chế độ hiệu năng</p>
+              <div className="grid grid-cols-3 gap-2" role="radiogroup" aria-label="Chế độ hiệu năng">
+                {PERFORMANCE_MODE_OPTIONS.map((opt) => {
+                  const active = performanceMode === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      onClick={() => setPerformanceMode(opt.id)}
+                      className={`rounded-xl border px-2.5 py-2 text-left transition-colors ${
+                        active
+                          ? 'border-accent-600 bg-accent-50 text-accent-700 dark:bg-accent-950/50 dark:text-accent-300'
+                          : 'border-line text-ink-secondary hover:bg-surface-muted'
+                      }`}
+                    >
+                      <p className="text-xs font-semibold">{opt.label}</p>
+                      <p className="mt-0.5 text-[10px] leading-snug opacity-80">{opt.hint}</p>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
 
             <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-line p-3">
               <div>

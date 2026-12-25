@@ -661,12 +661,17 @@ export interface StudentSearchHit {
 }
 
 export interface AddStudentResponse {
-  added: boolean;
-  student: StudentSearchHit;
+  ok?: boolean;
+  added?: boolean;
+  invited?: boolean;
+  student?: StudentSearchHit;
+  request?: import('./community').MembershipRequestDoc;
+  message?: string;
 }
 
 export interface ImportStudentsFileResponse {
   imported_count: number;
+  invited_count?: number;
   skipped: number;
   skipped_count?: number;
   skipped_details?: Array<{ row?: number; identifier?: string; reason?: string }>;
@@ -1011,12 +1016,13 @@ export interface EquippedLoadout {
   avatar_frame?: string | null;
   theme?: string | null;
   custom_avatar_url?: string | null;
-  /** v3.0 extended personalization & companion slots */
+  /** v3.0+ extended personalization & companion slots */
   banner?: string | null;
   chat_bubble?: string | null;
   stickers?: string[];
   pet_id?: string | null;
   bgm_pack?: string | null;
+  animated_theme?: string | null;
 }
 
 export interface StudyPetState {
@@ -1056,6 +1062,7 @@ export interface UserWallet {
   user_id?: string;
   balance: number;
   total_earned: number;
+  exp?: number;
   daily_streak: number;
   last_checkin_date?: string | null;
   owned_items: string[];
@@ -1541,15 +1548,33 @@ export function formatMilli(milli: number | null | undefined): string {
 // Phase 3 & 5 — Chat, Quests, Knowledge Radar & Public Profile
 // ============================================================
 
-export type ChatChannelKind = 'community' | 'subject' | 'classroom' | 'dm';
+export type ChatChannelKind =
+  | 'community'
+  | 'subject'
+  | 'classroom'
+  | 'dm'
+  | 'group'
+  | 'study_room';
 
 export interface ChatChannel {
   id: string;
   kind: ChatChannelKind | string;
   name: string;
   subject?: string | null;
+  grade?: string | null;
   classroom_id?: string | null;
   description?: string | null;
+  owner_id?: string | null;
+  moderator_ids?: string[];
+  member_ids?: string[];
+  member_count?: number;
+  banned_users?: import('./community').RoomBanEntry[];
+  is_public?: boolean;
+  join_mode?: import('./community').JoinMode | string;
+  is_locked?: boolean;
+  slow_mode_sec?: number;
+  is_disbanded?: boolean;
+  my_role?: import('./community').RoomRole | 'ADMIN' | string | null;
   peer_user_id?: string | null;
   peer_name?: string | null;
   peer_avatar?: string | null;
@@ -1599,9 +1624,12 @@ export interface ChatMessageItem {
   sender_title?: string | null;
   sender_chat_bubble?: string | null;
   content: string;
+  sticker_id?: string | null;
   share_card?: ChatShareCard | null;
   lucky_mlc?: ChatLuckyMlcMeta | null;
   reactions?: Record<string, string[]>;
+  client_msg_id?: string | null;
+  clientMsgId?: string | null;
   created_at: string;
   created_at_ms?: number;
 }
@@ -1680,6 +1708,20 @@ export interface PublicProfileActivityDay {
   level?: 0 | 1 | 2 | 3 | 4;
 }
 
+export interface PublicProfilePetBuffs {
+  pet_id?: string;
+  stage?: number;
+  rarity?: string;
+  mlcBonusPct?: number;
+  mlc_bonus_pct?: number;
+  expBonusPct?: number;
+  exp_bonus_pct?: number;
+  streakShield?: boolean;
+  streak_shield?: boolean;
+  wrongReviewReminder?: boolean;
+  wrong_review_reminder?: boolean;
+}
+
 export interface PublicProfileResponse {
   id: string;
   username: string;
@@ -1696,7 +1738,10 @@ export interface PublicProfileResponse {
   total_labs_completed?: number;
   total_mistakes_mastered?: number;
   equipped: EquippedLoadout;
+  pet_id?: string | null;
   pet_state?: StudyPetState | null;
+  pet_buffs?: PublicProfilePetBuffs | null;
+  petBuffs?: PublicProfilePetBuffs | null;
   activity_heatmap: PublicProfileActivityDay[];
   joined_at?: string;
 }

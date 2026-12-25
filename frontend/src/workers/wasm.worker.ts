@@ -186,6 +186,112 @@ function jsFuzzySearch(itemsJson: string, query: string, subjectFilter: string, 
   return { results, total: results.length, elapsed_us };
 }
 
+function jsSearchCatalogItems(
+  itemsJson: string,
+  query: string,
+  filtersJson: string
+) {
+  const t0 = performance.now();
+  let items: Array<Record<string, unknown>> = [];
+  let filters: Record<string, unknown> = {};
+  try {
+    items = JSON.parse(itemsJson);
+  } catch {
+    return { ids: [], total: 0, elapsed_us: 0 };
+  }
+  try {
+    filters = filtersJson ? JSON.parse(filtersJson) : {};
+  } catch {
+    filters = {};
+  }
+
+  const qFold = foldVi(query);
+  const qTokens = qFold ? qFold.split(' ').filter(Boolean) : [];
+  const catFilter = typeof filters.category === 'string' ? foldVi(filters.category) : '';
+  const rarityFilter = typeof filters.rarity === 'string' ? foldVi(filters.rarity) : '';
+  const tagFilter = typeof filters.tag === 'string' ? foldVi(filters.tag) : '';
+  const limit = typeof filters.limit === 'number' && filters.limit > 0 ? filters.limit : 0;
+
+  const scored: Array<{ id: string; score: number }> = [];
+  for (const item of items) {
+    const id = String(item.id ?? '');
+    if (!id) continue;
+
+    if (catFilter && catFilter !== 'all' && foldVi(String(item.category ?? '')) !== catFilter) {
+      continue;
+    }
+    if (rarityFilter && rarityFilter !== 'all' && foldVi(String(item.rarity ?? '')) !== rarityFilter) {
+      continue;
+    }
+    if (tagFilter && tagFilter !== 'all') {
+      const tagsStr = foldVi(joinKeywords(item.tags));
+      if (!tagsStr.includes(tagFilter)) continue;
+    }
+
+    if (!qFold) {
+      scored.push({ id, score: 1 });
+      continue;
+    }
+
+    const nameFold = foldVi(String(item.name ?? item.title ?? ''));
+    const descFold = foldVi(String(item.description ?? ''));
+    const catFold = foldVi(String(item.categoryLabel ?? item.category ?? ''));
+    const rarFold = foldVi(String(item.rarityLabel ?? item.rarity ?? ''));
+    const tagsFold = foldVi(joinKeywords(item.tags));
+
+    let score = 0;
+    if (nameFold === qFold) score += 120;
+    else if (nameFold.startsWith(qFold)) score += 95;
+    else if (nameFold.includes(qFold)) score += 80;
+    if (tagsFold.includes(qFold)) score += 50;
+    if (catFold.includes(qFold) || rarFold.includes(qFold)) score += 35;
+    if (descFold.includes(qFold)) score += 25;
+
+    let matchedTokens = 0;
+    let allTokensMatched = true;
+    for (const tok of qTokens) {
+      if (nameFold.includes(tok)) {
+        score += 18;
+        matchedTokens += 1;
+      } else if (tagsFold.includes(tok)) {
+        score += 12;
+        matchedTokens += 1;
+      } else if (catFold.includes(tok) || rarFold.includes(tok) || descFold.includes(tok)) {
+        score += 8;
+        matchedTokens += 1;
+      } else {
+        allTokensMatched = false;
+      }
+    }
+    // Enforce AND semantics for multi-word queries so partial token hits don't pollute results
+    if (qTokens.length > 1 && !allTokensMatched && score < 50) {
+      score = 0;
+    } else if (allTokensMatched && qTokens.length > 1) {
+      score += 20;
+    } else if (qTokens.length === 1 && matchedTokens === 0 && score < 25) {
+      score = 0;
+    }
+
+    if (score === 0 && qFold.length >= 3) {
+      const sub = subsequenceScore(qFold.replace(/\s+/g, ''), nameFold.replace(/\s+/g, ''));
+      if (sub > 0) score += sub;
+    }
+
+    if (score > 0) scored.push({ id, score });
+  }
+
+  if (qFold) {
+    scored.sort((a, b) => b.score - a.score);
+  }
+  const sliced = limit > 0 ? scored.slice(0, limit) : scored;
+  const elapsed_us = Math.max(1, Math.round((performance.now() - t0) * 1000));
+  return {
+    ids: sliced.map((s) => s.id),
+    total: scored.length,
+    elapsed_us,
+  };
+}
+
 function jsCompressJson(jsonStr: string) {
   const enc = new TextEncoder();
   const original_bytes = enc.encode(jsonStr).length;
@@ -293,7 +399,16 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       }
     }
 
-    // Worker-side JS fallback for new v2 exports (existing 6 fall back to main-thread TS if WASM absent)
+    // Worker-side JS fallback for new v2/v4 exports (existing 6 fall back to main-thread TS if WASM absent)
+    if (fn === 'search_catalog_items') {
+      const data = jsSearchCatalogItems(
+        String(args[0] || '[]'),
+        String(args[1] || ''),
+        String(args[2] || '{}')
+      );
+      self.postMessage({ id, ok: true, mode, data });
+      return;
+    }
     if (fn === 'fuzzy_search_library') {
       const data = jsFuzzySearch(String(args[0]), String(args[1]), String(args[2]), String(args[3]));
       self.postMessage({ id, ok: true, mode: 'js', data });

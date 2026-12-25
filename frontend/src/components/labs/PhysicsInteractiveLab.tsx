@@ -1,12 +1,44 @@
-import { useEffect, useRef, useState } from 'react';
-import { Pause, Play } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Pause, Play, RotateCcw, Sparkles } from 'lucide-react';
+import { MathText } from '@/components/MathText';
+import { useCanvasViewport, type CanvasFrameInfo } from '@/hooks/useCanvasViewport';
+import { clamp, safeDiv, safeMod, sanitizeFinite } from './labMath';
+import { LabQuickQuizCard, type QuickQuizQuestion } from './LabQuickQuizCard';
 
 type SimMode = 'circuit' | 'oscillation' | 'optics' | 'projectile' | 'wave';
+
+interface PhysicsPreset {
+  label: string;
+  apply: () => void;
+}
+
+const PHYSICS_QUIZ: QuickQuizQuestion[] = [
+  {
+    id: 'phys-legacy-q1',
+    question: 'Khi mắc song song hai điện trở $R_1 = 6\\,\\Omega$ và $R_2 = 12\\,\\Omega$ vào nguồn $U = 12\\,\\text{V}$, điện trở tương đương $R_{\\text{tđ}}$ bằng bao nhiêu?',
+    options: ['$18\\,\\Omega$', '$9\\,\\Omega$', '$4\\,\\Omega$', '$3\\,\\Omega$'],
+    answerIndex: 2,
+    explanation: 'Với mạch song song: $R_{\\text{tđ}} = \\frac{R_1 R_2}{R_1 + R_2} = \\frac{6 \\cdot 12}{6 + 12} = 4\\,\\Omega$.',
+  },
+  {
+    id: 'phys-legacy-q2',
+    question: 'Trong chuyển động ném xiên (bỏ qua sức cản không khí), góc ném $\\alpha$ nào cho tầm xa $L$ lớn nhất với cùng vận tốc ban đầu $v_0$?',
+    options: ['$30^\\circ$', '$45^\\circ$', '$60^\\circ$', '$75^\\circ$'],
+    answerIndex: 1,
+    explanation: 'Tầm xa $L = \\frac{v_0^2 \\sin(2\\alpha)}{g}$ đạt cực đại khi $\\sin(2\\alpha) = 1 \\Leftrightarrow \\alpha = 45^\\circ$.',
+  },
+  {
+    id: 'phys-legacy-q3',
+    question: 'Một sóng cơ có bước sóng $\\lambda = 1.4\\,\\text{m}$ và tần số $f = 2.0\\,\\text{Hz}$. Tốc độ truyền sóng $v$ bằng bao nhiêu?',
+    options: ['$0.7\\,\\text{m/s}$', '$1.4\\,\\text{m/s}$', '$2.8\\,\\text{m/s}$', '$3.4\\,\\text{m/s}$'],
+    answerIndex: 2,
+    explanation: 'Áp dụng công thức truyền sóng $v = \\lambda \\cdot f = 1.4 \\times 2.0 = 2.8\\,\\text{m/s}$.',
+  },
+];
 
 export default function PhysicsInteractiveLab() {
   const [mode, setMode] = useState<SimMode>('circuit');
   const [paused, setPaused] = useState(false);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   // Circuit (Series / Parallel / Ohm's law)
   const [topology, setTopology] = useState<'series' | 'parallel'>('parallel');
@@ -34,44 +66,64 @@ export default function PhysicsInteractiveLab() {
   const [waveFreq, setWaveFreq] = useState(1.2);
   const [wavelength, setWavelength] = useState(140);
 
-  // Real physical calculations
-  const rEq = topology === 'series' ? r1 + r2 : (r1 * r2) / (r1 + r2);
-  const totalI = voltage / rEq;
-  const i1 = topology === 'series' ? totalI : voltage / r1;
-  const i2 = topology === 'series' ? totalI : voltage / r2;
-  const power = voltage * totalI;
+  // Finite-safe physical calculations (zero NaN / div-by-zero)
+  const safeR1 = Math.max(0.5, sanitizeFinite(r1, 6));
+  const safeR2 = Math.max(0.5, sanitizeFinite(r2, 12));
+  const safeVoltage = clamp(sanitizeFinite(voltage, 12), 0, 120);
+  const rEq =
+    topology === 'series'
+      ? safeR1 + safeR2
+      : safeDiv(safeR1 * safeR2, safeR1 + safeR2, 1);
+  const totalI = safeDiv(safeVoltage, rEq, 0);
+  const i1 = topology === 'series' ? totalI : safeDiv(safeVoltage, safeR1, 0);
+  const i2 = topology === 'series' ? totalI : safeDiv(safeVoltage, safeR2, 0);
+  const power = safeVoltage * totalI;
 
-  const effF = lensType === 'converging' ? focal : -focal;
-  const denom = objDist - effF;
-  const imgDist = Math.abs(denom) < 2 ? Infinity : (objDist * effF) / denom;
-  const magnification = Number.isFinite(imgDist) ? -imgDist / objDist : Infinity;
+  const safeFocal = Math.max(20, sanitizeFinite(focal, 120));
+  const safeObjDist = Math.max(10, sanitizeFinite(objDist, 210));
+  const effF = lensType === 'converging' ? safeFocal : -safeFocal;
+  const denom = safeObjDist - effF;
+  const imgDist =
+    Math.abs(denom) < 2 ? Number.POSITIVE_INFINITY : safeDiv(safeObjDist * effF, denom, 0);
+  const magnification = Number.isFinite(imgDist)
+    ? safeDiv(-imgDist, safeObjDist, 0)
+    : Number.POSITIVE_INFINITY;
 
-  const launchRad = (launchDeg * Math.PI) / 180;
-  const vx = v0 * Math.cos(launchRad);
-  const vy = v0 * Math.sin(launchRad);
-  const flightTime = (2 * vy) / gravity;
-  const maxHeight = (vy * vy) / (2 * gravity);
+  const safeV0 = clamp(sanitizeFinite(v0, 22), 1, 100);
+  const safeLaunchDeg = clamp(sanitizeFinite(launchDeg, 45), 5, 89);
+  const safeGravity = Math.max(0.5, sanitizeFinite(gravity, 9.8));
+  const launchRad = (safeLaunchDeg * Math.PI) / 180;
+  const vx = safeV0 * Math.cos(launchRad);
+  const vy = safeV0 * Math.sin(launchRad);
+  const flightTime = safeDiv(2 * vy, safeGravity, 0);
+  const maxHeight = safeDiv(vy * vy, 2 * safeGravity, 0);
   const rangeDist = vx * flightTime;
 
-  const waveSpeed = (wavelength / 100) * waveFreq; // m/s assuming 100px = 1m
-  const wavePeriod = 1 / waveFreq;
+  const safeOmega = Math.max(0.1, sanitizeFinite(omega, 2));
+  const oscPeriod = safeDiv(2 * Math.PI, safeOmega, 0);
+  const oscVmax = Math.abs(amp) * safeOmega;
 
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
+  const safeWaveFreq = Math.max(0.1, sanitizeFinite(waveFreq, 1.2));
+  const safeWavelength = Math.max(20, sanitizeFinite(wavelength, 140));
+  const waveSpeed = safeDiv(safeWavelength, 100, 1.4) * safeWaveFreq;
+  const wavePeriod = safeDiv(1, safeWaveFreq, 0);
 
-    let raf = 0;
-    let t = 0;
-    const draw = () => {
-      const W = canvas.width;
-      const H = canvas.height;
-      ctx.clearRect(0, 0, W, H);
+  const drawFrame = useCallback(
+    (ctx: CanvasRenderingContext2D, frame: CanvasFrameInfo) => {
+      const W = 640;
+      const H = 270;
+      const scaleX = safeDiv(frame.width, W, 1);
+      const scaleY = safeDiv(frame.height, H, 1);
+
+      ctx.save();
       ctx.fillStyle = '#09090b';
-      ctx.fillRect(0, 0, W, H);
+      ctx.fillRect(0, 0, frame.width, frame.height);
+      ctx.scale(scaleX, scaleY);
 
       if (mode === 'circuit') {
+        const speed = clamp(totalI * 0.45, 0.4, 4.5);
+        const t = frame.time * 60 * speed;
+
         ctx.strokeStyle = '#71717a';
         ctx.lineWidth = 3;
         ctx.strokeRect(110, 50, 420, 170);
@@ -97,7 +149,7 @@ export default function PhysicsInteractiveLab() {
         ctx.stroke();
         ctx.fillStyle = '#fafafa';
         ctx.font = 'bold 12px monospace';
-        ctx.fillText(`${voltage}V`, 50, 140);
+        ctx.fillText(`${safeVoltage}V`, 50, 140);
 
         ctx.fillStyle = '#1e293b';
         ctx.strokeStyle = '#38bdf8';
@@ -108,35 +160,34 @@ export default function PhysicsInteractiveLab() {
           ctx.fillRect(350, 34, 90, 32);
           ctx.strokeRect(350, 34, 90, 32);
           ctx.fillStyle = '#fff';
-          ctx.fillText(`R1=${r1}Ω`, 228, 54);
-          ctx.fillText(`R2=${r2}Ω`, 368, 54);
+          ctx.fillText(`R1=${safeR1}Ω`, 224, 54);
+          ctx.fillText(`R2=${safeR2}Ω`, 364, 54);
         } else {
           ctx.fillRect(275, 34, 90, 32);
           ctx.strokeRect(275, 34, 90, 32);
           ctx.fillRect(275, 119, 90, 32);
           ctx.strokeRect(275, 119, 90, 32);
           ctx.fillStyle = '#fff';
-          ctx.fillText(`R1=${r1}Ω`, 292, 54);
-          ctx.fillText(`R2=${r2}Ω`, 292, 139);
+          ctx.fillText(`R1=${safeR1}Ω`, 288, 54);
+          ctx.fillText(`R2=${safeR2}Ω`, 288, 139);
         }
 
-        const speed = Math.min(4.5, Math.max(0.4, totalI * 0.45));
-        if (!paused) t += speed;
         ctx.fillStyle = '#facc15';
         for (let k = 0; k < 10; k++) {
-          const p = (t * 2 + k * 42) % 420;
+          const p = safeMod(t * 2 + k * 42, 420);
           ctx.beginPath();
           ctx.arc(110 + p, 220, 4, 0, Math.PI * 2);
           ctx.fill();
         }
+        const safeDenI = Math.max(0.2, totalI);
         for (let k = 0; k < 8; k++) {
-          const p1 = (t * (i1 / Math.max(0.2, totalI)) * 2.4 + k * 52) % 420;
+          const p1 = safeMod(t * safeDiv(i1, safeDenI, 0.5) * 2.4 + k * 52, 420);
           ctx.fillStyle = '#38bdf8';
           ctx.beginPath();
           ctx.arc(530 - p1, 50, 3.5, 0, Math.PI * 2);
           ctx.fill();
           if (topology === 'parallel') {
-            const p2 = (t * (i2 / Math.max(0.2, totalI)) * 2.4 + k * 52) % 420;
+            const p2 = safeMod(t * safeDiv(i2, safeDenI, 0.5) * 2.4 + k * 52, 420);
             ctx.fillStyle = '#a78bfa';
             ctx.beginPath();
             ctx.arc(530 - p2, 135, 3.5, 0, Math.PI * 2);
@@ -144,8 +195,8 @@ export default function PhysicsInteractiveLab() {
           }
         }
       } else if (mode === 'oscillation') {
-        if (!paused) t += 0.025;
-        const x = amp * Math.cos(omega * t + phase);
+        const t = frame.time * 1.5;
+        const x = amp * Math.cos(safeOmega * t + phase);
         const cx = 135;
         const cy = 135;
         const px = cx + x * 14;
@@ -184,7 +235,7 @@ export default function PhysicsInteractiveLab() {
         ctx.lineWidth = 2;
         for (let i = 0; i < 350; i++) {
           const tt = t - (350 - i) * 0.015;
-          const yy = cy - amp * Math.cos(omega * tt + phase) * 14;
+          const yy = cy - amp * Math.cos(safeOmega * tt + phase) * 14;
           if (i === 0) ctx.moveTo(gx + i, yy);
           else ctx.lineTo(gx + i, yy);
         }
@@ -194,7 +245,7 @@ export default function PhysicsInteractiveLab() {
         ctx.lineWidth = 1.6;
         for (let i = 0; i < 350; i++) {
           const tt = t - (350 - i) * 0.015;
-          const yy = cy + amp * omega * Math.sin(omega * tt + phase) * 5;
+          const yy = cy + amp * safeOmega * Math.sin(safeOmega * tt + phase) * 5;
           if (i === 0) ctx.moveTo(gx + i, yy);
           else ctx.lineTo(gx + i, yy);
         }
@@ -224,15 +275,15 @@ export default function PhysicsInteractiveLab() {
         ctx.stroke();
         ctx.fillStyle = '#f59e0b';
         ctx.beginPath();
-        ctx.arc(lensX - focal, axisY, 4, 0, Math.PI * 2);
+        ctx.arc(lensX - safeFocal, axisY, 4, 0, Math.PI * 2);
         ctx.fill();
         ctx.beginPath();
-        ctx.arc(lensX + focal, axisY, 4, 0, Math.PI * 2);
+        ctx.arc(lensX + safeFocal, axisY, 4, 0, Math.PI * 2);
         ctx.fill();
         ctx.font = 'bold 12px monospace';
-        ctx.fillText('F', lensX - focal - 4, axisY + 18);
-        ctx.fillText("F'", lensX + focal - 4, axisY + 18);
-        const objX = lensX - objDist;
+        ctx.fillText('F', lensX - safeFocal - 4, axisY + 18);
+        ctx.fillText("F'", lensX + safeFocal - 4, axisY + 18);
+        const objX = lensX - safeObjDist;
         const objH = 56;
         ctx.strokeStyle = '#22c55e';
         ctx.lineWidth = 3;
@@ -243,8 +294,8 @@ export default function PhysicsInteractiveLab() {
         ctx.fillStyle = '#22c55e';
         ctx.fillText('AB', objX - 10, axisY - objH - 8);
         if (Number.isFinite(imgDist)) {
-          const imgX = lensX + imgDist;
-          const imgH = -objH * magnification;
+          const imgX = clamp(lensX + imgDist, -200, W + 200);
+          const imgH = clamp(-objH * magnification, -140, 140);
           ctx.strokeStyle = '#facc15';
           ctx.lineWidth = 1.5;
           ctx.beginPath();
@@ -267,15 +318,21 @@ export default function PhysicsInteractiveLab() {
           ctx.stroke();
           ctx.setLineDash([]);
           ctx.fillStyle = imgDist > 0 ? '#ef4444' : '#a78bfa';
-          ctx.fillText(imgDist > 0 ? "A'B' (thật)" : "A'B' (ảo)", imgX - 24, axisY + imgH + (imgH > 0 ? 16 : -10));
+          ctx.fillText(
+            imgDist > 0 ? "A'B' (thật)" : "A'B' (ảo)",
+            clamp(imgX - 24, 16, W - 90),
+            clamp(axisY + imgH + (imgH > 0 ? 16 : -10), 20, H - 10),
+          );
         }
       } else if (mode === 'projectile') {
-        if (!paused) t += 0.032;
+        const t = frame.time * 1.9;
         const groundY = H - 36;
         const originX = 48;
-        const scale = Math.min((W - 90) / Math.max(25, rangeDist * 1.08), (groundY - 35) / Math.max(12, maxHeight * 1.15));
+        const scale = Math.min(
+          safeDiv(W - 90, Math.max(25, rangeDist * 1.08), 5),
+          safeDiv(groundY - 35, Math.max(12, maxHeight * 1.15), 5),
+        );
 
-        // Grid & ground
         ctx.strokeStyle = '#27272a';
         ctx.lineWidth = 1;
         for (let gy = groundY - 40; gy > 20; gy -= 40) {
@@ -291,7 +348,6 @@ export default function PhysicsInteractiveLab() {
         ctx.lineTo(W - 24, groundY);
         ctx.stroke();
 
-        // Parabolic path
         ctx.strokeStyle = '#38bdf8';
         ctx.lineWidth = 2;
         ctx.setLineDash([5, 4]);
@@ -300,7 +356,7 @@ export default function PhysicsInteractiveLab() {
         for (let i = 0; i <= steps; i++) {
           const tt = (flightTime * i) / steps;
           const x = vx * tt;
-          const y = vy * tt - 0.5 * gravity * tt * tt;
+          const y = vy * tt - 0.5 * safeGravity * tt * tt;
           const px = originX + x * scale;
           const py = groundY - y * scale;
           if (i === 0) ctx.moveTo(px, py);
@@ -309,7 +365,6 @@ export default function PhysicsInteractiveLab() {
         ctx.stroke();
         ctx.setLineDash([]);
 
-        // Peak marker
         const peakX = originX + (rangeDist / 2) * scale;
         const peakY = groundY - maxHeight * scale;
         ctx.strokeStyle = '#f59e0b';
@@ -323,19 +378,17 @@ export default function PhysicsInteractiveLab() {
         ctx.font = 'bold 11px monospace';
         ctx.fillText(`H = ${maxHeight.toFixed(1)}m`, peakX + 6, Math.max(22, peakY + 6));
 
-        // Animated projectile ball
-        const loopT = flightTime > 0 ? t % (flightTime + 0.65) : 0;
+        const loopT = flightTime > 0 ? safeMod(t, flightTime + 0.65) : 0;
         const curT = Math.min(loopT, flightTime);
         const curX = originX + vx * curT * scale;
-        const curY = groundY - (vy * curT - 0.5 * gravity * curT * curT) * scale;
+        const curY = groundY - (vy * curT - 0.5 * safeGravity * curT * curT) * scale;
 
         ctx.fillStyle = '#22c55e';
         ctx.beginPath();
         ctx.arc(curX, curY, 7, 0, Math.PI * 2);
         ctx.fill();
 
-        // Instantaneous velocity vector
-        const curVy = vy - gravity * curT;
+        const curVy = vy - safeGravity * curT;
         ctx.strokeStyle = '#f43f5e';
         ctx.lineWidth = 2;
         ctx.beginPath();
@@ -346,13 +399,11 @@ export default function PhysicsInteractiveLab() {
         ctx.fillStyle = '#e4e4e7';
         ctx.fillText(`t = ${curT.toFixed(2)}s  L = ${rangeDist.toFixed(1)}m`, originX, 24);
       } else {
-        // Mechanical Wave (Sóng cơ)
-        if (!paused) t += 0.016;
+        const t = frame.time;
         const midY = H / 2;
         const startX = 34;
         const endX = W - 26;
 
-        // Equilibrium line
         ctx.strokeStyle = '#3f3f46';
         ctx.setLineDash([5, 5]);
         ctx.lineWidth = 1.2;
@@ -362,22 +413,20 @@ export default function PhysicsInteractiveLab() {
         ctx.stroke();
         ctx.setLineDash([]);
 
-        // Wave curve u(x,t) = A * cos(2*pi*(f*t - x/lambda))
         ctx.strokeStyle = '#38bdf8';
         ctx.lineWidth = 2.6;
         ctx.beginPath();
         for (let px = startX; px <= endX; px += 2) {
           const x = px - startX;
-          const y = midY - waveAmp * Math.cos(2 * Math.PI * (waveFreq * t - x / wavelength));
+          const y = midY - waveAmp * Math.cos(2 * Math.PI * (safeWaveFreq * t - safeDiv(x, safeWavelength, 0)));
           if (px === startX) ctx.moveTo(px, y);
           else ctx.lineTo(px, y);
         }
         ctx.stroke();
 
-        // Vibrating medium particles along x
         for (let x = 0; x <= endX - startX; x += 28) {
           const px = startX + x;
-          const y = midY - waveAmp * Math.cos(2 * Math.PI * (waveFreq * t - x / wavelength));
+          const y = midY - waveAmp * Math.cos(2 * Math.PI * (safeWaveFreq * t - safeDiv(x, safeWavelength, 0)));
           ctx.strokeStyle = '#52525b';
           ctx.lineWidth = 1;
           ctx.beginPath();
@@ -390,10 +439,9 @@ export default function PhysicsInteractiveLab() {
           ctx.fill();
         }
 
-        // Wavelength λ bracket at top
         const bracketY = 30;
         const x1 = startX + 30;
-        const x2 = Math.min(endX - 10, x1 + wavelength);
+        const x2 = Math.min(endX - 10, x1 + safeWavelength);
         ctx.strokeStyle = '#22c55e';
         ctx.lineWidth = 2;
         ctx.beginPath();
@@ -406,43 +454,223 @@ export default function PhysicsInteractiveLab() {
         ctx.stroke();
         ctx.fillStyle = '#4ade80';
         ctx.font = 'bold 12px monospace';
-        ctx.fillText(`λ = ${(wavelength / 100).toFixed(2)} m`, (x1 + x2) / 2 - 36, bracketY - 10);
+        ctx.fillText(`λ = ${(safeWavelength / 100).toFixed(2)} m`, (x1 + x2) / 2 - 36, bracketY - 10);
       }
 
-      raf = requestAnimationFrame(draw);
-    };
-    draw();
-    return () => cancelAnimationFrame(raf);
-  }, [
-    mode,
-    paused,
-    topology,
-    voltage,
-    r1,
-    r2,
-    totalI,
-    i1,
-    i2,
-    amp,
-    omega,
-    phase,
-    lensType,
-    focal,
-    objDist,
-    imgDist,
-    magnification,
-    v0,
-    launchDeg,
-    gravity,
-    vx,
-    vy,
-    flightTime,
-    maxHeight,
-    rangeDist,
-    waveAmp,
-    waveFreq,
-    wavelength,
-  ]);
+      ctx.restore();
+    },
+    [
+      mode,
+      topology,
+      safeVoltage,
+      safeR1,
+      safeR2,
+      totalI,
+      i1,
+      i2,
+      amp,
+      safeOmega,
+      phase,
+      safeFocal,
+      safeObjDist,
+      imgDist,
+      magnification,
+      safeGravity,
+      vx,
+      vy,
+      flightTime,
+      maxHeight,
+      rangeDist,
+      waveAmp,
+      safeWaveFreq,
+      safeWavelength,
+    ],
+  );
+
+  const isAnimatedMode = mode !== 'optics';
+  const viewport = useCanvasViewport({
+    playing: isAnimatedMode && !paused,
+    defaultWidth: 640,
+    defaultHeight: 270,
+    onFrame: drawFrame,
+  });
+
+  useEffect(() => {
+    viewport.redraw();
+  }, [drawFrame, viewport.redraw]);
+
+  const handleReset = () => {
+    setPaused(false);
+    if (mode === 'circuit') {
+      setTopology('parallel');
+      setVoltage(12);
+      setR1(6);
+      setR2(12);
+    } else if (mode === 'oscillation') {
+      setAmp(4);
+      setOmega(2);
+      setPhase(0);
+    } else if (mode === 'optics') {
+      setLensType('converging');
+      setFocal(120);
+      setObjDist(210);
+    } else if (mode === 'projectile') {
+      setV0(22);
+      setLaunchDeg(45);
+      setGravity(9.8);
+    } else {
+      setWaveAmp(42);
+      setWaveFreq(1.2);
+      setWavelength(140);
+    }
+    viewport.resetClock();
+  };
+
+  const presets = useMemo<PhysicsPreset[]>(() => {
+    if (mode === 'circuit') {
+      return [
+        {
+          label: 'Mạch song song 12V (6Ω || 12Ω)',
+          apply: () => {
+            setTopology('parallel');
+            setVoltage(12);
+            setR1(6);
+            setR2(12);
+          },
+        },
+        {
+          label: 'Mạch nối tiếp phân áp 24V',
+          apply: () => {
+            setTopology('series');
+            setVoltage(24);
+            setR1(8);
+            setR2(16);
+          },
+        },
+        {
+          label: 'Dòng lớn (R nhỏ song song)',
+          apply: () => {
+            setTopology('parallel');
+            setVoltage(18);
+            setR1(3);
+            setR2(6);
+          },
+        },
+      ];
+    }
+    if (mode === 'oscillation') {
+      return [
+        {
+          label: 'Dao động chuẩn (A=4, ω=2)',
+          apply: () => {
+            setAmp(4);
+            setOmega(2);
+            setPhase(0);
+          },
+        },
+        {
+          label: 'Tần số cao (ω=4.5, φ=π/2)',
+          apply: () => {
+            setAmp(5);
+            setOmega(4.5);
+            setPhase(1.6);
+          },
+        },
+      ];
+    }
+    if (mode === 'optics') {
+      return [
+        {
+          label: 'Vật ngoài 2f (Ảnh thật, nhỏ)',
+          apply: () => {
+            setLensType('converging');
+            setFocal(90);
+            setObjDist(240);
+          },
+        },
+        {
+          label: 'Kính lúp d < f (Ảnh ảo lớn)',
+          apply: () => {
+            setLensType('converging');
+            setFocal(130);
+            setObjDist(75);
+          },
+        },
+        {
+          label: 'Thấu kính phân kỳ',
+          apply: () => {
+            setLensType('diverging');
+            setFocal(110);
+            setObjDist(180);
+          },
+        },
+      ];
+    }
+    if (mode === 'projectile') {
+      return [
+        {
+          label: 'Tầm xa cực đại (45°, Trái Đất)',
+          apply: () => {
+            setV0(24);
+            setLaunchDeg(45);
+            setGravity(9.8);
+          },
+        },
+        {
+          label: 'Ném trên Mặt Trăng (g=1.62)',
+          apply: () => {
+            setV0(14);
+            setLaunchDeg(45);
+            setGravity(1.62);
+          },
+        },
+        {
+          label: 'Ném góc cao (72°)',
+          apply: () => {
+            setV0(28);
+            setLaunchDeg(72);
+            setGravity(9.8);
+          },
+        },
+      ];
+    }
+    return [
+      {
+        label: 'Sóng tiêu chuẩn (λ=1.4m, f=1.2Hz)',
+        apply: () => {
+          setWaveAmp(42);
+          setWaveFreq(1.2);
+          setWavelength(140);
+        },
+      },
+      {
+        label: 'Sóng tần số cao (f=2.8Hz)',
+        apply: () => {
+          setWaveAmp(52);
+          setWaveFreq(2.8);
+          setWavelength(100);
+        },
+      },
+    ];
+  }, [mode]);
+
+  const activeFormula = useMemo(() => {
+    if (mode === 'circuit') {
+      return topology === 'series'
+        ? '$$R_{\\text{tđ}} = R_1 + R_2, \\quad I = \\frac{U}{R_{\\text{tđ}}}, \\quad P = U \\cdot I$$'
+        : '$$R_{\\text{tđ}} = \\frac{R_1 R_2}{R_1 + R_2}, \\quad I = I_1 + I_2 = \\frac{U}{R_1} + \\frac{U}{R_2}$$';
+    }
+    if (mode === 'oscillation') {
+      return '$$x(t) = A\\cos(\\omega t + \\varphi), \\quad T = \\frac{2\\pi}{\\omega}, \\quad v_{\\max} = \\omega A$$';
+    }
+    if (mode === 'optics') {
+      return '$$\\frac{1}{f} = \\frac{1}{d} + \\frac{1}{d\'}, \\quad k = -\\frac{d\'}{d}$$';
+    }
+    if (mode === 'projectile') {
+      return '$$H = \\frac{v_0^2 \\sin^2\\alpha}{2g}, \\quad L = \\frac{v_0^2 \\sin(2\\alpha)}{g}, \\quad T = \\frac{2v_0 \\sin\\alpha}{g}$$';
+    }
+    return '$$u(x,t) = A\\cos\\!\\left(2\\pi\\left(ft - \\frac{x}{\\lambda}\\right)\\right), \\quad v = \\lambda f, \\quad T = \\frac{1}{f}$$';
+  }, [mode, topology]);
 
   return (
     <div className="space-y-4">
@@ -470,18 +698,59 @@ export default function PhysicsInteractiveLab() {
           ))}
         </div>
 
-        <button
-          type="button"
-          onClick={() => setPaused((p) => !p)}
-          className="btn-secondary min-h-[32px] px-2.5 py-1 text-xs"
-        >
-          {paused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
-          {paused ? 'Tiếp tục' : 'Tạm dừng'}
-        </button>
+        <div className="flex items-center gap-1.5">
+          {isAnimatedMode && (
+            <button
+              type="button"
+              disabled={viewport.effectiveReducedMotion}
+              onClick={() => setPaused((p) => !p)}
+              className="btn-secondary min-h-[32px] px-2.5 py-1 text-xs disabled:opacity-45"
+            >
+              {paused || viewport.effectiveReducedMotion ? (
+                <Play className="h-3.5 w-3.5" />
+              ) : (
+                <Pause className="h-3.5 w-3.5" />
+              )}
+              {paused || viewport.effectiveReducedMotion ? 'Tiếp tục' : 'Tạm dừng'}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleReset}
+            className="btn-secondary min-h-[32px] px-2.5 py-1 text-xs"
+            title="Đặt lại tham số & đồng hồ mô phỏng"
+          >
+            <RotateCcw className="h-3.5 w-3.5" /> Đặt lại
+          </button>
+        </div>
       </div>
 
-      <canvas ref={canvasRef} width={640} height={270} className="w-full rounded-xl border border-line bg-zinc-950" />
+      {/* Presets Strip */}
+      <div className="flex flex-wrap items-center gap-1.5 text-xs">
+        <span className="inline-flex items-center gap-1 font-semibold text-ink-muted">
+          <Sparkles className="h-3.5 w-3.5 text-accent-500" /> Kịch bản mẫu:
+        </span>
+        {presets.map((p) => (
+          <button
+            key={p.label}
+            type="button"
+            onClick={p.apply}
+            className="rounded-lg border border-line bg-surface px-2.5 py-1 text-xs font-medium text-ink-secondary transition-colors hover:border-accent-500 hover:bg-surface-muted hover:text-ink"
+          >
+            {p.label}
+          </button>
+        ))}
+      </div>
 
+      {/* Responsive DPR-aware Canvas Viewport */}
+      <div
+        ref={viewport.containerRef}
+        className="relative h-[260px] w-full overflow-hidden rounded-xl border border-line bg-zinc-950 sm:h-[300px]"
+      >
+        <canvas ref={viewport.canvasRef} className="block h-full w-full" />
+      </div>
+
+      {/* Mode Parameter Controls */}
       {mode === 'circuit' && (
         <div className="grid gap-3 rounded-xl border border-line bg-surface-muted/60 p-4 text-xs sm:grid-cols-2 lg:grid-cols-4">
           <div className="space-y-1">
@@ -512,16 +781,16 @@ export default function PhysicsInteractiveLab() {
             </div>
           </div>
           <label>
-            U = <strong>{voltage} V</strong>
-            <input type="range" min={3} max={24} value={voltage} onChange={(e) => setVoltage(Number(e.target.value))} className="mt-1 w-full accent-accent-600" />
+            U = <strong>{safeVoltage} V</strong>
+            <input type="range" min={3} max={24} value={safeVoltage} onChange={(e) => setVoltage(Number(e.target.value))} className="mt-1 w-full accent-accent-600" />
           </label>
           <label>
-            R₁ = <strong>{r1} Ω</strong>
-            <input type="range" min={2} max={30} value={r1} onChange={(e) => setR1(Number(e.target.value))} className="mt-1 w-full accent-accent-600" />
+            R₁ = <strong>{safeR1} Ω</strong>
+            <input type="range" min={2} max={30} value={safeR1} onChange={(e) => setR1(Number(e.target.value))} className="mt-1 w-full accent-accent-600" />
           </label>
           <label>
-            R₂ = <strong>{r2} Ω</strong>
-            <input type="range" min={2} max={30} value={r2} onChange={(e) => setR2(Number(e.target.value))} className="mt-1 w-full accent-accent-600" />
+            R₂ = <strong>{safeR2} Ω</strong>
+            <input type="range" min={2} max={30} value={safeR2} onChange={(e) => setR2(Number(e.target.value))} className="mt-1 w-full accent-accent-600" />
           </label>
           <div className="flex flex-wrap gap-4 border-t border-line pt-2.5 font-mono sm:col-span-2 lg:col-span-4">
             <span>R_tđ = <strong>{rEq.toFixed(2)} Ω</strong></span>
@@ -540,13 +809,17 @@ export default function PhysicsInteractiveLab() {
             <input type="range" min={1} max={6} step={0.5} value={amp} onChange={(e) => setAmp(Number(e.target.value))} className="mt-1 w-full accent-accent-600" />
           </label>
           <label>
-            Tần số góc ω = <strong>{omega} rad/s</strong>
-            <input type="range" min={0.5} max={5} step={0.5} value={omega} onChange={(e) => setOmega(Number(e.target.value))} className="mt-1 w-full accent-accent-600" />
+            Tần số góc ω = <strong>{safeOmega} rad/s</strong>
+            <input type="range" min={0.5} max={5} step={0.5} value={safeOmega} onChange={(e) => setOmega(Number(e.target.value))} className="mt-1 w-full accent-accent-600" />
           </label>
           <label>
             Pha ban đầu φ = <strong>{phase.toFixed(1)} rad</strong>
             <input type="range" min={-3.1} max={3.1} step={0.1} value={phase} onChange={(e) => setPhase(Number(e.target.value))} className="mt-1 w-full accent-accent-600" />
           </label>
+          <div className="flex flex-wrap gap-4 border-t border-line pt-2 font-mono sm:col-span-3">
+            <span>Chu kỳ T = <strong>{oscPeriod.toFixed(2)} s</strong></span>
+            <span>Vận tốc cực đại v_max = <strong>{oscVmax.toFixed(2)} cm/s</strong></span>
+          </div>
         </div>
       )}
 
@@ -577,12 +850,12 @@ export default function PhysicsInteractiveLab() {
             </button>
           </div>
           <label>
-            Tiêu cự |f| = <strong>{focal} px</strong>
-            <input type="range" min={60} max={180} value={focal} onChange={(e) => setFocal(Number(e.target.value))} className="mt-1 w-full accent-accent-600" />
+            Tiêu cự |f| = <strong>{safeFocal} px</strong>
+            <input type="range" min={60} max={180} value={safeFocal} onChange={(e) => setFocal(Number(e.target.value))} className="mt-1 w-full accent-accent-600" />
           </label>
           <label>
-            Khoảng cách vật d = <strong>{objDist} px</strong>
-            <input type="range" min={40} max={280} value={objDist} onChange={(e) => setObjDist(Number(e.target.value))} className="mt-1 w-full accent-accent-600" />
+            Khoảng cách vật d = <strong>{safeObjDist} px</strong>
+            <input type="range" min={40} max={280} value={safeObjDist} onChange={(e) => setObjDist(Number(e.target.value))} className="mt-1 w-full accent-accent-600" />
           </label>
           <p className="border-t border-line pt-2 font-mono sm:col-span-3">
             1/f = 1/d + 1/d&apos; → d&apos; ={' '}
@@ -596,17 +869,17 @@ export default function PhysicsInteractiveLab() {
       {mode === 'projectile' && (
         <div className="grid gap-3 rounded-xl border border-line bg-surface-muted/60 p-4 text-xs sm:grid-cols-3">
           <label>
-            Vận tốc ban đầu v₀ = <strong>{v0} m/s</strong>
-            <input type="range" min={8} max={40} step={1} value={v0} onChange={(e) => setV0(Number(e.target.value))} className="mt-1 w-full accent-accent-600" />
+            Vận tốc ban đầu v₀ = <strong>{safeV0} m/s</strong>
+            <input type="range" min={8} max={40} step={1} value={safeV0} onChange={(e) => setV0(Number(e.target.value))} className="mt-1 w-full accent-accent-600" />
           </label>
           <label>
-            Góc ném α = <strong>{launchDeg}°</strong>
-            <input type="range" min={15} max={85} step={1} value={launchDeg} onChange={(e) => setLaunchDeg(Number(e.target.value))} className="mt-1 w-full accent-accent-600" />
+            Góc ném α = <strong>{safeLaunchDeg}°</strong>
+            <input type="range" min={15} max={85} step={1} value={safeLaunchDeg} onChange={(e) => setLaunchDeg(Number(e.target.value))} className="mt-1 w-full accent-accent-600" />
           </label>
           <label>
-            Gia tốc trọng trường g = <strong>{gravity} m/s²</strong>
+            Gia tốc trọng trường g = <strong>{safeGravity} m/s²</strong>
             <select
-              value={gravity}
+              value={safeGravity}
               onChange={(e) => setGravity(Number(e.target.value))}
               className="input mt-1 py-1 text-xs"
             >
@@ -630,12 +903,12 @@ export default function PhysicsInteractiveLab() {
             <input type="range" min={14} max={75} step={1} value={waveAmp} onChange={(e) => setWaveAmp(Number(e.target.value))} className="mt-1 w-full accent-accent-600" />
           </label>
           <label>
-            Tần số f = <strong>{waveFreq.toFixed(1)} Hz</strong>
-            <input type="range" min={0.4} max={3.5} step={0.1} value={waveFreq} onChange={(e) => setWaveFreq(Number(e.target.value))} className="mt-1 w-full accent-accent-600" />
+            Tần số f = <strong>{safeWaveFreq.toFixed(1)} Hz</strong>
+            <input type="range" min={0.4} max={3.5} step={0.1} value={safeWaveFreq} onChange={(e) => setWaveFreq(Number(e.target.value))} className="mt-1 w-full accent-accent-600" />
           </label>
           <label>
-            Bước sóng λ = <strong>{(wavelength / 100).toFixed(2)} m</strong>
-            <input type="range" min={60} max={260} step={5} value={wavelength} onChange={(e) => setWavelength(Number(e.target.value))} className="mt-1 w-full accent-accent-600" />
+            Bước sóng λ = <strong>{(safeWavelength / 100).toFixed(2)} m</strong>
+            <input type="range" min={60} max={260} step={5} value={safeWavelength} onChange={(e) => setWavelength(Number(e.target.value))} className="mt-1 w-full accent-accent-600" />
           </label>
           <div className="flex flex-wrap gap-4 border-t border-line pt-2 font-mono sm:col-span-3">
             <span>Tốc độ truyền sóng v = λ·f = <strong>{waveSpeed.toFixed(2)} m/s</strong></span>
@@ -643,6 +916,22 @@ export default function PhysicsInteractiveLab() {
           </div>
         </div>
       )}
+
+      {/* Formula & Live Readout Panel */}
+      <div className="rounded-xl border border-line bg-surface p-3.5 text-xs">
+        <p className="mb-1.5 font-semibold text-ink-muted">Công thức vật lí trực tiếp</p>
+        <div className="overflow-x-auto text-sm text-ink">
+          <MathText text={activeFormula} />
+        </div>
+      </div>
+
+      {/* Quick Verification Quiz */}
+      <LabQuickQuizCard
+        labId="legacy-physics"
+        subject="vat_li"
+        title="Kiểm tra nhanh Phòng thí nghiệm Vật lí (+30 MLC · +40 EXP)"
+        questions={PHYSICS_QUIZ}
+      />
     </div>
   );
 }

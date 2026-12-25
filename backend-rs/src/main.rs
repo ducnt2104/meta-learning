@@ -3,6 +3,7 @@ mod ai_grading;
 mod analytics;
 mod auth;
 mod cache;
+mod catalog_phase2_data;
 mod catalog_registry;
 mod config;
 mod db;
@@ -12,6 +13,7 @@ mod email;
 mod error;
 mod extract;
 mod gemini;
+mod http_cache;
 mod labs;
 mod leaderboard;
 mod matching;
@@ -21,6 +23,7 @@ mod models;
 mod models_v2;
 mod models_v25;
 mod models_v3;
+mod pagination;
 mod rate_limit;
 mod realtime;
 mod routes;
@@ -38,7 +41,7 @@ use crate::email::EmailService;
 use crate::error::AppError;
 use crate::gemini::GeminiPool;
 use crate::rate_limit::{rate_limit_middleware, OtpRateLimiter, RateLimiter};
-use crate::realtime::RealtimeHub;
+use crate::realtime::{ChatPersistHandle, RealtimeHub};
 use crate::singleflight::Singleflight;
 use crate::state::{AppState, ProctorHub};
 use crate::worker::BgWorkerHandle;
@@ -99,6 +102,7 @@ async fn main() {
     let cache = Arc::new(AppCache::new());
     let proctor_hub = Arc::new(ProctorHub::new());
     let realtime = Arc::new(RealtimeHub::new());
+    let (chat_persist, chat_persist_join) = ChatPersistHandle::spawn(db.clone(), realtime.clone());
     let otp_limiter = Arc::new(OtpRateLimiter::new());
     let singleflight_text = Arc::new(Singleflight::<String>::new());
     let singleflight_lab = Arc::new(Singleflight::<(String, String)>::new());
@@ -112,6 +116,7 @@ async fn main() {
         cache,
         proctor_hub,
         realtime,
+        chat_persist,
         otp_limiter,
         singleflight_text,
         singleflight_lab,
@@ -213,6 +218,27 @@ async fn main() {
             post(routes::classroom::add_student_by_identifier),
         )
         .route(
+            "/api/classes/{id}/students",
+            post(routes::classroom::add_student_by_identifier),
+        )
+        .route(
+            "/api/classes/{id}/disband",
+            post(routes::community::disband_class),
+        )
+        // Phase 3 Public Community Hub & Two-Way Consent State Machine
+        .route("/api/public/classes", get(routes::community::list_public_classes))
+        .route("/api/public/study-rooms", get(routes::chat::list_public_study_rooms))
+        .route("/api/community/invites", post(routes::community::create_invite))
+        .route(
+            "/api/community/join-requests",
+            post(routes::community::create_join_request),
+        )
+        .route("/api/community/requests", get(routes::community::list_requests))
+        .route(
+            "/api/community/requests/{id}/respond",
+            post(routes::community::respond_request),
+        )
+        .route(
             "/api/classes/{id}/students/import-file",
             post(routes::classroom::import_students_file),
         )
@@ -239,6 +265,8 @@ async fn main() {
         )
         // Exams (static routes BEFORE {id} params!)
         .route("/api/exams", get(routes::exams::list_exams).post(routes::exams::create_exam))
+        .route("/api/exams/mine", get(routes::exam_studio::list_my_exams_studio))
+        .route("/api/exams/assigned", get(routes::exam_studio::list_assigned_exams))
         .route("/api/exams/check-code", get(routes::exams::check_exam_code))
         .route("/api/exams/templates/{format}", get(routes::exams::download_exam_template))
         .route("/api/exams/parse-file", post(routes::exams::parse_exam_file))
@@ -252,6 +280,10 @@ async fn main() {
                 .delete(routes::exams::delete_exam),
         )
         .route("/api/exams/{id}/duplicate", post(routes::exams::duplicate_exam))
+        .route("/api/exams/{id}/visibility", patch(routes::exam_studio::update_exam_visibility))
+        .route("/api/exams/{id}/restore", post(routes::exam_studio::restore_exam))
+        .route("/api/exams/{id}/bookmark", post(routes::exam_studio::toggle_exam_bookmark))
+        .route("/api/exams/{id}/rate", post(routes::exam_studio::rate_exam))
         .route("/api/exams/{id}/redraw-fixed-subexam", post(routes::exams::redraw_fixed_sub_exam))
         .route("/api/exams/{id}/leaderboard", get(routes::exams::get_leaderboard))
         .route("/api/exams/{id}/analytics", get(routes::exams::get_analytics))
@@ -259,6 +291,8 @@ async fn main() {
         .route("/api/exams/{id}/export-print", get(routes::exams::export_exam_print))
         .route("/api/ws/proctor/{exam_id}", get(routes::exams::proctor_ws_handler))
         .route("/api/public/featured-exams", get(routes::exams::featured_exams))
+        .route("/api/public/exams", get(routes::exam_studio::list_public_exams))
+        .route("/api/public/exams/{share_code}/preview", get(routes::exam_studio::get_public_exam_preview))
         .route("/api/public/exams/{share_code}", get(routes::exams::get_public_exam))
         .route("/api/public/exams/{share_code}/start", post(routes::exams::start_public_exam))
         .route("/api/public/exams/{share_code}/submit", post(routes::exams::submit_public_exam))
@@ -273,6 +307,10 @@ async fn main() {
         .route("/api/attempts/{attempt_id}/cheat-log", post(routes::v2::log_cheat_event))
         .route("/api/attempts/{attempt_id}/check-question", post(routes::v2::check_practice_question))
         .route("/api/submissions/{id}/review", get(routes::v2::get_submission_review))
+        .route(
+            "/api/submissions/{id}/sync-mistakes",
+            post(routes::exam_studio::sync_submission_mistakes),
+        )
         .route(
             "/api/submissions/{id}/questions/{qid}/override",
             post(routes::v2::override_essay_grade),
@@ -314,6 +352,10 @@ async fn main() {
             "/api/mistakes",
             get(routes::v2::list_mistakes).post(routes::v2::create_manual_mistake),
         )
+        .route(
+            "/api/mistakes/spaced-session",
+            get(routes::exam_studio::get_mistakes_spaced_session),
+        )
         .route("/api/mistakes/create-review-exam", post(routes::v2::create_mistake_review_exam))
         .route("/api/mistakes/share-deck", post(routes::v2::share_mistake_deck))
         .route("/api/mistakes/{id}/toggle-mastered", post(routes::v2::toggle_mistake_mastered))
@@ -351,6 +393,10 @@ async fn main() {
         .route(
             "/api/library/progress",
             post(routes::profile_radar::save_lab_progress),
+        )
+        .route(
+            "/api/library/progress/mine",
+            get(routes::profile_radar::get_my_lab_progress),
         )
         .route(
             "/api/library/{id}",
@@ -586,6 +632,18 @@ async fn main() {
         .route("/api/economy/checkin", post(routes::economy::daily_checkin))
         .route("/api/economy/purchase", post(routes::economy::purchase_item))
         .route("/api/economy/equip", put(routes::economy::equip_loadout))
+        .route(
+            "/api/economy/presets",
+            get(routes::economy::list_presets).post(routes::economy::create_preset),
+        )
+        .route(
+            "/api/economy/presets/{id}",
+            put(routes::economy::update_preset).delete(routes::economy::delete_preset),
+        )
+        .route(
+            "/api/economy/presets/{id}/equip",
+            post(routes::economy::equip_preset_by_id),
+        )
         .route("/api/economy/ledger", get(routes::economy::list_ledger))
         .route("/api/economy/sync-outbox", post(routes::economy::sync_outbox))
         .route("/api/economy/mystery-box", post(routes::economy_v3::open_mystery_box))
@@ -604,8 +662,13 @@ async fn main() {
         .route("/api/inbox/{id}/read", post(routes::inbox::mark_mail_read))
         .route("/api/inbox/{id}/claim", post(routes::inbox::claim_mail))
         .route("/api/giftcodes/redeem", post(routes::inbox::redeem_giftcode))
-        // Daily/Weekly Quest Engine
+        // Daily/Weekly Quest Engine & Unified Motivation Loop
+        .route("/api/search/global", get(routes::search::global_search))
         .route("/api/quests", get(routes::quests::get_quests))
+        .route(
+            "/api/quests/motivation-summary",
+            get(routes::quests::get_motivation_summary),
+        )
         .route("/api/quests/track", post(routes::quests::track_quest))
         .route("/api/quests/claim-all", post(routes::quests::claim_all_quests))
         .route("/api/quests/{id}/claim", post(routes::quests::claim_quest))
@@ -621,9 +684,42 @@ async fn main() {
         .route("/api/ws/realtime", get(routes::chat::realtime_ws_handler))
         .route("/ws/chat", get(routes::chat::realtime_ws_handler))
         .route("/api/chat/channels", get(routes::chat::list_channels))
+        .route("/api/chat/rooms", post(routes::chat::create_room))
         .route(
             "/api/chat/channels/{id}/messages",
             get(routes::chat::list_messages).post(routes::chat::post_message),
+        )
+        .route(
+            "/api/chat/channels/{id}/settings",
+            patch(routes::chat::update_room_settings),
+        )
+        .route(
+            "/api/chat/channels/{id}/members",
+            get(routes::chat::list_room_members),
+        )
+        .route(
+            "/api/chat/channels/{id}/members/role",
+            post(routes::chat::update_room_member_role),
+        )
+        .route(
+            "/api/chat/channels/{id}/members/restrict",
+            post(routes::chat::restrict_room_member),
+        )
+        .route(
+            "/api/chat/channels/{id}/members/kick",
+            post(routes::chat::kick_room_member),
+        )
+        .route(
+            "/api/chat/channels/{id}/members/ban",
+            post(routes::chat::ban_room_member),
+        )
+        .route(
+            "/api/chat/channels/{id}/disband",
+            post(routes::chat::disband_room),
+        )
+        .route(
+            "/api/chat/channels/{id}/audit-logs",
+            get(routes::chat::list_room_audit_logs),
         )
         .route("/api/chat/messages/{id}", delete(routes::chat::delete_message))
         .route("/api/chat/messages/{id}/react", post(routes::chat::react_message))
@@ -666,9 +762,10 @@ async fn main() {
     .await
     .expect("HTTP server exited with error");
 
-    // Drop state (and background worker sender) so worker drains cleanly before exit.
+    // Drop state (and background/chat persist senders) so workers drain cleanly before exit.
     drop(state);
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), worker_join).await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), chat_persist_join).await;
     tracing::info!("MetaLearn AI backend shutdown complete");
 }
 
@@ -690,8 +787,16 @@ fn build_cors(origin_cfg: &str) -> CorsLayer {
             header::AUTHORIZATION,
             header::CONTENT_TYPE,
             header::ACCEPT,
+            header::IF_NONE_MATCH,
             header::HeaderName::from_static("x-guest-session-id"),
             header::HeaderName::from_static("x-exam-room-token"),
+        ])
+        .expose_headers([
+            header::ETAG,
+            header::CACHE_CONTROL,
+            header::HeaderName::from_static("x-cache"),
+            header::HeaderName::from_static("x-total-count"),
+            header::HeaderName::from_static("x-next-cursor"),
         ]);
 
     if origin_cfg.trim() == "*" {

@@ -1,12 +1,15 @@
 //! Authoritative server-side MetaLearn AI v3.0 Shop & Theme Catalog Registry.
 //! Single source of truth for item ownership checks (403 ITEM_NOT_OWNED) and server-side purchase pricing.
 
+use crate::catalog_phase2_data::PHASE2_EXPANSION_ITEMS;
+use crate::matching::normalize_vn;
+use crate::pagination::compute_total_pages;
 use serde::Serialize;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-pub const CATALOG_VERSION: &str = "3.0.0";
+pub const CATALOG_VERSION: &str = "3.1.0";
 
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct CatalogItem {
@@ -16,6 +19,59 @@ pub struct CatalogItem {
     pub rarity: &'static str,
     pub price: i64,
     pub free: bool,
+    pub mega_group: &'static str,
+    pub engine: &'static str,
+    pub styles: &'static [&'static str],
+    pub description: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub glb_path: Option<&'static str>,
+}
+
+pub fn mega_group_for_category(cat: &str) -> &'static str {
+    match cat {
+        "avatars" | "avatar_frames" | "banners" | "titles" | "badges" | "pets" => "profile_identity",
+        "ui_effects" | "animated_themes" | "cursor_trails" | "click_effects" | "task_effects" => "effects_fx",
+        "themes" | "backgrounds" => "spaces_bg",
+        "bgm_packs" | "sound_packs" => "audio_focus",
+        "chat_bubbles" | "stickers" => "social_chat",
+        _ => "treasures_utils",
+    }
+}
+
+fn default_engine_for_item(cat: &str, rarity: &str) -> &'static str {
+    match cat {
+        "pets" | "badges" => "glb3d",
+        "avatar_frames" if rarity == "mythic" => "glb3d",
+        "animated_themes" | "backgrounds" => "webgl2",
+        "bgm_packs" | "sound_packs" => "webaudio",
+        "ui_effects" | "cursor_trails" | "click_effects" | "task_effects" | "banners" | "avatar_frames" => "canvas2d",
+        _ => "svg",
+    }
+}
+
+fn infer_legacy_styles(id: &str, name: &str) -> &'static [&'static str] {
+    let s = format!("{} {}", id, name).to_lowercase();
+    if s.contains("cyber") || s.contains("neon") || s.contains("matrix") || s.contains("quantum") || s.contains("luong_tu") || s.contains("hud") {
+        &["cyberpunk"]
+    } else if s.contains("thien_ha") || s.contains("tinh_van") || s.contains("vu_tru") || s.contains("ngan_ha") || s.contains("galaxy") || s.contains("nebula") || s.contains("sao") || s.contains("eclipse") {
+        &["galaxy"]
+    } else if s.contains("dai_ngan") || s.contains("cat_tien") || s.contains("rung") || s.contains("sen") || s.contains("la_") || s.contains("thien_nhien") {
+        &["nature"]
+    } else if s.contains("bien") || s.contains("ocean") || s.contains("song") || s.contains("nuoc") || s.contains("bang") || s.contains("nord") {
+        &["ocean"]
+    } else if s.contains("lua") || s.contains("phuong_hoang") || s.contains("thai_duong") || s.contains("mat_troi") || s.contains("ruby") || s.contains("ho_phach") {
+        &["fire"]
+    } else if s.contains("pha_le") || s.contains("kim_cuong") || s.contains("thach_anh") || s.contains("ngoc") || s.contains("glass") {
+        &["crystal"]
+    } else if s.contains("anh_dao") || s.contains("sakura") || s.contains("pastel") || s.contains("dao") {
+        &["anime"]
+    } else if s.contains("synth") || s.contains("retro") || s.contains("dracula") || s.contains("tokyo") || s.contains("tet") || s.contains("trung_thu") {
+        &["retro"]
+    } else if s.contains("hoang_gia") || s.contains("co_dien") || s.contains("paper") || s.contains("hoc_thuat") || s.contains("vang") {
+        &["classic"]
+    } else {
+        &["minimal"]
+    }
 }
 
 const fn item(
@@ -32,10 +88,15 @@ const fn item(
         rarity,
         price,
         free: price == 0,
+        mega_group: "",
+        engine: "",
+        styles: &[],
+        description: "",
+        glb_path: None,
     }
 }
 
-pub const ALL_CATALOG_ITEMS: &[CatalogItem] = &[
+const LEGACY_CATALOG_ITEMS: &[CatalogItem] = &[
     item("title_hoc_gia_tre", "Học Giả Trẻ", "titles", "common", 0),
     item("title_nguoi_ham_hoc", "Người Ham Học", "titles", "common", 0),
     item("title_khoi_dau_moi", "Khởi Đầu Mới", "titles", "common", 0),
@@ -641,7 +702,8 @@ pub const ALL_CATALOG_ITEMS: &[CatalogItem] = &[
 ];
 
 struct CatalogIndex {
-    by_key: HashMap<String, &'static CatalogItem>,
+    all_items: Vec<CatalogItem>,
+    by_key: HashMap<String, usize>,
     free_keys: HashSet<String>,
 }
 
@@ -649,33 +711,61 @@ static CATALOG_INDEX: OnceLock<CatalogIndex> = OnceLock::new();
 
 fn index() -> &'static CatalogIndex {
     CATALOG_INDEX.get_or_init(|| {
-        let mut by_key = HashMap::with_capacity(ALL_CATALOG_ITEMS.len() + 64);
+        let total = LEGACY_CATALOG_ITEMS.len() + PHASE2_EXPANSION_ITEMS.len();
+        let mut all_items = Vec::with_capacity(total);
+        for leg in LEGACY_CATALOG_ITEMS {
+            all_items.push(CatalogItem {
+                id: leg.id,
+                name: leg.name,
+                category: leg.category,
+                rarity: leg.rarity,
+                price: leg.price,
+                free: leg.free,
+                mega_group: mega_group_for_category(leg.category),
+                engine: default_engine_for_item(leg.category, leg.rarity),
+                styles: infer_legacy_styles(leg.id, leg.name),
+                description: "",
+                glb_path: None,
+            });
+        }
+        all_items.extend_from_slice(PHASE2_EXPANSION_ITEMS);
+
+        let mut by_key = HashMap::with_capacity(all_items.len() + 128);
         let mut free_keys = HashSet::new();
-        for it in ALL_CATALOG_ITEMS {
-            by_key.insert(it.id.to_string(), it);
+        for (idx, it) in all_items.iter().enumerate() {
+            by_key.insert(it.id.to_string(), idx);
             if it.free {
                 free_keys.insert(it.id.to_string());
             }
             if let Some(bare) = it.id.strip_prefix("theme:") {
-                by_key.insert(bare.to_string(), it);
+                by_key.insert(bare.to_string(), idx);
                 if it.free {
                     free_keys.insert(bare.to_string());
                 }
             } else if it.category == "animated_themes" {
                 let prefixed = format!("theme:{}", it.id);
-                by_key.insert(prefixed.clone(), it);
+                by_key.insert(prefixed.clone(), idx);
                 if it.free {
                     free_keys.insert(prefixed);
                 }
             }
         }
         // Legacy festive alias maps to theme:tet (paid, never free)
-        if let Some(tet) = by_key.get("theme:tet").copied() {
-            by_key.insert("festive".to_string(), tet);
-            by_key.insert("theme:festive".to_string(), tet);
+        if let Some(&tet_idx) = by_key.get("theme:tet") {
+            by_key.insert("festive".to_string(), tet_idx);
+            by_key.insert("theme:festive".to_string(), tet_idx);
         }
-        CatalogIndex { by_key, free_keys }
+        CatalogIndex {
+            all_items,
+            by_key,
+            free_keys,
+        }
     })
+}
+
+/// Returns all authoritative catalog items (602 legacy + 478 Phase 2 expansion = 1,080 distinct items).
+pub fn all_items() -> &'static [CatalogItem] {
+    &index().all_items
 }
 
 /// Looks up an item in the authoritative catalog (handles both bare theme IDs and `theme:<id>`).
@@ -685,11 +775,11 @@ pub fn lookup_item(raw_id: &str) -> Option<&'static CatalogItem> {
         return None;
     }
     let idx = index();
-    if let Some(found) = idx.by_key.get(trimmed) {
-        return Some(*found);
+    if let Some(&i) = idx.by_key.get(trimmed) {
+        return idx.all_items.get(i);
     }
     let lower = trimmed.to_ascii_lowercase();
-    idx.by_key.get(&lower).copied()
+    idx.by_key.get(&lower).and_then(|&i| idx.all_items.get(i))
 }
 
 pub fn is_free_item(raw_id: &str) -> bool {
@@ -757,7 +847,7 @@ pub fn is_item_owned(owned_items: &[String], raw_id: &str) -> bool {
 pub fn starter_free_item_ids() -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    for it in ALL_CATALOG_ITEMS {
+    for it in all_items() {
         if it.free && seen.insert(it.id) {
             out.push(it.id.to_string());
         }
@@ -765,38 +855,222 @@ pub fn starter_free_item_ids() -> Vec<String> {
     out
 }
 
-/// Builds the JSON payload for `GET /api/economy/catalog`.
+#[derive(Debug, Clone, Default)]
+pub struct CatalogFilterOptions<'a> {
+    pub mega_group: Option<&'a str>,
+    pub category: Option<&'a str>,
+    pub rarity: Option<&'a str>,
+    pub style: Option<&'a str>,
+    pub status: Option<&'a str>,
+    pub query: Option<&'a str>,
+    pub sort: Option<&'a str>,
+    pub page: Option<u64>,
+    pub limit: Option<u64>,
+    pub owned_items: Option<&'a [String]>,
+    pub equipped_ids: Option<&'a HashSet<String>>,
+}
+
+fn rarity_rank(rarity: &str) -> u8 {
+    match rarity {
+        "common" => 1,
+        "rare" => 2,
+        "epic" => 3,
+        "legendary" => 4,
+        "mythic" | "unique" => 5,
+        _ => 0,
+    }
+}
+
+fn rarity_matches(item_rarity: &str, requested: &str) -> bool {
+    if requested == "unique" || requested == "mythic" {
+        item_rarity.eq_ignore_ascii_case("mythic") || item_rarity.eq_ignore_ascii_case("unique")
+    } else {
+        item_rarity.eq_ignore_ascii_case(requested)
+    }
+}
+
+fn is_equipped_id(equipped_ids: &HashSet<String>, it: &CatalogItem) -> bool {
+    if equipped_ids.contains(it.id) {
+        return true;
+    }
+    if let Some(bare) = it.id.strip_prefix("theme:") {
+        return equipped_ids.contains(bare);
+    }
+    false
+}
+
+/// Builds the JSON payload for `GET /api/economy/catalog` (backward-compatible unpaginated default).
+#[allow(dead_code)]
 pub fn build_catalog_payload(category_filter: Option<&str>) -> serde_json::Value {
-    let filter_norm = category_filter
+    build_catalog_payload_filtered(&CatalogFilterOptions {
+        category: category_filter,
+        ..Default::default()
+    })
+}
+
+/// Builds the JSON payload for `GET /api/economy/catalog` with mega group, category, rarity,
+/// style, ownership status, VN diacritic-insensitive search, sorting, facets, and pagination.
+/// Preserves legacy unpaginated behavior when `page` and `limit` are both omitted.
+pub fn build_catalog_payload_filtered(opts: &CatalogFilterOptions<'_>) -> serde_json::Value {
+    let items = all_items();
+    let mega_norm = opts
+        .mega_group
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty() && s != "all");
 
-    let filtered: Vec<&CatalogItem> = ALL_CATALOG_ITEMS
+    let filter_norm = opts
+        .category
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "all");
+
+    let rarity_norm = opts
+        .rarity
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "all");
+
+    let style_norm = opts
+        .style
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "all");
+
+    let status_norm = opts
+        .status
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "all");
+
+    let query_norm = opts
+        .query
+        .map(normalize_vn)
+        .filter(|s| !s.is_empty());
+
+    let mut filtered: Vec<(usize, &CatalogItem)> = items
         .iter()
-        .filter(|it| match filter_norm.as_deref() {
+        .enumerate()
+        .filter(|(_, it)| match mega_norm.as_deref() {
+            None => true,
+            Some(mg) => it.mega_group.eq_ignore_ascii_case(mg),
+        })
+        .filter(|(_, it)| match filter_norm.as_deref() {
             None => true,
             Some(cat) => category_matches(it, cat),
         })
+        .filter(|(_, it)| match rarity_norm.as_deref() {
+            None => true,
+            Some(r) => rarity_matches(it.rarity, r),
+        })
+        .filter(|(_, it)| match style_norm.as_deref() {
+            None => true,
+            Some(st) => it.styles.iter().any(|s| s.eq_ignore_ascii_case(st)),
+        })
+        .filter(|(_, it)| match status_norm.as_deref() {
+            None => true,
+            Some("owned") => opts
+                .owned_items
+                .map(|own| is_item_owned(own, it.id))
+                .unwrap_or(it.free),
+            Some("unowned") => opts
+                .owned_items
+                .map(|own| !is_item_owned(own, it.id))
+                .unwrap_or(!it.free),
+            Some("equipped") => opts
+                .equipped_ids
+                .map(|eq| is_equipped_id(eq, it))
+                .unwrap_or(false),
+            _ => true,
+        })
+        .filter(|(_, it)| match query_norm.as_deref() {
+            None => true,
+            Some(q) => {
+                let name_norm = normalize_vn(it.name);
+                let desc_norm = if it.description.is_empty() {
+                    String::new()
+                } else {
+                    normalize_vn(it.description)
+                };
+                let id_norm = it.id.to_ascii_lowercase();
+                name_norm.contains(q)
+                    || id_norm.contains(q)
+                    || desc_norm.contains(q)
+                    || it.category.contains(q)
+                    || it.rarity.contains(q)
+                    || it.styles.iter().any(|s| s.contains(q))
+            }
+        })
         .collect();
 
-    let free_items: Vec<&'static str> = ALL_CATALOG_ITEMS
+    if let Some(sort_mode) = opts.sort.map(|s| s.trim().to_ascii_lowercase()) {
+        match sort_mode.as_str() {
+            "price_asc" => filtered.sort_by(|(_, a), (_, b)| a.price.cmp(&b.price).then_with(|| a.id.cmp(b.id))),
+            "price_desc" => filtered.sort_by(|(_, a), (_, b)| b.price.cmp(&a.price).then_with(|| a.id.cmp(b.id))),
+            "rarity_desc" | "popular" => filtered.sort_by(|(_, a), (_, b)| {
+                rarity_rank(b.rarity)
+                    .cmp(&rarity_rank(a.rarity))
+                    .then_with(|| b.price.cmp(&a.price))
+            }),
+            "rarity_asc" => filtered.sort_by(|(_, a), (_, b)| {
+                rarity_rank(a.rarity)
+                    .cmp(&rarity_rank(b.rarity))
+                    .then_with(|| a.price.cmp(&b.price))
+            }),
+            "newest" => filtered.sort_by(|(ia, _), (ib, _)| ib.cmp(ia)),
+            "name_asc" | "name" => filtered.sort_by(|(_, a), (_, b)| a.name.cmp(b.name)),
+            _ => {}
+        }
+    }
+
+    let total = filtered.len() as u64;
+    let is_paginated = opts.page.is_some() || opts.limit.is_some();
+    let (page, limit, total_pages, page_items): (u64, u64, u64, Vec<&CatalogItem>) = if is_paginated {
+        let p = opts.page.unwrap_or(1).max(1);
+        let l = opts.limit.unwrap_or(24).clamp(1, 100);
+        let tp = compute_total_pages(total, l);
+        let start = ((p - 1).saturating_mul(l)) as usize;
+        let slice = if start < filtered.len() {
+            filtered[start..(start + l as usize).min(filtered.len())]
+                .iter()
+                .map(|(_, it)| *it)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (p, l, tp, slice)
+    } else {
+        let eff_limit = total.max(1);
+        let tp = if total == 0 { 0 } else { 1 };
+        (1, eff_limit, tp, filtered.into_iter().map(|(_, it)| it).collect())
+    };
+    let has_more = page < total_pages;
+
+    let free_items: Vec<&'static str> = items
         .iter()
         .filter(|it| it.free)
         .map(|it| it.id)
         .collect();
 
-    let mut counts: HashMap<&'static str, usize> = HashMap::new();
-    for it in ALL_CATALOG_ITEMS {
-        *counts.entry(it.category).or_insert(0) += 1;
+    let mut category_counts: HashMap<&'static str, usize> = HashMap::new();
+    let mut mega_counts: HashMap<&'static str, usize> = HashMap::new();
+    for it in items {
+        *category_counts.entry(it.category).or_insert(0) += 1;
+        *mega_counts.entry(it.mega_group).or_insert(0) += 1;
     }
 
     json!({
         "version": CATALOG_VERSION,
-        "total_items": ALL_CATALOG_ITEMS.len(),
-        "filtered_count": filtered.len(),
-        "categories": counts,
+        "total_items": items.len(),
+        "legacy_items": LEGACY_CATALOG_ITEMS.len(),
+        "filtered_count": total,
+        "total": total,
+        "page": page,
+        "limit": limit,
+        "totalPages": total_pages,
+        "total_pages": total_pages,
+        "hasMore": has_more,
+        "has_more": has_more,
+        "categories": category_counts,
+        "category_counts": category_counts,
+        "mega_counts": mega_counts,
         "free_items": free_items,
-        "items": filtered,
+        "items": page_items,
     })
 }
 
@@ -805,15 +1079,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalog_has_unique_ids_and_expected_counts() {
+    fn catalog_has_unique_ids_and_preserves_all_602_legacy_items() {
+        let all = all_items();
         let mut ids = HashSet::new();
-        for it in ALL_CATALOG_ITEMS {
+        for it in all {
             assert!(ids.insert(it.id), "duplicate catalog id: {}", it.id);
             assert!(it.price >= 0, "negative price for {}", it.id);
             assert_eq!(it.free, it.price == 0);
+            assert!(!it.mega_group.is_empty(), "missing mega_group: {}", it.id);
+            assert!(!it.engine.is_empty(), "missing engine: {}", it.id);
         }
-        // 520 core shop + 20 themes + 62 v3.0 items = 602 authoritative items
-        assert_eq!(ALL_CATALOG_ITEMS.len(), 602);
+        assert_eq!(LEGACY_CATALOG_ITEMS.len(), 602);
+        assert!(all.len() >= 1050, "expected >=1050 items, got {}", all.len());
+        // Verify all 602 legacy IDs remain resolvable via lookup_item
+        for leg in LEGACY_CATALOG_ITEMS {
+            assert!(lookup_item(leg.id).is_some(), "missing legacy item: {}", leg.id);
+        }
         assert!(is_free_item("light"));
         assert!(is_free_item("theme:light"));
         assert!(is_free_item("title_hoc_gia_tre"));
@@ -853,5 +1134,69 @@ mod tests {
         assert!(!is_item_owned(&owned, "title_vi_than_tri_thuc"));
         assert!(!is_item_owned(&owned, "pet_linh_thu_thien_ha"));
         assert!(!is_item_owned(&owned, "unknown_hacked_theme"));
+    }
+
+    #[test]
+    fn catalog_pagination_facets_style_status_and_legacy_compat() {
+        let total_expected = all_items().len() as u64;
+        // Legacy unpaginated returns all items
+        let legacy = build_catalog_payload(None);
+        assert_eq!(legacy["items"].as_array().unwrap().len() as u64, total_expected);
+        assert_eq!(legacy["total"], total_expected);
+        assert_eq!(legacy["totalPages"], 1);
+        assert!(legacy["mega_counts"]["profile_identity"].as_u64().unwrap() > 100);
+        assert!(legacy["category_counts"]["pets"].as_u64().unwrap() >= 20);
+
+        // Paginated returns exact slice + totalPages
+        let paged = build_catalog_payload_filtered(&CatalogFilterOptions {
+            page: Some(2),
+            limit: Some(24),
+            ..Default::default()
+        });
+        assert_eq!(paged["items"].as_array().unwrap().len(), 24);
+        assert_eq!(paged["page"], 2);
+        assert_eq!(paged["limit"], 24);
+        assert_eq!(paged["total"], total_expected);
+        let expected_pages = compute_total_pages(total_expected, 24);
+        assert_eq!(paged["totalPages"], expected_pages);
+        assert_eq!(paged["total_pages"], expected_pages);
+        assert_eq!(paged["hasMore"], true);
+
+        // mega_group + style + newest sort + rarity alias ("unique" -> "mythic")
+        let unique_galaxy = build_catalog_payload_filtered(&CatalogFilterOptions {
+            mega_group: Some("profile_identity"),
+            style: Some("galaxy"),
+            rarity: Some("unique"),
+            sort: Some("newest"),
+            page: Some(1),
+            limit: Some(20),
+            ..Default::default()
+        });
+        assert!(unique_galaxy["total"].as_u64().unwrap() >= 1);
+
+        // Owned status filter respects wallet owned_items + free items
+        let own = vec!["title_hiep_si_neon".to_string()];
+        let eq: HashSet<String> = ["title_hiep_si_neon".to_string()].into_iter().collect();
+        let equipped_only = build_catalog_payload_filtered(&CatalogFilterOptions {
+            status: Some("equipped"),
+            owned_items: Some(&own),
+            equipped_ids: Some(&eq),
+            page: Some(1),
+            limit: Some(10),
+            ..Default::default()
+        });
+        assert_eq!(equipped_only["total"], 1);
+        assert_eq!(equipped_only["items"][0]["id"], "title_hiep_si_neon");
+
+        // Diacritic-insensitive Vietnamese search + rarity filter
+        let searched = build_catalog_payload_filtered(&CatalogFilterOptions {
+            query: Some("hoc gia tre"),
+            rarity: Some("common"),
+            page: Some(1),
+            limit: Some(10),
+            ..Default::default()
+        });
+        assert!(searched["total"].as_u64().unwrap() >= 1);
+        assert_eq!(searched["items"][0]["id"], "title_hoc_gia_tre");
     }
 }

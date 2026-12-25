@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   AlertCircle,
   BookOpenCheck,
@@ -8,6 +8,8 @@ import {
   ChevronLeft,
   ChevronRight,
   Copy,
+  ExternalLink,
+  Globe2,
   Layers,
   List,
   Play,
@@ -33,6 +35,7 @@ import {
   explainQuestion,
   explainQuestionStream,
   getMistakesV2,
+  getPublicMistakeDecks,
   reviewMistake,
   shareMistakeDeck,
 } from '@/lib/api';
@@ -314,6 +317,7 @@ function TfStatementComparisonList({ rows }: { rows: TfStatementComparison[] }) 
 export function MistakeNotebookPage() {
   const toast = useToast();
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
 
   const [entries, setEntries] = useState<ExtendedMistakeEntry[]>([]);
   const [total, setTotal] = useState(0);
@@ -324,7 +328,47 @@ export function MistakeNotebookPage() {
 
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [viewMode, setViewMode] = useState<'list' | 'flashcard'>('list');
+  const [viewMode, setViewMode] = useState<'list' | 'flashcard' | 'community'>(() =>
+    searchParams.get('tab') === 'community' ? 'community' : 'list'
+  );
+  const [publicDecks, setPublicDecks] = useState<SharedMistakeDeck[]>([]);
+  const [loadingPublicDecks, setLoadingPublicDecks] = useState(false);
+
+  useEffect(() => {
+    if (searchParams.get('tab') === 'community') {
+      setViewMode('community');
+    }
+  }, [searchParams]);
+
+  useEffect(() => {
+    if (viewMode !== 'community') return;
+    let alive = true;
+    setLoadingPublicDecks(true);
+    void getPublicMistakeDecks()
+      .then((res) => {
+        if (!alive) return;
+        const list = Array.isArray(res)
+          ? res
+          : Array.isArray(res?.items)
+          ? res.items
+          : [];
+        setPublicDecks(list);
+      })
+      .catch((err) => {
+        if (alive) {
+          toast.error(
+            err instanceof Error ? err.message : 'Không tải được bộ câu ôn tập cộng đồng.'
+          );
+          setPublicDecks([]);
+        }
+      })
+      .finally(() => {
+        if (alive) setLoadingPublicDecks(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [viewMode, toast]);
   const [subjectFilter, setSubjectFilter] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const [matchedIds, setMatchedIds] = useState<string[] | null>(null);
@@ -889,10 +933,17 @@ export function MistakeNotebookPage() {
 
         {/* Mode Switch & Filters */}
         <div className="card flex flex-wrap items-center justify-between gap-3 p-3.5 text-xs">
-          <div className="flex gap-1 rounded-lg bg-surface-muted p-1 font-medium">
+          <div className="flex flex-wrap gap-1 rounded-lg bg-surface-muted p-1 font-medium">
             <button
               type="button"
-              onClick={() => setViewMode('list')}
+              onClick={() => {
+                setViewMode('list');
+                setSearchParams((prev) => {
+                  const p = new URLSearchParams(prev);
+                  p.delete('tab');
+                  return p;
+                }, { replace: true });
+              }}
               className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 ${
                 viewMode === 'list' ? 'bg-surface text-ink shadow-sm' : 'text-ink-muted hover:text-ink'
               }`}
@@ -906,12 +957,29 @@ export function MistakeNotebookPage() {
                 setViewMode('flashcard');
                 setCardIdx(0);
                 setFlipped(false);
+                setSearchParams((prev) => {
+                  const p = new URLSearchParams(prev);
+                  p.delete('tab');
+                  return p;
+                }, { replace: true });
               }}
               className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 ${
                 viewMode === 'flashcard' ? 'bg-surface text-ink shadow-sm' : 'text-ink-muted hover:text-ink'
               }`}
             >
               <Layers className="h-3.5 w-3.5" /> Thẻ ghi nhớ ({flashcardList.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setViewMode('community');
+                setSearchParams({ tab: 'community' }, { replace: true });
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 ${
+                viewMode === 'community' ? 'bg-surface text-ink shadow-sm' : 'text-ink-muted hover:text-ink'
+              }`}
+            >
+              <Globe2 className="h-3.5 w-3.5 text-accent-600" /> Bộ ôn tập cộng đồng
             </button>
           </div>
 
@@ -952,7 +1020,54 @@ export function MistakeNotebookPage() {
         </div>
 
         {/* Body */}
-        {loading ? (
+        {viewMode === 'community' ? (
+          loadingPublicDecks ? (
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+              {[1, 2, 3].map((i) => (
+                <div key={i} className="card h-36 animate-pulse bg-surface-muted/60" />
+              ))}
+            </div>
+          ) : publicDecks.length === 0 ? (
+            <EmptyState
+              icon={Globe2}
+              title="Chưa có bộ ôn tập công khai nào"
+              description="Bạn có thể chia sẻ bộ câu sai hữu ích của riêng mình bằng nút 'Chia sẻ công khai' ở góc trên."
+            />
+          ) : (
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+              {publicDecks.map((deck) => (
+                <article
+                  key={deck.id || deck.slug}
+                  className="card flex flex-col justify-between gap-3 p-4 transition-colors hover:border-accent-500"
+                >
+                  <div className="space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                      {deck.subject && <span className="badge-accent">{deck.subject}</span>}
+                      <span className="badge-neutral font-mono">
+                        {deck.question_count ?? deck.questions?.length ?? 0} câu
+                      </span>
+                    </div>
+                    <h3 className="line-clamp-2 text-sm font-bold text-ink">{deck.title}</h3>
+                    {deck.description && (
+                      <p className="line-clamp-2 text-xs text-ink-muted">{deck.description}</p>
+                    )}
+                  </div>
+                  <div className="flex items-center justify-between gap-2 border-t border-line pt-2.5 text-xs">
+                    <span className="truncate text-[11px] text-ink-muted">
+                      {deck.author_display || deck.creator_display || 'Cộng đồng MetaLearn'}
+                    </span>
+                    <Link
+                      to={`/public/mistake-decks/${encodeURIComponent(deck.slug)}`}
+                      className="inline-flex items-center gap-1 font-semibold text-accent-600 hover:underline"
+                    >
+                      Mở bộ ôn <ExternalLink className="h-3 w-3" />
+                    </Link>
+                  </div>
+                </article>
+              ))}
+            </div>
+          )
+        ) : loading ? (
           <div className="space-y-3">
             {[1, 2, 3].map((i) => (
               <div key={i} className="card h-32 animate-pulse bg-surface-muted/60" />

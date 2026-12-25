@@ -234,6 +234,28 @@ impl AuthUser {
     }
 }
 
+/// Loads a user by ID through the 45s in-RAM Moka `user_sessions` cache (with DB fallback).
+pub async fn load_user_cached(state: &AppState, user_id: &str) -> AppResult<Option<User>> {
+    if let Some(cached) = state.cache.user_sessions.get(user_id).await {
+        state.cache.record_hit();
+        return Ok(Some(cached));
+    }
+    state.cache.record_miss();
+    let db = state.db.get().await?;
+    let found = db
+        .collection::<User>("users")
+        .find_one(doc! { "id": user_id })
+        .await?;
+    if let Some(ref u) = found {
+        state
+            .cache
+            .user_sessions
+            .insert(user_id.to_string(), u.clone())
+            .await;
+    }
+    Ok(found)
+}
+
 impl FromRequestParts<AppState> for AuthUser {
     type Rejection = AppError;
 
@@ -244,10 +266,7 @@ impl FromRequestParts<AppState> for AuthUser {
         let token = extract_bearer(parts)
             .ok_or_else(|| AppError::unauthorized("Vui lòng đăng nhập để tiếp tục."))?;
         let claims = verify_jwt(&token, &state.config.jwt_secret)?;
-        let db = state.db.get().await?;
-        let user = db
-            .collection::<User>("users")
-            .find_one(doc! { "id": &claims.sub })
+        let user = load_user_cached(state, &claims.sub)
             .await?
             .ok_or_else(|| AppError::unauthorized("Tài khoản không còn tồn tại."))?;
         if !user.is_active {
@@ -281,14 +300,7 @@ impl FromRequestParts<AppState> for OptionalAuthUser {
         let Ok(claims) = verify_jwt(&token, &state.config.jwt_secret) else {
             return Ok(OptionalAuthUser(None));
         };
-        let Ok(db) = state.db.get().await else {
-            return Ok(OptionalAuthUser(None));
-        };
-        let Ok(Some(user)) = db
-            .collection::<User>("users")
-            .find_one(doc! { "id": &claims.sub })
-            .await
-        else {
+        let Ok(Some(user)) = load_user_cached(state, &claims.sub).await else {
             return Ok(OptionalAuthUser(None));
         };
         if !user.is_active {

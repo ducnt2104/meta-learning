@@ -111,6 +111,20 @@ pub fn fuzzy_search_library(
 }
 
 #[wasm_bindgen]
+pub fn search_catalog_items(items_json: &str, query: &str, filters_json: &str) -> String {
+    match search::search_catalog_items_impl(items_json, query, filters_json) {
+        Ok(res) => to_json_string(&res),
+        Err(err) => json!({
+            "error": err,
+            "ids": [],
+            "total": 0,
+            "elapsed_us": 0
+        })
+        .to_string(),
+    }
+}
+
+#[wasm_bindgen]
 pub fn compress_json_payload(json_str: &str) -> String {
     match codec::compress_json_payload_impl(json_str) {
         Ok(res) => to_json_string(&res),
@@ -381,6 +395,15 @@ mod tests {
         .unwrap();
         assert_eq!(search_res["total"], 1);
         assert_eq!(search_res["results"][0]["id"], "l1");
+
+        let cat_res: serde_json::Value = serde_json::from_str(&search_catalog_items(
+            r#"[{"id":"c1","name":"Phượng Hoàng Tri Thức","category":"titles","rarity":"epic"}]"#,
+            "phuong hoang",
+            r#"{"category":"titles"}"#,
+        ))
+        .unwrap();
+        assert_eq!(cat_res["total"], 1);
+        assert_eq!(cat_res["ids"][0], "c1");
 
         let min_res: serde_json::Value = serde_json::from_str(&compress_json_payload(
             r#"{ "correct_index": 0, "selected_index": null }"#,
