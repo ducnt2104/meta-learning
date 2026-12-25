@@ -239,7 +239,7 @@ export function App() {
                         <Route path="/public/mistakes/:slug" element={<PublicResourcePage kind="mistake" />} />
                         <Route path="/public/mistake-decks/:slug" element={<PublicResourcePage kind="mistake" />} />
 
-                        {/* Public / Guest-Friendly Learning, Library & Exam Join */}
+                        {/* Public Learning, Library & Exam Join */}
                         <Route path="/library" element={<LibraryPage />} />
                         <Route path="/community" element={<CommunityHubPage />} />
                         <Route path="/learn" element={<LearnPage />} />

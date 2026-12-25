@@ -1,8 +1,8 @@
 use crate::models::{
-    AnswerEntry, DiagnosticQuestion, DiagnosticReport, LayerItem, Question, QuestionTiming,
-    Submission, SubmissionDetail,
+    AnswerEntry, CognitiveLevel, DiagnosticQuestion, DiagnosticReport, LayerItem, Question,
+    QuestionTiming, QuestionType, Submission, SubmissionDetail,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Serialize)]
@@ -61,13 +61,14 @@ pub struct ExamAnalytics {
     pub leaderboard: Vec<LeaderboardEntry>,
 }
 
-/// Computes the top 10 most-missed questions across all submissions (works for all 4 question types:
+/// Computes the top `top_n` most-missed questions across all submissions (works for all 4 question types:
 /// MCQ, True/False, Short Answer, Essay) ranked by `wrong_rate_pct` DESC, then `wrong_count` DESC.
-pub fn compute_most_missed_questions(
+pub fn compute_most_missed_questions_top_n(
     questions: &[Question],
     submissions: &[Submission],
+    top_n: usize,
 ) -> Vec<MostMissedQuestion> {
-    if questions.is_empty() || submissions.is_empty() {
+    if questions.is_empty() || submissions.is_empty() || top_n == 0 {
         return Vec::new();
     }
     let mut ranked: Vec<MostMissedQuestion> = questions
@@ -110,8 +111,209 @@ pub fn compute_most_missed_questions(
             .then_with(|| b.wrong_count.cmp(&a.wrong_count))
             .then_with(|| a.question_index.cmp(&b.question_index))
     });
-    ranked.truncate(10);
+    ranked.truncate(top_n);
     ranked
+}
+
+/// Computes the top 10 most-missed questions across all submissions (works for all 4 question types:
+/// MCQ, True/False, Short Answer, Essay) ranked by `wrong_rate_pct` DESC, then `wrong_count` DESC.
+pub fn compute_most_missed_questions(
+    questions: &[Question],
+    submissions: &[Submission],
+) -> Vec<MostMissedQuestion> {
+    compute_most_missed_questions_top_n(questions, submissions, 10)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DiagnosticBreakdownItem {
+    pub key: String,
+    pub label: String,
+    pub correct: usize,
+    pub total: usize,
+    pub accuracy_pct: f64,
+    pub avg_time_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DiagnosticGapReport {
+    pub topic_breakdown: Vec<DiagnosticBreakdownItem>,
+    pub question_type_breakdown: Vec<DiagnosticBreakdownItem>,
+    pub bloom_breakdown: Vec<DiagnosticBreakdownItem>,
+    pub avg_time_ms: u64,
+    pub total_time_ms: u64,
+    pub weak_topics: Vec<String>,
+    pub wrong_question_ids: Vec<String>,
+    pub wrong_question_indices: Vec<usize>,
+}
+
+fn question_type_label(qt: QuestionType) -> (&'static str, &'static str) {
+    match qt {
+        QuestionType::McqSingle => ("MCQ_SINGLE", "Trắc nghiệm (Phần I)"),
+        QuestionType::TrueFalseGroup => ("TRUE_FALSE_GROUP", "Đúng / Sai (Phần II)"),
+        QuestionType::ShortAnswer => ("SHORT_ANSWER", "Trả lời ngắn (Phần III)"),
+        QuestionType::Essay => ("ESSAY", "Tự luận (Phần IV)"),
+    }
+}
+
+fn cognitive_level_label(lvl: CognitiveLevel) -> (&'static str, &'static str) {
+    match lvl {
+        CognitiveLevel::Remember => ("REMEMBER", "Nhận biết (NB)"),
+        CognitiveLevel::Understand => ("UNDERSTAND", "Thông hiểu (TH)"),
+        CognitiveLevel::Apply => ("APPLY", "Vận dụng (VD)"),
+        CognitiveLevel::HighApply => ("HIGH_APPLY", "Vận dụng cao (VDC)"),
+    }
+}
+
+/// Computes post-exam Diagnostic Gap Analysis across Topic, GDPT 2018 Question Type,
+/// Bloom Cognitive Level, and per-question timing with zero NaN/div-by-zero edge cases.
+pub fn compute_diagnostic_gap_report(
+    details: &[SubmissionDetail],
+    timings: &[QuestionTiming],
+    total_duration_ms: u64,
+) -> DiagnosticGapReport {
+    if details.is_empty() {
+        return DiagnosticGapReport {
+            topic_breakdown: Vec::new(),
+            question_type_breakdown: Vec::new(),
+            bloom_breakdown: Vec::new(),
+            avg_time_ms: 0,
+            total_time_ms: total_duration_ms,
+            weak_topics: Vec::new(),
+            wrong_question_ids: Vec::new(),
+            wrong_question_indices: Vec::new(),
+        };
+    }
+
+    let mut time_map: HashMap<&str, u64> = HashMap::new();
+    let mut sum_timings_ms: u64 = 0;
+    for t in timings {
+        *time_map.entry(t.question_id.as_str()).or_insert(0) += t.time_ms;
+        sum_timings_ms = sum_timings_ms.saturating_add(t.time_ms);
+    }
+
+    let total_time_ms = if sum_timings_ms > 0 {
+        sum_timings_ms
+    } else {
+        total_duration_ms
+    };
+    let avg_time_ms = total_time_ms / (details.len() as u64);
+    let has_per_q_timings = sum_timings_ms > 0;
+
+    // Accumulators: (correct, total, time_ms)
+    let mut topic_acc: HashMap<String, (usize, usize, u64)> = HashMap::new();
+    let mut qtype_acc: HashMap<QuestionType, (usize, usize, u64)> = HashMap::new();
+    let mut bloom_acc: HashMap<CognitiveLevel, (usize, usize, u64)> = HashMap::new();
+
+    let mut wrong_question_ids = Vec::new();
+    let mut wrong_question_indices = Vec::new();
+
+    for (idx, d) in details.iter().enumerate() {
+        let q_time = if has_per_q_timings {
+            time_map.get(d.question_id.as_str()).copied().unwrap_or(0)
+        } else {
+            avg_time_ms
+        };
+        let ok = usize::from(d.is_correct);
+
+        if !d.is_correct {
+            wrong_question_ids.push(d.question_id.clone());
+            wrong_question_indices.push(idx);
+        }
+
+        let topic_key = {
+            let trimmed = d.topic_tag.trim();
+            if trimmed.is_empty() {
+                "Chưa phân chủ đề".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let t_entry = topic_acc.entry(topic_key).or_insert((0, 0, 0));
+        t_entry.0 += ok;
+        t_entry.1 += 1;
+        t_entry.2 = t_entry.2.saturating_add(q_time);
+
+        let qt_entry = qtype_acc.entry(d.question_type).or_insert((0, 0, 0));
+        qt_entry.0 += ok;
+        qt_entry.1 += 1;
+        qt_entry.2 = qt_entry.2.saturating_add(q_time);
+
+        let b_entry = bloom_acc.entry(d.cognitive_level).or_insert((0, 0, 0));
+        b_entry.0 += ok;
+        b_entry.1 += 1;
+        b_entry.2 = b_entry.2.saturating_add(q_time);
+    }
+
+    let make_item = |key: String, label: String, (correct, total, t_ms): (usize, usize, u64)| {
+        let accuracy_pct = if total == 0 {
+            0.0
+        } else {
+            round2((correct as f64 / total as f64) * 100.0)
+        };
+        let item_avg_time = if total == 0 { 0 } else { t_ms / (total as u64) };
+        DiagnosticBreakdownItem {
+            key,
+            label,
+            correct,
+            total,
+            accuracy_pct,
+            avg_time_ms: item_avg_time,
+        }
+    };
+
+    let mut topic_breakdown: Vec<DiagnosticBreakdownItem> = topic_acc
+        .into_iter()
+        .map(|(topic, stats)| make_item(topic.clone(), topic, stats))
+        .collect();
+    topic_breakdown.sort_by(|a, b| {
+        a.accuracy_pct
+            .total_cmp(&b.accuracy_pct)
+            .then_with(|| b.total.cmp(&a.total))
+            .then_with(|| a.label.cmp(&b.label))
+    });
+
+    let weak_topics: Vec<String> = topic_breakdown
+        .iter()
+        .filter(|t| t.accuracy_pct < 60.0)
+        .map(|t| t.label.clone())
+        .collect();
+
+    let mut question_type_breakdown = Vec::new();
+    for qt in [
+        QuestionType::McqSingle,
+        QuestionType::TrueFalseGroup,
+        QuestionType::ShortAnswer,
+        QuestionType::Essay,
+    ] {
+        if let Some(stats) = qtype_acc.remove(&qt) {
+            let (k, l) = question_type_label(qt);
+            question_type_breakdown.push(make_item(k.to_string(), l.to_string(), stats));
+        }
+    }
+
+    let mut bloom_breakdown = Vec::new();
+    for lvl in [
+        CognitiveLevel::Remember,
+        CognitiveLevel::Understand,
+        CognitiveLevel::Apply,
+        CognitiveLevel::HighApply,
+    ] {
+        if let Some(stats) = bloom_acc.remove(&lvl) {
+            let (k, l) = cognitive_level_label(lvl);
+            bloom_breakdown.push(make_item(k.to_string(), l.to_string(), stats));
+        }
+    }
+
+    DiagnosticGapReport {
+        topic_breakdown,
+        question_type_breakdown,
+        bloom_breakdown,
+        avg_time_ms,
+        total_time_ms,
+        weak_topics,
+        wrong_question_ids,
+        wrong_question_indices,
+    }
 }
 
 pub fn round2(v: f64) -> f64 {
@@ -258,31 +460,97 @@ pub fn compute_analytics(questions: &[Question], submissions: &[Submission]) -> 
             let mut attempt_count = 0usize;
 
             for sub in submissions {
-                if let Some(ans) = sub.answers.iter().find(|a| a.question_id == q.id) {
-                    if let Some(sel) = ans.selected_index {
-                        attempt_count += 1;
-                        if sel < option_counts.len() {
-                            option_counts[sel] += 1;
+                if let Some(res) = sub.question_results.iter().find(|r| r.question_id == q.id) {
+                    attempt_count += 1;
+                    if res.is_correct {
+                        correct_count += 1;
+                    }
+                    if q.question_type == QuestionType::McqSingle {
+                        let sel = res.selected_index.or_else(|| {
+                            sub.answers
+                                .iter()
+                                .find(|a| a.question_id == q.id)
+                                .and_then(|a| a.selected_index)
+                        });
+                        if let Some(s) = sel {
+                            if s < option_counts.len() {
+                                option_counts[s] += 1;
+                            }
                         }
-                        if sel == q.correct_index {
-                            correct_count += 1;
+                    }
+                } else if let Some(ans) = sub.answers.iter().find(|a| a.question_id == q.id) {
+                    match q.question_type {
+                        QuestionType::McqSingle => {
+                            if let Some(sel) = ans.selected_index {
+                                attempt_count += 1;
+                                if sel < option_counts.len() {
+                                    option_counts[sel] += 1;
+                                }
+                                if sel == q.correct_index {
+                                    correct_count += 1;
+                                }
+                            }
+                        }
+                        QuestionType::TrueFalseGroup => {
+                            if let Some(ref tf_map) = ans.tf_answers {
+                                if !tf_map.is_empty() {
+                                    attempt_count += 1;
+                                    let all_ok = !q.true_false_items.is_empty()
+                                        && q.true_false_items
+                                            .iter()
+                                            .all(|it| tf_map.get(&it.id).copied() == Some(it.is_true));
+                                    if all_ok {
+                                        correct_count += 1;
+                                    }
+                                }
+                            }
+                        }
+                        QuestionType::ShortAnswer => {
+                            if let Some(ref raw) = ans.short_answer {
+                                if !raw.trim().is_empty() {
+                                    attempt_count += 1;
+                                    if crate::scoring::is_short_answer_match(
+                                        raw,
+                                        &q.accepted_answers,
+                                        q.numeric_tolerance,
+                                    ) {
+                                        correct_count += 1;
+                                    }
+                                }
+                            }
+                        }
+                        QuestionType::Essay => {
+                            if ans
+                                .essay_text
+                                .as_deref()
+                                .map(|s| !s.trim().is_empty())
+                                .unwrap_or(false)
+                                || !ans.essay_media_ids.is_empty()
+                            {
+                                attempt_count += 1;
+                            }
                         }
                     }
                 }
             }
 
-            let correct_rate = if total == 0 {
+            let denom = if total == 0 { 0 } else { total };
+            let correct_rate = if denom == 0 {
                 0.0
             } else {
-                ((correct_count as f64 / total as f64) * 10000.0).round() / 10000.0
+                ((correct_count as f64 / denom as f64) * 10000.0).round() / 10000.0
             };
 
-            let most_common_wrong_index = option_counts
-                .iter()
-                .enumerate()
-                .filter(|(idx, count)| *idx != q.correct_index && **count > 0)
-                .max_by_key(|(_, count)| **count)
-                .map(|(idx, _)| idx);
+            let most_common_wrong_index = if q.question_type == QuestionType::McqSingle {
+                option_counts
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, count)| *idx != q.correct_index && **count > 0)
+                    .max_by_key(|(_, count)| **count)
+                    .map(|(idx, _)| idx)
+            } else {
+                None
+            };
 
             ItemAnalysis {
                 question_id: q.id.clone(),
@@ -723,5 +991,153 @@ mod tests {
         assert_eq!(sanitize_csv_cell("Bình thường"), "Bình thường");
         let csv = export_submissions_csv("Đề 1", &[]);
         assert!(csv.starts_with('\u{FEFF}'));
+    }
+
+    #[test]
+    fn item_analysis_covers_all_four_gdpt_question_types() {
+        use crate::models::{ExamSection, TrueFalseSubItem};
+        let q1 = Question::mcq_simple(
+            "q-mcq".into(),
+            "MCQ".into(),
+            vec!["A".into(), "B".into(), "C".into(), "D".into()],
+            1,
+            String::new(),
+            "Hàm số".into(),
+            "easy".into(),
+            None,
+        );
+        let mut q2 = Question::mcq_simple("q-tf".into(), "TF".into(), vec![], 0, String::new(), "Tích phân".into(), "medium".into(), None);
+        q2.section = ExamSection::PartIi;
+        q2.question_type = QuestionType::TrueFalseGroup;
+        q2.true_false_items = vec![
+            TrueFalseSubItem { id: "a".into(), content: "a".into(), is_true: true },
+            TrueFalseSubItem { id: "b".into(), content: "b".into(), is_true: false },
+        ];
+        let mut q3 = Question::mcq_simple("q-sa".into(), "SA".into(), vec![], 0, String::new(), "Xác suất".into(), "hard".into(), None);
+        q3.section = ExamSection::PartIii;
+        q3.question_type = QuestionType::ShortAnswer;
+        q3.accepted_answers = vec!["12,5".into()];
+        let mut q4 = Question::mcq_simple("q-es".into(), "Essay".into(), vec![], 0, String::new(), "Hình học".into(), "hard".into(), None);
+        q4.section = ExamSection::PartIv;
+        q4.question_type = QuestionType::Essay;
+
+        let make_detail = |qid: &str, qt: QuestionType, sec: ExamSection, ok: bool, sel: Option<usize>| SubmissionDetail {
+            question_id: qid.into(),
+            selected_index: sel,
+            correct_index: 1,
+            is_correct: ok,
+            explanation: String::new(),
+            content: qid.into(),
+            options: vec![],
+            question_type: qt,
+            section: sec,
+            cognitive_level: CognitiveLevel::Understand,
+            topic_tag: String::new(),
+            awarded_points_centi: if ok { 100 } else { 0 },
+            max_points_centi: 100,
+            tf_answers: None,
+            tf_correct_map: None,
+            tf_correct_count: None,
+            true_false_items: vec![],
+            short_answer: None,
+            accepted_answers: vec![],
+            essay_text: None,
+            essay_media_ids: vec![],
+            sample_answer: None,
+            essay_grading: None,
+            image_url: None,
+            mermaid_diagram: None,
+            interactive_graph: None,
+        };
+
+        let mut s1 = sub("s1", "An", 7.5, 100, None, None);
+        s1.question_results = vec![
+            make_detail("q-mcq", QuestionType::McqSingle, ExamSection::PartI, true, Some(1)),
+            make_detail("q-tf", QuestionType::TrueFalseGroup, ExamSection::PartIi, true, None),
+            make_detail("q-sa", QuestionType::ShortAnswer, ExamSection::PartIii, false, None),
+            make_detail("q-es", QuestionType::Essay, ExamSection::PartIv, true, None),
+        ];
+        let mut s2 = sub("s2", "Bình", 2.5, 110, None, None);
+        s2.question_results = vec![
+            make_detail("q-mcq", QuestionType::McqSingle, ExamSection::PartI, false, Some(2)),
+            make_detail("q-tf", QuestionType::TrueFalseGroup, ExamSection::PartIi, true, None),
+            make_detail("q-sa", QuestionType::ShortAnswer, ExamSection::PartIii, true, None),
+            make_detail("q-es", QuestionType::Essay, ExamSection::PartIv, false, None),
+        ];
+
+        let analytics = compute_analytics(&[q1, q2, q3, q4], &[s1, s2]);
+        assert_eq!(analytics.item_analysis.len(), 4);
+        assert_eq!(analytics.item_analysis[0].correct_rate, 0.5);
+        assert_eq!(analytics.item_analysis[0].most_common_wrong_index, Some(2));
+        assert_eq!(analytics.item_analysis[1].correct_count, 2);
+        assert_eq!(analytics.item_analysis[1].correct_rate, 1.0);
+        assert_eq!(analytics.item_analysis[2].correct_count, 1);
+        assert_eq!(analytics.item_analysis[2].correct_rate, 0.5);
+        assert_eq!(analytics.item_analysis[3].correct_count, 1);
+        assert_eq!(analytics.item_analysis[3].correct_rate, 0.5);
+    }
+
+    #[test]
+    fn diagnostic_gap_report_computes_topic_type_bloom_timing_and_weak_topics() {
+        use crate::models::ExamSection;
+        let mk = |id: &str, qt: QuestionType, sec: ExamSection, lvl: CognitiveLevel, topic: &str, ok: bool| SubmissionDetail {
+            question_id: id.into(),
+            selected_index: None,
+            correct_index: 0,
+            is_correct: ok,
+            explanation: String::new(),
+            content: id.into(),
+            options: vec![],
+            question_type: qt,
+            section: sec,
+            cognitive_level: lvl,
+            topic_tag: topic.into(),
+            awarded_points_centi: if ok { 100 } else { 0 },
+            max_points_centi: 100,
+            tf_answers: None,
+            tf_correct_map: None,
+            tf_correct_count: None,
+            true_false_items: vec![],
+            short_answer: None,
+            accepted_answers: vec![],
+            essay_text: None,
+            essay_media_ids: vec![],
+            sample_answer: None,
+            essay_grading: None,
+            image_url: None,
+            mermaid_diagram: None,
+            interactive_graph: None,
+        };
+        let details = vec![
+            mk("q1", QuestionType::McqSingle, ExamSection::PartI, CognitiveLevel::Remember, "Hàm số", true),
+            mk("q2", QuestionType::McqSingle, ExamSection::PartI, CognitiveLevel::Understand, "Hàm số", true),
+            mk("q3", QuestionType::TrueFalseGroup, ExamSection::PartIi, CognitiveLevel::Apply, "Tích phân", false),
+            mk("q4", QuestionType::ShortAnswer, ExamSection::PartIii, CognitiveLevel::HighApply, "Tích phân", false),
+        ];
+        let timings = vec![
+            QuestionTiming { question_id: "q1".into(), time_ms: 10_000 },
+            QuestionTiming { question_id: "q2".into(), time_ms: 20_000 },
+            QuestionTiming { question_id: "q3".into(), time_ms: 30_000 },
+            QuestionTiming { question_id: "q4".into(), time_ms: 60_000 },
+        ];
+        let rep = compute_diagnostic_gap_report(&details, &timings, 120_000);
+        assert_eq!(rep.total_time_ms, 120_000);
+        assert_eq!(rep.avg_time_ms, 30_000);
+        assert_eq!(rep.wrong_question_ids, vec!["q3", "q4"]);
+        assert_eq!(rep.wrong_question_indices, vec![2, 3]);
+        assert_eq!(rep.weak_topics, vec!["Tích phân"]);
+        assert_eq!(rep.topic_breakdown[0].label, "Tích phân");
+        assert_eq!(rep.topic_breakdown[0].accuracy_pct, 0.0);
+        assert_eq!(rep.topic_breakdown[0].avg_time_ms, 45_000);
+        assert_eq!(rep.topic_breakdown[1].label, "Hàm số");
+        assert_eq!(rep.topic_breakdown[1].accuracy_pct, 100.0);
+        assert_eq!(rep.question_type_breakdown.len(), 3);
+        assert_eq!(rep.bloom_breakdown.len(), 4);
+
+        // Empty input produces clean zero values with zero NaN
+        let empty = compute_diagnostic_gap_report(&[], &[], 0);
+        assert_eq!(empty.avg_time_ms, 0);
+        assert!(empty.topic_breakdown.is_empty());
+        assert!(empty.wrong_question_ids.is_empty());
     }
 }

@@ -446,7 +446,7 @@ export const StudyPetWidget: React.FC<StudyPetWidgetProps> = ({
             {buffs.wrongReviewReminder && (
               <span
                 className="inline-flex items-center gap-1 rounded-full border border-sky-500/35 bg-sky-500/10 px-2 py-0.5 text-[11px] font-semibold text-sky-700 dark:text-sky-300"
-                title="Tự động nhắc lịch ôn câu sai theo thuật toán FSRS khi có thẻ đến hạn"
+                title="Tự động nhắc lịch ôn tập câu sai thông minh khi có thẻ đến hạn"
               >
                 <BellRing className="h-3 w-3" />
                 Nhắc ôn câu sai

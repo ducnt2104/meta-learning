@@ -72,6 +72,107 @@ pub fn validate_image_bytes(
     Ok(sniffed)
 }
 
+/// Strict exam-figure image validator (`POST /api/exams/media/upload`):
+/// Allows ONLY `image/webp`, `image/png`, `image/jpeg` up to 5 MB with verified magic bytes.
+pub fn validate_exam_image_bytes(
+    claimed_mime: &str,
+    bytes: &[u8],
+) -> AppResult<(&'static str, &'static str)> {
+    if bytes.is_empty() {
+        return Err(AppError::validation("EMPTY_IMAGE", "Tệp hình ảnh trống."));
+    }
+    if bytes.len() > MAX_MEDIA_BYTES {
+        return Err(AppError::validation(
+            "MEDIA_TOO_LARGE",
+            "Ảnh vượt quá dung lượng tối đa 5MB.",
+        ));
+    }
+
+    let sniffed = match sniff_image_magic(bytes) {
+        Some(("image/png", ext)) => ("image/png", ext),
+        Some(("image/jpeg", ext)) => ("image/jpeg", ext),
+        Some(("image/webp", ext)) => ("image/webp", ext),
+        _ => {
+            return Err(AppError::validation(
+                "INVALID_IMAGE_TYPE",
+                "Chỉ chấp nhận định dạng ảnh WEBP, PNG hoặc JPEG hợp lệ.",
+            ));
+        }
+    };
+
+    let normalized_claim = claimed_mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if !normalized_claim.is_empty() && normalized_claim != "application/octet-stream" {
+        let canonical_claim = match normalized_claim.as_str() {
+            "image/png" => "image/png",
+            "image/jpeg" | "image/jpg" => "image/jpeg",
+            "image/webp" => "image/webp",
+            _ => {
+                return Err(AppError::validation(
+                    "INVALID_MIME",
+                    "Định dạng ảnh không được hỗ trợ (chỉ chấp nhận image/webp, image/png, image/jpeg).",
+                ));
+            }
+        };
+        if canonical_claim != sniffed.0 {
+            return Err(AppError::validation(
+                "MIME_MISMATCH",
+                "Nội dung tệp ảnh không khớp với định dạng khai báo.",
+            ));
+        }
+    }
+
+    Ok(sniffed)
+}
+
+/// Decodes & validates a base64 `data:image/<webp|png|jpeg>;base64,...` URI (max 5 MB decoded).
+pub fn decode_exam_media_data_url(data_url: &str) -> AppResult<(&'static str, &'static str, Vec<u8>)> {
+    let trimmed = data_url.trim();
+    let rest = trimmed.strip_prefix("data:").ok_or_else(|| {
+        AppError::validation(
+            "INVALID_DATA_URL",
+            "Chuỗi ảnh base64 không hợp lệ (phải bắt đầu bằng data:image/...;base64,).",
+        )
+    })?;
+    let (meta, b64_part) = rest.split_once(',').ok_or_else(|| {
+        AppError::validation(
+            "INVALID_DATA_URL",
+            "Chuỗi ảnh data_url thiếu dữ liệu base64.",
+        )
+    })?;
+    let meta_lower = meta.trim().to_ascii_lowercase();
+    if !meta_lower.ends_with(";base64") {
+        return Err(AppError::validation(
+            "INVALID_DATA_URL",
+            "Chỉ hỗ trợ data_url mã hóa base64.",
+        ));
+    }
+    let claimed_mime = meta_lower.trim_end_matches(";base64").trim();
+    if !matches!(claimed_mime, "image/webp" | "image/png" | "image/jpeg" | "image/jpg") {
+        return Err(AppError::validation(
+            "INVALID_MIME",
+            "Chỉ chấp nhận ảnh image/webp, image/png hoặc image/jpeg.",
+        ));
+    }
+    // Pre-decode cap so malicious payloads cannot spike RAM before hitting 5 MB check
+    let compact_b64: String = b64_part.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact_b64.len() > 7_000_000 {
+        return Err(AppError::validation(
+            "MEDIA_TOO_LARGE",
+            "Ảnh vượt quá dung lượng tối đa 5MB.",
+        ));
+    }
+    let decoded = STANDARD.decode(&compact_b64).map_err(|_| {
+        AppError::validation("INVALID_BASE64", "Dữ liệu base64 của ảnh bị lỗi.")
+    })?;
+    let (canonical_mime, ext) = validate_exam_image_bytes(claimed_mime, &decoded)?;
+    Ok((canonical_mime, ext, decoded))
+}
+
 fn sniff_image_magic(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
     if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
         return Some(("image/png", "png"));
@@ -490,6 +591,38 @@ mod tests {
         let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>";
         assert!(validate_image_bytes("image/svg+xml", svg).is_err());
         assert!(validate_image_bytes("image/png", &[]).is_err());
+    }
+
+    #[test]
+    fn exam_media_strict_whitelist_data_url_and_size_cap() {
+        let webp = b"RIFF\x12\x00\x00\x00WEBPVP8 0000";
+        let png = b"\x89PNG\r\n\x1a\n0000";
+        let jpg = b"\xFF\xD8\xFF\xE0xxxx";
+        let gif = b"GIF89a000000";
+
+        assert_eq!(validate_exam_image_bytes("image/webp", webp).unwrap(), ("image/webp", "webp"));
+        assert_eq!(validate_exam_image_bytes("image/png", png).unwrap(), ("image/png", "png"));
+        assert_eq!(validate_exam_image_bytes("image/jpeg", jpg).unwrap(), ("image/jpeg", "jpg"));
+
+        // Reject GIF, SVG, spoofed MIME, and >5MB oversize
+        assert!(validate_exam_image_bytes("image/gif", gif).is_err());
+        assert!(validate_exam_image_bytes("image/webp", png).is_err());
+        let mut oversized = vec![0u8; MAX_MEDIA_BYTES + 1];
+        oversized[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        assert!(validate_exam_image_bytes("image/png", &oversized).is_err());
+
+        // Data URL roundtrip for WEBP
+        let data_url = format!("data:image/webp;base64,{}", STANDARD.encode(webp));
+        let (mime, ext, bytes) = decode_exam_media_data_url(&data_url).unwrap();
+        assert_eq!(mime, "image/webp");
+        assert_eq!(ext, "webp");
+        assert_eq!(bytes, webp);
+
+        // Reject SVG & GIF data URLs
+        let gif_url = format!("data:image/gif;base64,{}", STANDARD.encode(gif));
+        assert!(decode_exam_media_data_url(&gif_url).is_err());
+        let svg_url = format!("data:image/svg+xml;base64,{}", STANDARD.encode(b"<svg/>"));
+        assert!(decode_exam_media_data_url(&svg_url).is_err());
     }
 
     #[test]

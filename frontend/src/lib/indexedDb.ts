@@ -2,21 +2,22 @@ import type {
   AiLocalCacheEntry,
   CoinLedgerEntry,
   ExamDraft,
+  ExamSessionSnapshot,
   HandbookProgressRecord,
   LearningPath,
   LibraryItem,
   LibraryManifestItem,
   LocalOutboxRecord,
   LocalSubmissionRecord,
+  PendingCheatLogEvent,
   QuestionFlag,
   QueuedSubmission,
   UserWallet,
   WalletStateRecord,
 } from '@/types';
-import { createId } from './id';
 
 const DB_NAME = 'metalearn_ai_local';
-export const DB_VERSION = 3;
+export const DB_VERSION = 4;
 
 const STORE_META = 'meta';
 const STORE_PATHS = 'learning_paths';
@@ -34,13 +35,16 @@ const STORE_SYNC_OUTBOX = 'sync_outbox';
 const STORE_AI_LOCAL_CACHE = 'ai_local_cache';
 const STORE_HANDBOOK_PROGRESS = 'handbook_progress';
 
-const GUEST_ID_KEY = 'metalearn_guest_session_id';
+// v4.0 Local-First Exam Session Snapshots
+const STORE_EXAM_SESSIONS = 'exam_sessions';
 
 const LS_WALLET_STATE_PREFIX = 'ml_v3_wallet_state_';
 const LS_COIN_LEDGER_KEY = 'ml_v3_coin_ledger';
 const LS_SYNC_OUTBOX_KEY = 'ml_v3_sync_outbox';
 const LS_AI_LOCAL_CACHE_KEY = 'ml_v3_ai_local_cache';
 const LS_HANDBOOK_PROGRESS_KEY = 'ml_v3_handbook_progress';
+const LS_EXAM_SESSIONS_INDEX_KEY = 'ml_v4_exam_sessions_idx';
+const LS_EXAM_SESSION_PREFIX = 'ml_v4_exam_session_';
 
 // Lightweight in-memory fallback when both IndexedDB and localStorage are unavailable (e.g. SSR/Node tests)
 const memoryFallbackStore = new Map<string, string>();
@@ -98,6 +102,12 @@ function openDb(): Promise<IDBDatabase | null> {
         if (!db.objectStoreNames.contains(STORE_HANDBOOK_PROGRESS)) {
           db.createObjectStore(STORE_HANDBOOK_PROGRESS, { keyPath: 'chapter_id' });
         }
+        if (!db.objectStoreNames.contains(STORE_EXAM_SESSIONS)) {
+          const examSessStore = db.createObjectStore(STORE_EXAM_SESSIONS, {
+            keyPath: 'share_code',
+          });
+          examSessStore.createIndex('by_updated_at_ms', 'updated_at_ms', { unique: false });
+        }
       };
       request.onsuccess = () => resolve(request.result);
       request.onerror = () => resolve(null);
@@ -143,27 +153,6 @@ function lsRemove(key: string): void {
     }
   } catch {
     // ignore
-  }
-}
-
-export function getGuestSessionId(): string {
-  try {
-    if (typeof localStorage !== 'undefined') {
-      let existing = localStorage.getItem(GUEST_ID_KEY);
-      if (!existing) {
-        existing = createId('guest');
-        localStorage.setItem(GUEST_ID_KEY, existing);
-      }
-      return existing;
-    }
-    let mem = memoryFallbackStore.get(GUEST_ID_KEY);
-    if (!mem) {
-      mem = createId('guest');
-      memoryFallbackStore.set(GUEST_ID_KEY, mem);
-    }
-    return mem;
-  } catch {
-    return createId('guest');
   }
 }
 
@@ -295,7 +284,6 @@ export async function getLocalLearningPath(id: string): Promise<LearningPath | n
 export async function saveLocalLearningPath(path: LearningPath): Promise<void> {
   const enriched = {
     ...path,
-    guest_session_id: path.guest_session_id || getGuestSessionId(),
     updated_at: new Date().toISOString(),
   };
   await idbPut(STORE_PATHS, enriched);
@@ -321,13 +309,6 @@ export async function saveLocalSubmission(record: LocalSubmissionRecord): Promis
   lsSet('ml_local_submissions', [record, ...all]);
 }
 
-export async function clearGuestLocalStores(): Promise<void> {
-  await idbClear(STORE_PATHS);
-  await idbClear(STORE_SUBMISSIONS);
-  lsRemove('ml_local_paths');
-  lsRemove('ml_local_submissions');
-}
-
 // Exam Drafts (survives F5 and network drops)
 export async function saveExamDraft(draft: ExamDraft): Promise<void> {
   const enriched: ExamDraft = { ...draft, updated_at: Date.now() };
@@ -346,11 +327,6 @@ export async function loadExamDraft(shareCode: string): Promise<ExamDraft | null
 export async function deleteExamDraft(shareCode: string): Promise<void> {
   lsRemove(`exam_draft_${shareCode}`);
   await idbDelete(STORE_DRAFTS, shareCode);
-}
-
-export async function getGuestItemCount(): Promise<{ paths: number; submissions: number }> {
-  const [paths, submissions] = await Promise.all([getLocalLearningPaths(), getLocalSubmissions()]);
-  return { paths: paths.length, submissions: submissions.length };
 }
 
 // ============================================================
@@ -635,4 +611,84 @@ export async function saveHandbookChapterProgress(record: HandbookProgressRecord
     (r) => r.chapter_id !== normalized.chapter_id
   );
   lsSet(LS_HANDBOOK_PROGRESS_KEY, [...existing, normalized]);
+}
+
+// ============================================================
+// v4.0 Local-First — Full Offline Exam Session Snapshots
+// ============================================================
+
+function normalizeExamSessionKey(shareCode: string): string {
+  return (shareCode || '').trim().toUpperCase();
+}
+
+export async function saveExamSessionSnapshot(snapshot: ExamSessionSnapshot): Promise<void> {
+  const key = normalizeExamSessionKey(snapshot.share_code);
+  if (!key) return;
+  const enriched: ExamSessionSnapshot = {
+    ...snapshot,
+    share_code: key,
+    updated_at_ms: snapshot.updated_at_ms || Date.now(),
+  };
+  // Synchronous localStorage mirror ensures even an instant F5 / tab crash loses 0 answers
+  lsSet(`${LS_EXAM_SESSION_PREFIX}${key}`, enriched);
+  const idx = lsGet<string[]>(LS_EXAM_SESSIONS_INDEX_KEY, []);
+  if (!idx.includes(key)) {
+    lsSet(LS_EXAM_SESSIONS_INDEX_KEY, [...idx, key]);
+  }
+  await idbPut(STORE_EXAM_SESSIONS, enriched);
+}
+
+export async function loadExamSessionSnapshot(
+  shareCode: string
+): Promise<ExamSessionSnapshot | null> {
+  const key = normalizeExamSessionKey(shareCode);
+  if (!key) return null;
+  const lsSnap = lsGet<ExamSessionSnapshot | null>(`${LS_EXAM_SESSION_PREFIX}${key}`, null);
+  const idbSnap = await idbGet<ExamSessionSnapshot>(STORE_EXAM_SESSIONS, key);
+  if (!idbSnap) return lsSnap;
+  if (!lsSnap) return idbSnap;
+  return idbSnap.updated_at_ms >= lsSnap.updated_at_ms ? idbSnap : lsSnap;
+}
+
+export async function deleteExamSessionSnapshot(shareCode: string): Promise<void> {
+  const key = normalizeExamSessionKey(shareCode);
+  if (!key) return;
+  lsRemove(`${LS_EXAM_SESSION_PREFIX}${key}`);
+  const idx = lsGet<string[]>(LS_EXAM_SESSIONS_INDEX_KEY, []).filter((k) => k !== key);
+  lsSet(LS_EXAM_SESSIONS_INDEX_KEY, idx);
+  await idbDelete(STORE_EXAM_SESSIONS, key);
+}
+
+export async function getAllExamSessionSnapshots(): Promise<ExamSessionSnapshot[]> {
+  const idbAll = await idbGetAll<ExamSessionSnapshot>(STORE_EXAM_SESSIONS, '');
+  const idx = lsGet<string[]>(LS_EXAM_SESSIONS_INDEX_KEY, []);
+  const byKey = new Map<string, ExamSessionSnapshot>();
+  for (const s of idbAll) {
+    if (s?.share_code) byKey.set(normalizeExamSessionKey(s.share_code), s);
+  }
+  for (const key of idx) {
+    const lsSnap = lsGet<ExamSessionSnapshot | null>(`${LS_EXAM_SESSION_PREFIX}${key}`, null);
+    if (!lsSnap) continue;
+    const prev = byKey.get(key);
+    if (!prev || lsSnap.updated_at_ms > prev.updated_at_ms) {
+      byKey.set(key, lsSnap);
+    }
+  }
+  return Array.from(byKey.values()).sort((a, b) => (b.updated_at_ms || 0) - (a.updated_at_ms || 0));
+}
+
+export async function appendPendingCheatLogToSession(
+  shareCode: string,
+  event: PendingCheatLogEvent
+): Promise<void> {
+  const snap = await loadExamSessionSnapshot(shareCode);
+  if (!snap) return;
+  const existing = Array.isArray(snap.pending_cheat_logs) ? snap.pending_cheat_logs : [];
+  if (existing.some((e) => e.id === event.id)) return;
+  await saveExamSessionSnapshot({
+    ...snap,
+    pending_cheat_logs: [...existing, event],
+    dirty_sync: true,
+    updated_at_ms: Date.now(),
+  });
 }

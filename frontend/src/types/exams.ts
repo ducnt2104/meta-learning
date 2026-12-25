@@ -41,6 +41,14 @@ export interface ExamPreviewSampleQuestion {
   options?: string[];
 }
 
+export interface ExamReadingPassageSummary {
+  id: string;
+  title?: string;
+  content: string;
+  media_urls?: string[];
+  question_indices?: number[];
+}
+
 export interface PublicExamPreview {
   id: string;
   code: string;
@@ -49,6 +57,10 @@ export interface PublicExamPreview {
   subject: string;
   grade: string;
   chapter?: string;
+  organization?: string;
+  school_year?: string;
+  original_code?: string;
+  passages?: ExamReadingPassageSummary[];
   difficulty: ExamDifficulty;
   duration_minutes: number;
   question_count: number;
@@ -123,6 +135,87 @@ export interface SubmissionReviewQuestionResult {
   in_mistake_notebook?: boolean;
   awarded_points_centi?: number;
   max_points_centi?: number;
+  topic_tag?: string;
+  cognitive_level?: string;
+  time_spent_ms?: number;
+}
+
+export interface DiagnosticBreakdownItem {
+  key: string;
+  label: string;
+  correct: number;
+  total: number;
+  accuracy_pct: number;
+  avg_time_ms: number;
+}
+
+export interface DiagnosticGapReport {
+  topic_breakdown: DiagnosticBreakdownItem[];
+  question_type_breakdown: DiagnosticBreakdownItem[];
+  bloom_breakdown: DiagnosticBreakdownItem[];
+  avg_time_ms: number;
+  total_time_ms: number;
+  weak_topics: string[];
+  wrong_question_ids: string[];
+  wrong_question_indices: number[];
+}
+
+export interface ProctorStudentSummary {
+  student_id: string;
+  student_name: string;
+  total_violations: number;
+  tab_switches: number;
+  blur_events: number;
+  copy_attempts: number;
+  fullscreen_exits: number;
+  last_event_at?: string | null;
+}
+
+export interface ProctorLogItem {
+  id: string;
+  attempt_id?: string;
+  student_id?: string | null;
+  student_name: string;
+  class_name?: string | null;
+  event_type: string;
+  detail: string;
+  timestamp_iso: string;
+  timestamp_ms?: number;
+}
+
+export interface ProctorLogsResponse {
+  items: ProctorLogItem[];
+  page: number;
+  limit: number;
+  total: number;
+  totalPages: number;
+  hasMore: boolean;
+  student_summaries: ProctorStudentSummary[];
+}
+
+export interface ExamVariantsPreviewResponse {
+  exam_id: string;
+  title?: string;
+  organization?: string;
+  school_year?: string;
+  subject?: string;
+  duration_minutes?: number;
+  variant_count?: number;
+  codes: string[];
+  variants: import('./v2').ExamVariantCode[];
+  master_answer_key_matrix: import('./v2').ExamMasterKeyRow[];
+  passages?: ExamReadingPassageSummary[];
+}
+
+export interface CreateRemedialExamResponse {
+  ok: boolean;
+  exam_id: string;
+  share_code: string;
+  code: string;
+  title: string;
+  question_count: number;
+  take_url?: string;
+  edit_url?: string;
 }
 
 export interface SubmissionReviewResponse {
@@ -137,6 +230,7 @@ export interface SubmissionReviewResponse {
   submitted_at: string;
   answers_hidden?: boolean;
   question_results: SubmissionReviewQuestionResult[];
+  diagnostic_report?: DiagnosticGapReport | null;
 }
 
 export interface SyncMistakesResponse {

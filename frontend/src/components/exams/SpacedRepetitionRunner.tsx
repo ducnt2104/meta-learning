@@ -139,7 +139,7 @@ export function SpacedRepetitionRunner({
               <Brain className="h-5 w-5" />
             </div>
             <div>
-              <h2 className="text-base font-bold text-ink">Ôn tập ngắt quãng (SM-2)</h2>
+              <h2 className="text-base font-bold text-ink">Ôn tập ngắt quãng thông minh</h2>
               <p className="text-[11px] text-ink-muted">
                 {totalCards > 0
                   ? `Tiến độ: ${session.reviewedCount}/${totalCards} thẻ`
@@ -196,7 +196,7 @@ export function SpacedRepetitionRunner({
               <div>
                 <h3 className="text-lg font-bold text-ink">Hoàn thành phiên ôn tập!</h3>
                 <p className="mt-1 text-xs text-ink-muted">
-                  Lịch ôn tiếp theo của từng thẻ đã được cập nhật theo đường cong ghi nhớ SM-2.
+                  Lịch ôn tiếp theo của từng thẻ đã được cập nhật theo đường cong ghi nhớ cá nhân.
                 </p>
               </div>
               <div className="grid w-full max-w-sm grid-cols-3 gap-2">

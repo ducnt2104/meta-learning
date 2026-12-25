@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { BarChart3, Dices, Pause, Play, Plus, RotateCcw } from 'lucide-react';
 import type { LabEngineProps } from '@/labs-catalog/types';
 import { formatLabNumber } from '@/labs-catalog/expr';
-import { simComputeSync } from '@/labs-catalog/wasmBridge';
 import { useCanvasViewport, type CanvasFrameInfo } from '@/hooks/useCanvasViewport';
 import { clamp, safeDiv, safeSqrt } from '../labMath';
 
@@ -111,17 +110,6 @@ export const MathMonteCarloEngine: React.FC<LabEngineProps> = ({
   const cltSampleSize = Math.round(clamp(pickParam(params, ['sample_size', 'n', 'k', 'm'], 12), 1, 64));
   const binomN = Math.round(clamp(pickParam(params, ['n', 'trials_n', 'steps'], 16), 4, 40));
   const binomP = clamp(pickParam(params, ['p', 'prob', 'probability'], 0.5), 0, 1);
-
-  // Warm optional WASM reference check
-  const wasmRefPi = useMemo(() => {
-    const res = simComputeSync<{ pi_estimate?: number }>('math_monte_carlo', {
-      mode: mode === 'buffon' ? 'buffon' : 'pi_circle',
-      trials: 1000,
-      needle_len: needleLen,
-      line_spacing: lineSpacing,
-    });
-    return res?.pi_estimate ?? null;
-  }, [mode, needleLen, lineSpacing]);
 
   const stepBatch = useCallback(
     (count: number) => {
@@ -600,7 +588,7 @@ export const MathMonteCarloEngine: React.FC<LabEngineProps> = ({
         </div>
         <div className={`col-span-2 sm:col-span-1 rounded-xl px-3 py-2 ${isDark ? 'bg-amber-500/10 text-amber-300' : 'bg-amber-50 text-amber-800'}`}>
           <div className="text-[10px] opacity-75">
-            Thống kê {wasmRefPi ? '· WASM sẵn sàng' : ''}
+            Thống kê
           </div>
           <div className="font-mono font-bold">{stats.extra}</div>
         </div>

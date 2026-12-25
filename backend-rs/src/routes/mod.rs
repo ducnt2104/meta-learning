@@ -1,5 +1,6 @@
 pub mod admin;
 pub mod admin_v2;
+pub mod ai_stream;
 pub mod audio;
 pub mod auth;
 pub mod chat;

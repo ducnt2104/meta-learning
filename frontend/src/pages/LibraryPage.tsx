@@ -42,7 +42,6 @@ import {
   deleteCachedLibraryItem,
   getCachedLibraryItem,
   getCachedLibraryItemIds,
-  getGuestSessionId,
   saveCachedLibraryItem,
 } from '@/lib/indexedDb';
 import { normalizeVnKeywords } from '@/lib/wasm';
@@ -409,13 +408,9 @@ export function LibraryPage() {
     }
   }, [labEngine, availableEnginesForSubject, labChapter, availableChaptersForSubject]);
 
-  // Pure derived filter + timing (ZERO setState inside useMemo!)
-  const { filteredLabs, searchElapsedMs } = useMemo<{
-    filteredLabs: LabManifestEntry[];
-    searchElapsedMs: number | null;
-  }>(() => {
-    if (manifest.length === 0) return { filteredLabs: [], searchElapsedMs: null };
-    const t0 = typeof performance !== 'undefined' ? performance.now() : 0;
+  // Pure derived filter (ZERO setState inside useMemo!)
+  const filteredLabs = useMemo<LabManifestEntry[]>(() => {
+    if (manifest.length === 0) return [];
 
     const applyExtraFilters = (list: LabManifestEntry[]) =>
       list.filter((item) => {
@@ -425,7 +420,7 @@ export function LibraryPage() {
         return true;
       });
 
-    // Fast path: <10ms Rust WASM inverted fuzzy search when query is non-empty
+    // Fast path: local inverted fuzzy search when query is non-empty
     if (labQuery.trim().length > 0 && !labOfflineOnly) {
       const wasmHit = queryLabsWasmSearchIndex(
         labQuery.trim(),
@@ -444,15 +439,12 @@ export function LibraryPage() {
             .filter((x): x is LabManifestEntry => Boolean(x))
         );
         if (mapped.length > 0 || labQuery.trim().length >= 2) {
-          return {
-            filteredLabs: mapped,
-            searchElapsedMs: Number((wasmHit.elapsedUs / 1000).toFixed(2)),
-          };
+          return mapped;
         }
       }
     }
 
-    const out = applyExtraFilters(
+    return applyExtraFilters(
       localFuzzyFilterLabs(manifest, labQuery, {
         subject: labSubject,
         grade: labGrade,
@@ -462,9 +454,6 @@ export function LibraryPage() {
         savedIds: savedLabIds,
       })
     );
-    const elapsed =
-      typeof performance !== 'undefined' ? Number((performance.now() - t0).toFixed(2)) : null;
-    return { filteredLabs: out, searchElapsedMs: elapsed };
   }, [
     manifest,
     manifestById,
@@ -746,6 +735,10 @@ export function LibraryPage() {
   }, [searchParams, openAsset]);
 
   const handleUpvote = async (item: LibraryManifestItem) => {
+    if (!user) {
+      toast.info('Vui lòng đăng nhập tài khoản để thích học liệu.');
+      return;
+    }
     const prevList = items;
     const prevUpvoted = Boolean(item.upvoted);
     const prevCount = item.upvotes ?? 0;
@@ -757,9 +750,7 @@ export function LibraryPage() {
       ),
     );
     try {
-      const res = await api.post<{ upvotes?: number; upvoted?: boolean }>(`/api/library/${item.id}/upvote`, {
-        guest_session_id: getGuestSessionId(),
-      });
+      const res = await api.post<{ upvotes?: number; upvoted?: boolean }>(`/api/library/${item.id}/upvote`, {});
       setItems((curr) =>
         curr.map((m) =>
           m.id === item.id
@@ -891,10 +882,13 @@ export function LibraryPage() {
   const handleFlagSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!flagTarget) return;
+    if (!user) {
+      toast.info('Vui lòng đăng nhập tài khoản để gửi báo cáo nội dung.');
+      return;
+    }
     try {
       const res = await api.post<{ flag_count?: number }>(`/api/library/${flagTarget.id}/flag`, {
         reason: flagReason.trim() || 'Nội dung cần kiểm tra lại',
-        guest_session_id: getGuestSessionId(),
       });
       const nextCount =
         typeof res?.flag_count === 'number' ? res.flag_count : (flagTarget.flag_count ?? 0) + 1;
@@ -1298,9 +1292,6 @@ export function LibraryPage() {
                     <span className="ml-2 text-status-success">
                       · Đã hoàn thành {completedLabIds.size}
                     </span>
-                  )}
-                  {searchElapsedMs !== null && labQuery.trim() && (
-                    <span className="ml-2 font-mono text-[10px]">({searchElapsedMs} ms)</span>
                   )}
                 </span>
                 {hasLabFilters && (

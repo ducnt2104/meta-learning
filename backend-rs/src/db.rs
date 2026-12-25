@@ -257,6 +257,9 @@ async fn ensure_indexes(db: &Database) {
             IndexModel::builder()
                 .keys(doc! { "creator_id": 1, "deleted_at": 1, "created_at": -1 })
                 .build(),
+            IndexModel::builder()
+                .keys(doc! { "creator_id": 1, "deleted_at": 1, "created_at": -1, "id": -1 })
+                .build(),
         ],
     )
     .await;
@@ -272,6 +275,12 @@ async fn ensure_indexes(db: &Database) {
                 .build(),
             IndexModel::builder().keys(doc! { "exam_id": 1 }).build(),
             IndexModel::builder().keys(doc! { "student_id": 1 }).build(),
+            IndexModel::builder()
+                .keys(doc! { "exam_id": 1, "student_id": 1 })
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "exam_id": 1, "submitted_at_ms": -1 })
+                .build(),
             IndexModel::builder()
                 .keys(doc! { "student_id": 1, "submitted_at_ms": -1 })
                 .build(),
@@ -320,6 +329,9 @@ async fn ensure_indexes(db: &Database) {
             IndexModel::builder().keys(doc! { "teacher_id": 1 }).build(),
             IndexModel::builder()
                 .keys(doc! { "bank_id": 1, "question_type": 1, "cognitive_level": 1 })
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "bank_id": 1, "created_at": -1, "id": -1 })
                 .build(),
         ],
     )
@@ -425,6 +437,12 @@ async fn ensure_indexes(db: &Database) {
             IndexModel::builder()
                 .keys(doc! { "exam_id": 1, "timestamp_ms": -1 })
                 .build(),
+            IndexModel::builder()
+                .keys(doc! { "exam_id": 1, "attempt_id": 1, "timestamp_ms": -1 })
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "exam_id": 1, "student_id": 1, "timestamp_ms": -1 })
+                .build(),
         ],
     )
     .await;
@@ -484,6 +502,9 @@ async fn ensure_indexes(db: &Database) {
             IndexModel::builder()
                 .keys(doc! { "attempt_id": 1 })
                 .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "exam_id": 1, "submitted": 1, "created_at": -1 })
                 .build(),
             IndexModel::builder()
                 .keys(doc! { "created_at": 1 })

@@ -9,7 +9,8 @@ use crate::http_cache::{json_response_with_etag, CachePolicy};
 use crate::models::{
     hydrate_mistake_entry, now_iso, AttemptSnapshot, ClassAssignment, Classroom, Exam,
     MistakeNotebookEntry, PublicTrueFalseSubItem, Question, QuestionSnapshot, QuestionType,
-    ReviewPolicy, Role, ScoringRule, Sm2ReviewItem, Submission, SubmissionDetail, Visibility,
+    ReadingPassage, ReviewPolicy, Role, ScoringRule, Sm2ReviewItem, Submission, SubmissionDetail,
+    Visibility,
 };
 use crate::pagination::{compute_total_pages, PageResponse};
 use crate::routes::classroom::can_manage_class;
@@ -106,6 +107,9 @@ pub struct PublicExamPreview {
     pub grade: String,
     pub chapter: String,
     pub difficulty: String,
+    pub organization: String,
+    pub school_year: String,
+    pub original_code: String,
     pub duration_minutes: u32,
     pub question_count: usize,
     pub creator_id: String,
@@ -119,6 +123,7 @@ pub struct PublicExamPreview {
     pub has_password: bool,
     pub visibility: Visibility,
     pub part_counts: ExamPartCounts,
+    pub passages: Vec<ReadingPassage>,
     pub sample_questions: Vec<SamplePreviewQuestion>,
 }
 
@@ -256,6 +261,9 @@ pub fn build_safe_exam_preview(
         grade,
         chapter: exam.chapter.clone(),
         difficulty: exam.difficulty.clone(),
+        organization: exam.organization.clone(),
+        school_year: exam.school_year.clone(),
+        original_code: exam.original_code.clone(),
         duration_minutes: exam.duration_minutes,
         question_count: exam.questions.len(),
         creator_id: exam.creator_id.clone(),
@@ -269,6 +277,11 @@ pub fn build_safe_exam_preview(
         has_password,
         visibility: exam.visibility,
         part_counts,
+        passages: if hide_samples {
+            Vec::new()
+        } else {
+            exam.passages.clone()
+        },
         sample_questions,
     }
 }
@@ -1985,6 +1998,10 @@ fn synthesize_question_snapshot(
             .image_url
             .clone()
             .or_else(|| exam_q.and_then(|q| q.image_url.clone())),
+        media_urls: exam_q
+            .map(|q| q.media_urls.clone())
+            .unwrap_or_default(),
+        passage_id: exam_q.and_then(|q| q.passage_id.clone()),
         mermaid_diagram: d
             .mermaid_diagram
             .clone()
@@ -2369,6 +2386,8 @@ mod tests {
             topic_tag: "Dao ham".into(),
             difficulty: "easy".into(),
             image_url: None,
+            media_urls: vec![],
+            passage_id: None,
             question_type: QuestionType::McqSingle,
             section: ExamSection::PartI,
             points_centi: Some(25),
@@ -2398,6 +2417,8 @@ mod tests {
             topic_tag: "Ham so".into(),
             difficulty: "medium".into(),
             image_url: None,
+            media_urls: vec![],
+            passage_id: None,
             question_type: QuestionType::TrueFalseGroup,
             section: ExamSection::PartIi,
             points_centi: Some(100),
@@ -2438,6 +2459,8 @@ mod tests {
             topic_tag: "Tich phan".into(),
             difficulty: "hard".into(),
             image_url: None,
+            media_urls: vec![],
+            passage_id: None,
             question_type: QuestionType::ShortAnswer,
             section: ExamSection::PartIii,
             points_centi: Some(50),
@@ -2467,6 +2490,8 @@ mod tests {
             topic_tag: "BDT".into(),
             difficulty: "hard".into(),
             image_url: None,
+            media_urls: vec![],
+            passage_id: None,
             question_type: QuestionType::Essay,
             section: ExamSection::PartIv,
             points_centi: Some(200),
@@ -2525,6 +2550,11 @@ mod tests {
             max_attempts: 0,
             is_published: true,
             questions: vec![q1, q2, q3, q4],
+            passages: vec![],
+            organization: String::new(),
+            school_year: String::new(),
+            original_code: String::new(),
+            section_scores: Default::default(),
             schema_version: 2,
             visibility: Visibility::PublicCommunity,
             exam_mode: ExamMode::Exam,
@@ -2597,8 +2627,22 @@ mod tests {
 
     #[test]
     fn safe_exam_preview_strips_all_answers_explanations_and_secrets() {
-        let exam = sample_exam_with_all_secrets();
+        let mut exam = sample_exam_with_all_secrets();
+        exam.organization = "Sở GD&ĐT TP.HCM".into();
+        exam.school_year = "2025-2026".into();
+        exam.original_code = "204".into();
+        exam.passages = vec![ReadingPassage {
+            id: "p-1".into(),
+            title: "Đoạn đọc hiểu 1".into(),
+            content: "Nội dung đoạn văn mẫu".into(),
+            media_urls: vec![],
+            question_indices: vec![0, 1],
+        }];
         let preview = build_safe_exam_preview(&exam, 42, true, Some(5), false);
+        assert_eq!(preview.organization, "Sở GD&ĐT TP.HCM");
+        assert_eq!(preview.school_year, "2025-2026");
+        assert_eq!(preview.original_code, "204");
+        assert_eq!(preview.passages.len(), 1);
 
         assert_eq!(preview.question_count, 4);
         assert_eq!(
@@ -2643,10 +2687,11 @@ mod tests {
             );
         }
 
-        // Password-protected exam with `hide_samples == true` hides stems completely
+        // Password-protected exam with `hide_samples == true` hides stems & passages completely
         let locked_preview = build_safe_exam_preview(&exam, 42, false, None, true);
         assert!(locked_preview.has_password);
         assert!(locked_preview.sample_questions.is_empty());
+        assert!(locked_preview.passages.is_empty());
         assert_eq!(locked_preview.part_counts.mcq, 1);
     }
 

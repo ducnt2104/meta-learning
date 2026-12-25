@@ -1,4 +1,5 @@
 use crate::error::{AppError, AppResult};
+use crate::matrix::{ExamVariantData, ExamVariantsData};
 use crate::models::{Exam, ExamSection, Question, QuestionType};
 use crate::scoring::centi_to_points;
 use quick_xml::events::Event;
@@ -595,11 +596,19 @@ const SAMPLE_DIAGRAM_PNG: &[u8] = &[
 ];
 
 fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if (c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r') => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn html_escape(s: &str) -> String {
@@ -607,6 +616,26 @@ fn html_escape(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn sanitize_print_img_url(url: &str) -> Option<&str> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("/api/media/")
+        || lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("data:image/png;base64,")
+        || lower.starts_with("data:image/jpeg;base64,")
+        || lower.starts_with("data:image/webp;base64,")
+    {
+        Some(trimmed)
+    } else {
+        None
+    }
 }
 
 fn docx_paragraph(text: &str, bold: bool, font_size_half_pt: u32, center: bool) -> String {
@@ -1477,6 +1506,544 @@ pub fn build_print_exam_html(exam: &Exam) -> String {
     )
 }
 
+fn wrap_minimal_docx_xml(body_xml: &str) -> AppResult<Vec<u8>> {
+    let doc_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>{body_xml}<w:sectPr/></w:body>
+</w:document>"#
+    );
+    let content_types = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>"#;
+    let root_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"#;
+
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut cursor);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (path, content) in [
+            ("[Content_Types].xml", content_types),
+            ("_rels/.rels", root_rels),
+            ("word/document.xml", doc_xml.as_str()),
+        ] {
+            zw.start_file(path, opts)
+                .map_err(|e| AppError::internal(format!("DOCX ZIP err: {e}")))?;
+            zw.write_all(content.as_bytes())
+                .map_err(|e| AppError::internal(format!("DOCX write err: {e}")))?;
+        }
+        zw.finish()
+            .map_err(|e| AppError::internal(format!("DOCX finish err: {e}")))?;
+    }
+    Ok(cursor.into_inner())
+}
+
+fn append_variant_docx_body(exam: &Exam, variant: &ExamVariantData, body: &mut String) {
+    let org_label = if exam.organization.trim().is_empty() {
+        "BỘ GIÁO DỤC VÀ ĐÀO TẠO — ĐỀ KIỂM TRA CHUẨN THPT"
+    } else {
+        exam.organization.trim()
+    };
+    let duration_label = if exam.duration_minutes == 0 {
+        "Không giới hạn thời gian".to_string()
+    } else {
+        format!("{} phút (không kể thời gian phát đề)", exam.duration_minutes)
+    };
+    let grade_label = if !exam.grade_level.trim().is_empty() {
+        exam.grade_level.as_str()
+    } else {
+        exam.grade.as_str()
+    };
+
+    body.push_str(&docx_paragraph(org_label, true, 24, true));
+    body.push_str(&docx_paragraph(&exam.title.to_uppercase(), true, 28, true));
+    body.push_str(&docx_paragraph(
+        &format!(
+            "Môn: {} | Khối/Lớp: {} | Thời gian: {} | MÃ ĐỀ: {}",
+            if exam.subject.trim().is_empty() {
+                "Tổng hợp"
+            } else {
+                exam.subject.trim()
+            },
+            if grade_label.trim().is_empty() {
+                "Tự do"
+            } else {
+                grade_label.trim()
+            },
+            duration_label,
+            variant.code
+        ),
+        true,
+        22,
+        true,
+    ));
+    body.push_str(&docx_paragraph(
+        "Họ và tên thí sinh: ....................................................   Số báo danh: ......................   Lớp: ............",
+        false,
+        22,
+        false,
+    ));
+
+    let sections = [
+        (ExamSection::PartI, "PHẦN I. Câu trắc nghiệm nhiều phương án lựa chọn."),
+        (ExamSection::PartIi, "PHẦN II. Câu trắc nghiệm đúng sai."),
+        (ExamSection::PartIii, "PHẦN III. Câu trắc nghiệm trả lời ngắn (tối đa 4 ký tự)."),
+        (ExamSection::PartIv, "PHẦN IV. Tự luận."),
+    ];
+
+    let passage_map: HashMap<&str, &crate::models::ReadingPassage> = variant
+        .passages
+        .iter()
+        .map(|p| (p.id.as_str(), p))
+        .collect();
+    let mut rendered_passages: std::collections::HashSet<&str> = std::collections::HashSet::new();
+
+    for (sec, heading) in sections {
+        let sec_qs: Vec<(usize, &Question)> = variant
+            .questions
+            .iter()
+            .enumerate()
+            .filter(|(_, q)| q.effective_section() == sec)
+            .collect();
+        if sec_qs.is_empty() {
+            continue;
+        }
+        body.push_str(&docx_paragraph(heading, true, 24, false));
+
+        for (global_idx, q) in sec_qs {
+            if let Some(pid) = q.passage_id.as_deref() {
+                if rendered_passages.insert(pid) {
+                    if let Some(p) = passage_map.get(pid) {
+                        if !p.title.trim().is_empty() {
+                            body.push_str(&docx_paragraph(&p.title, true, 22, false));
+                        }
+                        for line in p.content.lines() {
+                            if !line.trim().is_empty() {
+                                body.push_str(&docx_paragraph(line.trim(), false, 22, false));
+                            }
+                        }
+                    }
+                }
+            }
+
+            let num = global_idx + 1;
+            let pts_str = format!("{:.2}", centi_to_points(q.effective_points_centi()));
+            body.push_str(&docx_paragraph(
+                &format!("Câu {num} ({pts_str} điểm): {}", q.content),
+                true,
+                24,
+                false,
+            ));
+
+            match q.question_type {
+                QuestionType::McqSingle => {
+                    for (oi, opt) in q.options.iter().enumerate() {
+                        let letter = (b'A' + (oi.min(25) as u8)) as char;
+                        body.push_str(&docx_paragraph(
+                            &format!("    {letter}. {opt}"),
+                            false,
+                            24,
+                            false,
+                        ));
+                    }
+                }
+                QuestionType::TrueFalseGroup => {
+                    for item in &q.true_false_items {
+                        body.push_str(&docx_paragraph(
+                            &format!("    {}) {}", item.id, item.content),
+                            false,
+                            24,
+                            false,
+                        ));
+                    }
+                }
+                QuestionType::ShortAnswer => {
+                    body.push_str(&docx_paragraph(
+                        "    Đáp án (A50 - 4 ô): [   ][   ][   ][   ]",
+                        false,
+                        24,
+                        false,
+                    ));
+                }
+                QuestionType::Essay => {
+                    body.push_str(&docx_paragraph(
+                        "    (Trình bày lời giải chi tiết vào giấy thi)",
+                        false,
+                        24,
+                        false,
+                    ));
+                }
+            }
+        }
+    }
+
+    body.push_str(&docx_paragraph(
+        &format!("---------- HẾT MÃ ĐỀ {} ----------", variant.code),
+        true,
+        24,
+        true,
+    ));
+}
+
+fn append_master_key_docx_body(exam: &Exam, variants: &ExamVariantsData, body: &mut String) {
+    body.push_str(&docx_paragraph(
+        &format!("BẢNG ĐÁP ÁN TỔNG HỢP — {}", exam.title.to_uppercase()),
+        true,
+        26,
+        true,
+    ));
+    body.push_str(&docx_paragraph(
+        &format!(
+            "Số mã đề: {} ({}) | Tổng số câu: {}",
+            variants.variant_count,
+            variants.codes.join(", "),
+            exam.questions.len()
+        ),
+        false,
+        22,
+        true,
+    ));
+
+    body.push_str(r#"<w:tbl><w:tblPr><w:tblBorders><w:top w:val="single" w:sz="4" w:color="000000"/><w:left w:val="single" w:sz="4" w:color="000000"/><w:bottom w:val="single" w:sz="4" w:color="000000"/><w:right w:val="single" w:sz="4" w:color="000000"/><w:insideH w:val="single" w:sz="4" w:color="000000"/><w:insideV w:val="single" w:sz="4" w:color="000000"/></w:tblBorders></w:tblPr>"#);
+
+    body.push_str("<w:tr>");
+    body.push_str(&format!("<w:tc>{}</w:tc>", docx_paragraph("Câu", true, 20, true)));
+    body.push_str(&format!("<w:tc>{}</w:tc>", docx_paragraph("Phần", true, 20, true)));
+    for code in &variants.codes {
+        body.push_str(&format!(
+            "<w:tc>{}</w:tc>",
+            docx_paragraph(&format!("Mã {code}"), true, 20, true)
+        ));
+    }
+    body.push_str("</w:tr>");
+
+    for row in &variants.master_answer_key_matrix {
+        body.push_str("<w:tr>");
+        body.push_str(&format!(
+            "<w:tc>{}</w:tc>",
+            docx_paragraph(&format!("{}", row.question_number), true, 20, true)
+        ));
+        body.push_str(&format!(
+            "<w:tc>{}</w:tc>",
+            docx_paragraph(&row.section, false, 18, true)
+        ));
+        for code in &variants.codes {
+            let ans = row
+                .answers_by_code
+                .get(code)
+                .map(String::as_str)
+                .unwrap_or("-");
+            body.push_str(&format!("<w:tc>{}</w:tc>", docx_paragraph(ans, false, 20, true)));
+        }
+        body.push_str("</w:tr>");
+    }
+    body.push_str("</w:tbl>");
+    body.push_str(&docx_paragraph(
+        "© 2026 MetaLearn AI — Phát triển bởi Đội ngũ DNT. Bảo lưu mọi quyền.",
+        false,
+        20,
+        true,
+    ));
+}
+
+/// Builds a single B&W ink-saving printable `.docx` containing ALL shuffled variants separated by
+/// page breaks + a Master Cross-Code Answer Key Matrix at the end.
+pub fn build_variants_combined_docx(
+    exam: &Exam,
+    variants: &ExamVariantsData,
+) -> AppResult<Vec<u8>> {
+    let mut body = String::new();
+    for (idx, v) in variants.variants.iter().enumerate() {
+        if idx > 0 {
+            body.push_str(r#"<w:p><w:r><w:br w:type="page"/></w:r></w:p>"#);
+        }
+        append_variant_docx_body(exam, v, &mut body);
+    }
+    if !variants.variants.is_empty() {
+        body.push_str(r#"<w:p><w:r><w:br w:type="page"/></w:r></w:p>"#);
+    }
+    append_master_key_docx_body(exam, variants, &mut body);
+    wrap_minimal_docx_xml(&body)
+}
+
+/// Builds a `.zip` archive containing individual `MaDe_101.docx`..`MaDe_10N.docx` files
+/// PLUS `BangDapAn_TongHop.docx`.
+pub fn build_variants_zip(exam: &Exam, variants: &ExamVariantsData) -> AppResult<Vec<u8>> {
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut cursor);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+
+        for v in &variants.variants {
+            let mut body = String::new();
+            append_variant_docx_body(exam, v, &mut body);
+            let docx_bytes = wrap_minimal_docx_xml(&body)?;
+            let safe_code: String = v
+                .code
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect();
+            zw.start_file(format!("MaDe_{safe_code}.docx"), opts)
+                .map_err(|e| AppError::internal(format!("Variants ZIP err: {e}")))?;
+            zw.write_all(&docx_bytes)
+                .map_err(|e| AppError::internal(format!("Variants ZIP write err: {e}")))?;
+        }
+
+        let mut key_body = String::new();
+        append_master_key_docx_body(exam, variants, &mut key_body);
+        let key_docx = wrap_minimal_docx_xml(&key_body)?;
+        zw.start_file("BangDapAn_TongHop.docx", opts)
+            .map_err(|e| AppError::internal(format!("Variants ZIP key err: {e}")))?;
+        zw.write_all(&key_docx)
+            .map_err(|e| AppError::internal(format!("Variants ZIP key write err: {e}")))?;
+
+        zw.finish()
+            .map_err(|e| AppError::internal(format!("Variants ZIP finish err: {e}")))?;
+    }
+    Ok(cursor.into_inner())
+}
+
+/// Builds a B&W ink-saving print-ready HTML document containing all shuffled exam codes
+/// separated by `@media print` page breaks + Master Cross-Code Answer Key table.
+/// Strictly HTML-escapes EVERY user-controlled field to prevent XSS.
+pub fn build_variants_print_html(exam: &Exam, variants: &ExamVariantsData) -> String {
+    let org_label = if exam.organization.trim().is_empty() {
+        "BỘ GIÁO DỤC VÀ ĐÀO TẠO"
+    } else {
+        exam.organization.trim()
+    };
+    let duration_label = if exam.duration_minutes == 0 {
+        "Không giới hạn thời gian".to_string()
+    } else {
+        format!("{} phút", exam.duration_minutes)
+    };
+    let grade_label = if !exam.grade_level.trim().is_empty() {
+        exam.grade_level.as_str()
+    } else {
+        exam.grade.as_str()
+    };
+    let subject_label = if exam.subject.trim().is_empty() {
+        "Tổng hợp"
+    } else {
+        exam.subject.trim()
+    };
+
+    let sections = [
+        (ExamSection::PartI, "PHẦN I. Câu trắc nghiệm nhiều phương án lựa chọn"),
+        (ExamSection::PartIi, "PHẦN II. Câu trắc nghiệm đúng sai"),
+        (ExamSection::PartIii, "PHẦN III. Câu trắc nghiệm trả lời ngắn"),
+        (ExamSection::PartIv, "PHẦN IV. Tự luận"),
+    ];
+
+    let mut pages_html = String::new();
+    for (v_idx, v) in variants.variants.iter().enumerate() {
+        let break_cls = if v_idx == 0 { "variant-sheet" } else { "variant-sheet page-break" };
+        pages_html.push_str(&format!(
+            r#"<section class="{break_cls}">
+  <div class="header-grid">
+    <div class="header-left">
+      <div><strong>{org}</strong></div>
+      <div>ĐỀ KIỂM TRA CHUẨN THPT</div>
+      <div class="code-box">MÃ ĐỀ: <strong>{code}</strong></div>
+    </div>
+    <div class="header-right">
+      <h1>{title}</h1>
+      <div>Môn: <strong>{subject}</strong> — Khối/Lớp: <strong>{grade}</strong></div>
+      <div>Thời gian làm bài: {duration}</div>
+    </div>
+  </div>
+  <div class="meta-line">Họ và tên thí sinh: ................................................ &nbsp;&nbsp; SBD: ................ &nbsp;&nbsp; Lớp: ..........</div>"#,
+            org = html_escape(org_label),
+            code = html_escape(&v.code),
+            title = html_escape(&exam.title),
+            subject = html_escape(subject_label),
+            grade = html_escape(if grade_label.trim().is_empty() { "Tự do" } else { grade_label.trim() }),
+            duration = html_escape(&duration_label),
+        ));
+
+        let passage_map: HashMap<&str, &crate::models::ReadingPassage> = v
+            .passages
+            .iter()
+            .map(|p| (p.id.as_str(), p))
+            .collect();
+        let mut rendered_passages: std::collections::HashSet<&str> =
+            std::collections::HashSet::new();
+
+        for (sec, heading) in sections {
+            let sec_qs: Vec<(usize, &Question)> = v
+                .questions
+                .iter()
+                .enumerate()
+                .filter(|(_, q)| q.effective_section() == sec)
+                .collect();
+            if sec_qs.is_empty() {
+                continue;
+            }
+            pages_html.push_str(&format!("<h2>{}</h2>", html_escape(heading)));
+
+            for (global_idx, q) in sec_qs {
+                if let Some(pid) = q.passage_id.as_deref() {
+                    if rendered_passages.insert(pid) {
+                        if let Some(p) = passage_map.get(pid) {
+                            pages_html.push_str(r#"<div class="passage">"#);
+                            if !p.title.trim().is_empty() {
+                                pages_html.push_str(&format!(
+                                    "<div class=\"passage-title\"><strong>{}</strong></div>",
+                                    html_escape(&p.title)
+                                ));
+                            }
+                            pages_html.push_str(&format!(
+                                "<div class=\"passage-body\">{}</div></div>",
+                                html_escape(&p.content).replace('\n', "<br/>")
+                            ));
+                        }
+                    }
+                }
+
+                let num = global_idx + 1;
+                let pts_str = format!("{:.2}", centi_to_points(q.effective_points_centi()));
+                pages_html.push_str(&format!(
+                    r#"<div class="question"><p><strong>Câu {num}</strong> <span class="pts">({pts_str} điểm)</span>: {}</p>"#,
+                    html_escape(&q.content)
+                ));
+                if let Some(safe_img) = q.image_url.as_deref().and_then(sanitize_print_img_url) {
+                    pages_html.push_str(&format!(
+                        r#"<div class="q-img"><img src="{}" alt="Minh họa câu {num}" /></div>"#,
+                        html_escape(safe_img)
+                    ));
+                }
+
+                match q.question_type {
+                    QuestionType::McqSingle => {
+                        pages_html.push_str(r#"<div class="options">"#);
+                        for (oi, opt) in q.options.iter().enumerate() {
+                            let letter = (b'A' + (oi.min(25) as u8)) as char;
+                            pages_html.push_str(&format!(
+                                "<div><strong>{letter}.</strong> {}</div>",
+                                html_escape(opt)
+                            ));
+                        }
+                        pages_html.push_str("</div>");
+                    }
+                    QuestionType::TrueFalseGroup => {
+                        pages_html.push_str(r#"<div class="tf-list">"#);
+                        for item in &q.true_false_items {
+                            pages_html.push_str(&format!(
+                                "<div><strong>{})</strong> {}</div>",
+                                html_escape(&item.id),
+                                html_escape(&item.content)
+                            ));
+                        }
+                        pages_html.push_str("</div>");
+                    }
+                    QuestionType::ShortAnswer => {
+                        pages_html.push_str(
+                            r#"<div class="a50-boxes">Trả lời (A50): <span></span><span></span><span></span><span></span></div>"#,
+                        );
+                    }
+                    QuestionType::Essay => {
+                        pages_html.push_str(r#"<div class="essay-lines"></div>"#);
+                    }
+                }
+                pages_html.push_str("</div>");
+            }
+        }
+
+        pages_html.push_str(&format!(
+            r#"<div class="end-mark">---------- HẾT MÃ ĐỀ {} ----------</div></section>"#,
+            html_escape(&v.code)
+        ));
+    }
+
+    // Master Answer Key table headers & rows
+    let mut head_cols = String::from("<th>Câu</th><th>Phần</th>");
+    for code in &variants.codes {
+        head_cols.push_str(&format!("<th>Mã {}</th>", html_escape(code)));
+    }
+    let mut key_rows = String::new();
+    for row in &variants.master_answer_key_matrix {
+        key_rows.push_str(&format!(
+            "<tr><td class=\"center\"><strong>{}</strong></td><td class=\"center\">{}</td>",
+            row.question_number,
+            html_escape(&row.section)
+        ));
+        for code in &variants.codes {
+            let ans = row
+                .answers_by_code
+                .get(code)
+                .map(String::as_str)
+                .unwrap_or("-");
+            key_rows.push_str(&format!("<td class=\"center\">{}</td>", html_escape(ans)));
+        }
+        key_rows.push_str("</tr>");
+    }
+
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8" />
+<title>{title} — Bộ {vcount} Mã Đề In Ấn</title>
+<style>
+  @page {{ size: A4; margin: 16mm 16mm 16mm 18mm; }}
+  body {{ font-family: "Times New Roman", Times, serif; font-size: 12pt; line-height: 1.42; color: #000; background: #fff; max-width: 210mm; margin: 0 auto; padding: 14px; }}
+  .header-grid {{ display: flex; justify-content: space-between; border-bottom: 1.5px solid #000; padding-bottom: 8px; margin-bottom: 12px; }}
+  .header-left, .header-right {{ text-align: center; }}
+  .header-left {{ width: 42%; }} .header-right {{ width: 56%; }}
+  .code-box {{ display: inline-block; border: 1.5px solid #000; padding: 2px 10px; margin-top: 4px; }}
+  h1 {{ font-size: 13.5pt; text-transform: uppercase; margin: 3px 0; }}
+  h2 {{ font-size: 12pt; margin: 14px 0 6px; text-transform: uppercase; }}
+  .meta-line {{ margin: 4px 0 10px; font-style: italic; }}
+  .passage {{ border: 1px solid #000; padding: 8px 10px; margin: 8px 0 10px; page-break-inside: avoid; }}
+  .passage-title {{ margin-bottom: 4px; }}
+  .question {{ margin-bottom: 9px; page-break-inside: avoid; }}
+  .pts {{ font-weight: normal; font-size: 10.5pt; }}
+  .options {{ display: grid; grid-template-columns: 1fr 1fr; gap: 3px 16px; margin-left: 14px; }}
+  .tf-list {{ margin-left: 14px; }}
+  .a50-boxes {{ margin: 5px 0 0 14px; }}
+  .a50-boxes span {{ display: inline-block; width: 20px; height: 20px; border: 1px solid #000; margin-right: 4px; vertical-align: middle; }}
+  .essay-lines {{ height: 54px; border-bottom: 1px dotted #000; margin: 6px 14px; }}
+  .q-img img {{ max-width: 68%; max-height: 210px; border: 1px solid #000; filter: grayscale(100%); margin: 5px 0; }}
+  .end-mark {{ text-align: center; font-weight: bold; margin: 18px 0 8px; }}
+  .page-break {{ page-break-before: always; break-before: page; border-top: 1px dashed #666; padding-top: 14px; margin-top: 20px; }}
+  @media print {{ .page-break {{ border-top: none; padding-top: 0; margin-top: 0; }} }}
+  table {{ width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 11pt; }}
+  th, td {{ border: 1px solid #000; padding: 5px 6px; text-align: left; }}
+  th {{ font-weight: bold; text-align: center; }}
+  .center {{ text-align: center; }}
+  .footer {{ margin-top: 16px; font-size: 10pt; text-align: center; }}
+</style>
+</head>
+<body>
+  {pages_html}
+  <section class="page-break">
+    <h1 style="text-align:center;">BẢNG ĐÁP ÁN TỔNG HỢP</h1>
+    <p style="text-align:center;">Đề: {title} | Các mã đề: {codes_joined}</p>
+    <table>
+      <thead><tr>{head_cols}</tr></thead>
+      <tbody>{key_rows}</tbody>
+    </table>
+    <div class="footer">© 2026 MetaLearn AI — Phát triển bởi Đội ngũ DNT. Bảo lưu mọi quyền.</div>
+  </section>
+</body>
+</html>"#,
+        title = html_escape(&exam.title),
+        vcount = variants.variant_count,
+        pages_html = pages_html,
+        codes_joined = html_escape(&variants.codes.join(", ")),
+        head_cols = head_cols,
+        key_rows = key_rows,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1641,5 +2208,178 @@ BẢNG ĐÁP ÁN
                 );
             }
         }
+    }
+
+    #[test]
+    fn export_variants_builds_valid_docx_zip_and_xss_safe_bw_html() {
+        use crate::matrix::generate_exam_variants_blake3;
+        use crate::models::{
+            now_iso, AntiCheatConfig, ExamMode, LeaderboardMode, ReadingPassage, ReviewPolicy,
+            ScoringRule, TrueFalseSubItem, Visibility,
+        };
+
+        let mut q1 = Question::mcq_simple(
+            "vq1".into(),
+            "Câu hỏi chứa XSS <script>alert('xss')</script> & công thức x < 5".into(),
+            vec![
+                "<b>Đáp án 1</b>".into(),
+                "Đáp án 2".into(),
+                "Đáp án 3".into(),
+                "Đáp án 4".into(),
+            ],
+            1,
+            String::new(),
+            "Đại số".into(),
+            "easy".into(),
+            Some("javascript:alert(1)".into()), // Must be stripped in HTML!
+        );
+        q1.passage_id = Some("p1".into());
+        let mut q2 = Question::mcq_simple(
+            "vq2".into(),
+            "Câu Đúng/Sai <img src=x onerror=alert(1)>".into(),
+            vec![],
+            0,
+            String::new(),
+            "Giải tích".into(),
+            "medium".into(),
+            Some("/api/media/safe-fig-1".into()),
+        );
+        q2.section = ExamSection::PartIi;
+        q2.question_type = QuestionType::TrueFalseGroup;
+        q2.true_false_items = vec![
+            TrueFalseSubItem { id: "a".into(), content: "Ý a".into(), is_true: true },
+            TrueFalseSubItem { id: "b".into(), content: "Ý b".into(), is_true: false },
+            TrueFalseSubItem { id: "c".into(), content: "Ý c".into(), is_true: true },
+            TrueFalseSubItem { id: "d".into(), content: "Ý d".into(), is_true: false },
+        ];
+        let mut q3 = Question::mcq_simple(
+            "vq3".into(),
+            "Trả lời ngắn?".into(),
+            vec![],
+            0,
+            String::new(),
+            "Xác suất".into(),
+            "hard".into(),
+            None,
+        );
+        q3.section = ExamSection::PartIii;
+        q3.question_type = QuestionType::ShortAnswer;
+        q3.accepted_answers = vec!["12,5".into()];
+
+        let exam = Exam {
+            id: "exam-var-1".into(),
+            title: "Đề Trộn Mã <script>bad()</script>".into(),
+            description: String::new(),
+            subject: "Toán học".into(),
+            grade: "12".into(),
+            education_level: "THPT".into(),
+            grade_level: "12".into(),
+            creator_id: "u1".into(),
+            creator_name: "GV".into(),
+            class_id: None,
+            class_ids: vec![],
+            chapter: String::new(),
+            difficulty: "medium".into(),
+            rating_sum: 0,
+            rating_count: 0,
+            rating_avg: 0.0,
+            bookmark_count: 0,
+            deleted_at: None,
+            deleted_by: None,
+            share_code: "VAR10101".into(),
+            share_code_normalized: Some("var10101".into()),
+            custom_slug: None,
+            allow_clone: true,
+            duration_minutes: 50,
+            shuffle_questions: true,
+            shuffle_options: true,
+            require_login: false,
+            show_result_immediately: true,
+            ask_class_name: false,
+            max_attempts: 0,
+            is_published: true,
+            questions: vec![q1, q2, q3],
+            passages: vec![ReadingPassage {
+                id: "p1".into(),
+                title: "Đọc đoạn văn <test>".into(),
+                content: "Nội dung ngữ liệu chung".into(),
+                media_urls: vec![],
+                question_indices: vec![0],
+            }],
+            organization: "Sở GD&ĐT Hà Nội".into(),
+            school_year: "2025-2026".into(),
+            original_code: "101".into(),
+            section_scores: Default::default(),
+            schema_version: 2,
+            visibility: Visibility::LinkOnly,
+            exam_mode: ExamMode::Exam,
+            review_policy: ReviewPolicy::ImmediateFull,
+            leaderboard_mode: LeaderboardMode::BestAttempt,
+            leaderboard_public: true,
+            leaderboard_config: None,
+            sub_exam_config: None,
+            access_password_hash: None,
+            available_from: None,
+            available_to: None,
+            anti_cheat_config: AntiCheatConfig::default(),
+            shuffle_true_false_items: false,
+            scoring_rule: ScoringRule::default(),
+            section_scoring: None,
+            matrix_id: None,
+            parent_exam_id: None,
+            sub_exam_code: None,
+            dynamic_matrix_enabled: false,
+            created_at: now_iso(),
+            updated_at: now_iso(),
+        };
+
+        let variants = generate_exam_variants_blake3(&exam, 4, 101);
+        assert_eq!(variants.codes, vec!["101", "102", "103", "104"]);
+
+        // 1. Combined DOCX is a valid OOXML ZIP with page breaks, all 4 codes, passage, and Master Answer Key
+        let combined_docx = build_variants_combined_docx(&exam, &variants).expect("combined docx");
+        assert!(combined_docx.starts_with(b"PK\x03\x04"));
+        let mut docx_arch = zip::ZipArchive::new(Cursor::new(&combined_docx)).unwrap();
+        let mut doc_xml = String::new();
+        docx_arch.by_name("word/document.xml").unwrap().read_to_string(&mut doc_xml).unwrap();
+        for code in ["101", "102", "103", "104"] {
+            assert!(doc_xml.contains(&format!("MÃ ĐỀ: {code}")));
+        }
+        assert!(doc_xml.contains(r#"<w:br w:type="page"/>"#));
+        assert!(doc_xml.contains("BẢNG ĐÁP ÁN TỔNG HỢP"));
+        assert!(doc_xml.contains("Nội dung ngữ liệu chung"));
+        assert!(!doc_xml.contains("<script>"));
+
+        // 2. Variants ZIP contains MaDe_101..104.docx + BangDapAn_TongHop.docx (each a valid DOCX!)
+        let zip_bytes = build_variants_zip(&exam, &variants).expect("variants zip");
+        assert!(zip_bytes.starts_with(b"PK\x03\x04"));
+        let mut outer = zip::ZipArchive::new(Cursor::new(&zip_bytes)).unwrap();
+        for fname in [
+            "MaDe_101.docx",
+            "MaDe_102.docx",
+            "MaDe_103.docx",
+            "MaDe_104.docx",
+            "BangDapAn_TongHop.docx",
+        ] {
+            let mut inner_bytes = Vec::new();
+            outer.by_name(fname).expect(fname).read_to_end(&mut inner_bytes).unwrap();
+            assert!(inner_bytes.starts_with(b"PK\x03\x04"), "{fname} must be valid ZIP/DOCX");
+            let mut inner_zip = zip::ZipArchive::new(Cursor::new(&inner_bytes)).unwrap();
+            assert!(inner_zip.by_name("word/document.xml").is_ok());
+        }
+
+        // 3. B&W Print HTML contains all codes, @media print, Master Key, and strictly escapes XSS!
+        let html = build_variants_print_html(&exam, &variants);
+        assert!(html.contains("@media print"));
+        assert!(html.contains("BẢNG ĐÁP ÁN TỔNG HỢP"));
+        for code in ["101", "102", "103", "104"] {
+            assert!(html.contains(&format!("MÃ ĐỀ: <strong>{code}</strong>")));
+        }
+        assert!(!html.contains("<script>alert"));
+        assert!(!html.contains("<script>bad()"));
+        assert!(!html.contains("<img src=x onerror"));
+        assert!(!html.contains("javascript:alert"));
+        assert!(html.contains("&lt;script&gt;alert(&#39;xss&#39;)&lt;/script&gt;"));
+        assert!(html.contains("/api/media/safe-fig-1"));
     }
 }

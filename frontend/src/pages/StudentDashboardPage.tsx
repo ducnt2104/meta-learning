@@ -80,7 +80,7 @@ const WIDGET_LABELS: Record<DashboardWidgetId, string> = {
   daily_pet: 'Mục tiêu ngày & Thú cưng học tập',
   knowledge_radar: 'Bản đồ năng lực (Knowledge Radar)',
   daily_quests: 'Nhiệm vụ hằng ngày',
-  fsrs_due: 'Lịch ôn FSRS & Hạn nộp',
+  fsrs_due: 'Lịch ôn thông minh & Hạn nộp',
   mini_audio: 'Trình phát âm thanh & Nhạc nền',
   class_progress: 'Tiến bộ điểm số & Lớp học',
 };
@@ -484,7 +484,7 @@ export function StudentDashboardPage() {
                   </div>
                   <div
                     className="card p-5"
-                    title="Số thẻ kiến thức đến lịch ôn tập ngắt quãng FSRS hôm nay để giữ trí nhớ dài hạn."
+                    title="Số thẻ kiến thức đến lịch ôn tập ngắt quãng hôm nay để giữ trí nhớ dài hạn."
                   >
                     <p className="text-xs text-ink-muted">Cần ôn hôm nay</p>
                     <p className="mt-1 font-mono text-2xl font-bold tabular-nums text-accent-600">

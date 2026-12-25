@@ -26,7 +26,6 @@ import { useToast } from '@/contexts/ToastContext';
 import { api, getAuthToken, getSocraticHint, photoToStudy, saveManualMistake } from '@/lib/api';
 import {
   deleteLocalLearningPath,
-  getGuestSessionId,
   getLocalLearningPaths,
   saveLocalLearningPath,
 } from '@/lib/indexedDb';
@@ -158,11 +157,13 @@ export function LearnPage() {
     try {
       const local = await getLocalLearningPaths();
       let remote: LearningPath[] = [];
-      try {
-        const res = await api.get<LearningPath[] | { paths?: LearningPath[] }>('/api/learning/paths');
-        remote = Array.isArray(res) ? res : res?.paths || [];
-      } catch {
-        // Offline fallback cleanly
+      if (isAuthenticated) {
+        try {
+          const res = await api.get<LearningPath[] | { paths?: LearningPath[] }>('/api/learning/paths');
+          remote = Array.isArray(res) ? res : res?.paths || [];
+        } catch {
+          // Offline fallback cleanly
+        }
       }
       const map = new Map<string, LearningPath>();
       for (const p of local) map.set(p.id, { ...p, is_local_only: true });
@@ -174,11 +175,11 @@ export function LearnPage() {
     } finally {
       setLoadingPaths(false);
     }
-  }, []);
+  }, [isAuthenticated]);
 
   useEffect(() => {
     loadPaths();
-  }, [loadPaths, isAuthenticated]);
+  }, [loadPaths]);
 
   const recordElapsedForCurrent = useCallback(() => {
     const q = questions[currentIdx];
@@ -213,7 +214,6 @@ export function LearnPage() {
 
       try {
         const payload = {
-          guest_session_id: getGuestSessionId(),
           anonymous_author: anonymousShare,
           answers: questions.map((q) => ({
             question_id: q.id,
@@ -301,6 +301,12 @@ export function LearnPage() {
   const handlePhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (!isAuthenticated) {
+      if (photoInputRef.current) photoInputRef.current.value = '';
+      toast.info('Vui lòng đăng nhập tài khoản để giải bài tập từ ảnh.');
+      navigate('/login', { state: { from: '/learn' } });
+      return;
+    }
     if (photoPreviewUrl) URL.revokeObjectURL(photoPreviewUrl);
     setPhotoPreviewUrl(URL.createObjectURL(file));
     setPhotoResult(null);
@@ -319,6 +325,11 @@ export function LearnPage() {
 
   const handleSavePhotoToMistakes = async () => {
     if (!photoResult) return;
+    if (!isAuthenticated) {
+      toast.info('Vui lòng đăng nhập tài khoản để lưu bài tập vào Sổ tay câu sai.');
+      navigate('/login', { state: { from: '/learn' } });
+      return;
+    }
     setSavingPhotoNote(true);
     try {
       const snap = photoResult.suggested_mistake_snapshot;
@@ -368,11 +379,7 @@ export function LearnPage() {
       };
       await saveLocalLearningPath(localPath);
       await loadPaths();
-      toast.success(
-        isAuthenticated
-          ? 'Đã lưu bài tập vào Sổ tay câu sai cá nhân của bạn!'
-          : 'Đã lưu bài giải vào Lộ trình ôn tập cục bộ (đăng nhập để đồng bộ Sổ tay câu sai)!'
-      );
+      toast.success('Đã lưu bài tập vào Sổ tay câu sai cá nhân của bạn!');
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Không thể lưu vào Sổ tay ôn tập');
     } finally {
@@ -417,6 +424,11 @@ export function LearnPage() {
   };
 
   const handleGenerateDiagnostic = async (skipCache = false) => {
+    if (!isAuthenticated) {
+      toast.info('Vui lòng đăng nhập tài khoản để bắt đầu chẩn đoán và lưu lộ trình học tập.');
+      navigate('/login', { state: { from: '/learn' } });
+      return;
+    }
     streamAbortRef.current?.abort();
     const ctrl = new AbortController();
     streamAbortRef.current = ctrl;
@@ -436,7 +448,6 @@ export function LearnPage() {
     try {
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
-        'X-Guest-Session-Id': getGuestSessionId(),
       };
       const tok = getAuthToken();
       if (tok) headers.Authorization = `Bearer ${tok}`;
@@ -450,13 +461,12 @@ export function LearnPage() {
           document_text: extractedText.slice(0, 6000),
           self_level: selfLevelStr,
           goal: goalStr,
-          guest_session_id: getGuestSessionId(),
           anonymous_author: anonymousShare,
           skip_cache: skipCache,
         }),
       });
       if (!resp.ok || !resp.body) {
-        throw new Error(`Không thể khởi tạo luồng câu hỏi (${resp.status})`);
+        throw new Error('Không thể khởi tạo bài chẩn đoán lúc này. Vui lòng thử lại sau.');
       }
 
       const reader = resp.body.getReader();
@@ -497,7 +507,6 @@ export function LearnPage() {
             diagnostic_questions: [],
             diagnostic_report: null,
             modules: [],
-            guest_session_id: getGuestSessionId(),
             created_at: new Date().toISOString(),
             updated_at: new Date().toISOString(),
           };
@@ -535,7 +544,6 @@ export function LearnPage() {
               diagnostic_questions: [...accQs],
               diagnostic_report: null,
               modules: [],
-              guest_session_id: getGuestSessionId(),
               created_at: new Date().toISOString(),
               updated_at: new Date().toISOString(),
             };

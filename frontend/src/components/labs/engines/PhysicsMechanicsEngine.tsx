@@ -761,7 +761,7 @@ export const PhysicsMechanicsEngine: React.FC<LabEngineProps> = ({
       <div ref={containerRef} className="relative h-[340px] sm:h-[385px] w-full overflow-hidden rounded-xl border border-sky-500/20">
         <canvas ref={canvasRef} className="h-full w-full" />
         <div className="pointer-events-none absolute right-2 top-2 rounded-lg bg-slate-900/80 px-2.5 py-1 font-mono text-[11px] text-sky-300 backdrop-blur">
-          t = {formatLabNumber(energyView.t, 2)} s {sim.usedWasm ? '· RK4 WASM' : '· RK4'}
+          t = {formatLabNumber(energyView.t, 2)} s
         </div>
       </div>
 

@@ -96,13 +96,12 @@ export const HANDBOOK_CHAPTERS: HandbookChapter[] = [
       },
       {
         id: 'chuyen-doi-hoc-sinh-giao-vien',
-        title: 'Vai trò Học sinh / Giáo viên & Chế độ Khách',
+        title: 'Vai trò Học sinh / Giáo viên & Hồ sơ học tập',
         summary:
-          'Cá nhân hóa chương trình học từ Tiểu học đến Đại học và bắt đầu ngay cả khi chưa tạo tài khoản.',
+          'Cá nhân hóa chương trình học từ Tiểu học đến Đại học và đồng bộ tiến độ trên mọi thiết bị.',
         steps: [
-          'Bạn có thể trải nghiệm chế độ Khách ngay lập tức: lộ trình học và bài làm vẫn được tự động lưu tạm an toàn trên thiết bị.',
-          'Khi đăng ký tài khoản bằng email xác thực mã OTP, hãy chọn đúng vai trò Học sinh hoặc Giáo viên và cấp học hiện tại.',
-          'Nếu đã học ở chế độ Khách trước đó, bấm "Đăng nhập để đồng bộ" ở thanh đầu trang để gom dữ liệu lên tài khoản.',
+          'Đăng ký tài khoản miễn phí bằng email xác thực mã OTP 6 số để lưu trữ an toàn mọi bài làm và lộ trình học.',
+          'Chọn đúng vai trò Học sinh hoặc Giáo viên và cấp học hiện tại để giao diện và công cụ phù hợp nhất.',
           'Đổi cấp học, khối lớp và tên trường bất cứ lúc nào trong Cài đặt → Hồ sơ & Cá nhân hóa.',
         ],
         tip: 'Chọn đúng khối lớp giúp AI điều chỉnh độ khó câu hỏi và cách giải thích sát chương trình hơn.',
@@ -112,7 +111,6 @@ export const HANDBOOK_CHAPTERS: HandbookChapter[] = [
           'vai trò',
           'cấp học',
           'khối lớp',
-          'chế độ khách',
           'đồng bộ',
           'hồ sơ',
         ],
@@ -295,7 +293,7 @@ export const HANDBOOK_CHAPTERS: HandbookChapter[] = [
         summary:
           'Tạo đề thi hoàn chỉnh trong vài phút từ tệp sẵn có, sinh câu hỏi AI hoặc tự biên soạn từng phần.',
         steps: [
-          'Vào Phòng thi → Tạo đề & Nhập file. Kéo-thả tệp Word (.docx), Excel (.xlsx), PDF, Ảnh đề thi, Markdown/JSON hoặc gói .zip kèm ảnh.',
+          'Vào Phòng thi → Tạo đề & Nhập file. Kéo-thả tệp Word (.docx), Excel (.xlsx), PDF, Ảnh đề thi, Văn bản/Markdown hoặc gói .zip kèm ảnh.',
           'Tải các tệp mẫu sẵn có (Word, Excel, Văn bản) nếu muốn soạn câu hỏi nhanh theo đúng định dạng.',
           'Đặt mã phòng thi dễ nhớ theo ý muốn, cấu hình thời gian làm bài và biểu điểm chi tiết theo từng phần.',
           'Tùy chỉnh trộn câu hỏi, trộn đáp án, rút đề con theo phần, giám sát thi và xuất bản in khi cần thi giấy.',

@@ -19,12 +19,14 @@ import {
   RotateCcw,
   Search,
   Share2,
+  Shuffle,
   Trash2,
   Users,
   X,
 } from 'lucide-react';
 import { EmptyState } from '@/components/EmptyState';
 import { PaginationBar } from '@/components/PaginationBar';
+import { ExamVariantExportModal } from '@/components/exams/ExamVariantExportModal';
 import { useAuth } from '@/contexts/AuthContext';
 import { useToast } from '@/contexts/ToastContext';
 import { usePagination } from '@/hooks/usePagination';
@@ -112,6 +114,9 @@ export function MyExamStudioTab() {
   const [statsTarget, setStatsTarget] = useState<MyExamStudioItem | null>(null);
   const [statsData, setStatsData] = useState<ExamAnalytics | null>(null);
   const [loadingStats, setLoadingStats] = useState(false);
+
+  // 4-8 Code Shuffled Print Export modal
+  const [variantTarget, setVariantTarget] = useState<MyExamStudioItem | null>(null);
 
   // Delete / Permanent delete modal (zero native confirm!)
   const [deleteTarget, setDeleteTarget] = useState<{
@@ -577,6 +582,14 @@ export function MyExamStudioTab() {
                     </button>
                     <button
                       type="button"
+                      onClick={() => setVariantTarget(exam)}
+                      className="btn-secondary min-h-[30px] px-2.5 py-1 text-[11px]"
+                      title="Trộn 4–8 mã đề và in đen-trắng"
+                    >
+                      <Shuffle className="h-3 w-3" /> Trộn mã & In đề
+                    </button>
+                    <button
+                      type="button"
                       disabled={busy}
                       onClick={() => void handleDuplicate(exam)}
                       className="btn-secondary min-h-[30px] px-2.5 py-1 text-[11px]"
@@ -680,6 +693,13 @@ export function MyExamStudioTab() {
                           className="btn-secondary min-h-[28px] px-2 py-0.5 text-[11px]"
                         >
                           Thống kê
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setVariantTarget(exam)}
+                          className="btn-secondary min-h-[28px] px-2 py-0.5 text-[11px]"
+                        >
+                          Trộn mã & In
                         </button>
                         <button
                           type="button"
@@ -1065,6 +1085,14 @@ export function MyExamStudioTab() {
           </div>,
           document.body
         )}
+      <ExamVariantExportModal
+        open={Boolean(variantTarget)}
+        onClose={() => setVariantTarget(null)}
+        examId={variantTarget?.id}
+        examTitle={variantTarget?.title || 'Đề thi'}
+        subject={variantTarget?.subject}
+        durationMinutes={variantTarget?.duration_minutes}
+      />
     </div>
   );
 }

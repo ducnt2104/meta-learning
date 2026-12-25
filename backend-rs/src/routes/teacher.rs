@@ -8,10 +8,12 @@ use crate::models::{
     default_medium, now_iso, ClassAssignment, ClassPost, ClassSubmission, Classroom,
     QuestionBankItem, Role, Submission, User, UserPublic,
 };
+use crate::pagination::PageResponse;
 use crate::routes::admin::{BulkUserError, BulkUsersResponse};
 use crate::routes::classroom::can_manage_class;
 use crate::state::AppState;
 use axum::extract::{Path, Query, State};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use futures_util::TryStreamExt;
 use mongodb::bson::doc;
@@ -614,6 +616,8 @@ pub struct QuestionBankQuery {
     pub topic_tag: Option<String>,
     pub difficulty: Option<String>,
     pub search: Option<String>,
+    pub page: Option<u64>,
+    pub limit: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -651,7 +655,7 @@ pub async fn list_question_bank(
     State(state): State<AppState>,
     auth: AuthUser,
     Query(q): Query<QuestionBankQuery>,
-) -> AppResult<Json<Vec<QuestionBankItem>>> {
+) -> AppResult<Response> {
     // Both TEACHER & STUDENT can list their own question bank items; ADMIN sees all.
     let db = state.db.get().await?;
     let mut filter = if auth.user.role == Role::Admin {
@@ -673,15 +677,31 @@ pub async fn list_question_bank(
         filter.insert("content", doc! { "$regex": escaped, "$options": "i" });
     }
 
-    let items = db
-        .collection::<QuestionBankItem>("question_bank")
+    let col = db.collection::<QuestionBankItem>("question_bank");
+    if q.page.is_some() || q.limit.is_some() {
+        let page = q.page.unwrap_or(1).max(1);
+        let limit = q.limit.unwrap_or(50).clamp(1, 200);
+        let skip = page.saturating_sub(1).saturating_mul(limit);
+        let total = col.count_documents(filter.clone()).await?;
+        let items = col
+            .find(filter)
+            .sort(doc! { "created_at": -1, "id": -1 })
+            .skip(skip)
+            .limit(limit as i64)
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        return Ok(Json(PageResponse::new(items, page, limit, total)).into_response());
+    }
+
+    let items = col
         .find(filter)
-        .sort(doc! { "created_at": -1 })
+        .sort(doc! { "created_at": -1, "id": -1 })
         .limit(500)
         .await?
         .try_collect::<Vec<_>>()
         .await?;
-    Ok(Json(items))
+    Ok(Json(items).into_response())
 }
 
 pub async fn create_question_bank_item(
@@ -715,6 +735,8 @@ pub async fn create_question_bank_item(
         cognitive_level: crate::models::CognitiveLevel::from_difficulty(&diff),
         difficulty: diff,
         image_url: req.image_url,
+        media_urls: Vec::new(),
+        passage_id: None,
         question_type: crate::models::QuestionType::McqSingle,
         section: crate::models::ExamSection::PartI,
         points_centi: Some(25),

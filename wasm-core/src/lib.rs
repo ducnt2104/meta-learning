@@ -1,10 +1,14 @@
 pub mod analytics;
+pub mod ast_parser;
 pub mod codec;
+pub mod docx;
 pub mod fsrs;
 pub mod index_search;
+pub mod ocr_preproc;
 pub mod parser;
 pub mod scoring;
 pub mod search;
+pub mod shuffle;
 pub mod sim;
 
 use serde_json::json;
@@ -335,6 +339,101 @@ pub fn sim_eval_f32(engine_id: &str, params_json: &str) -> Vec<f32> {
     sim::sim_eval_f32_impl(engine_id, params_json)
 }
 
+// ============================================================================
+// MetaLearn AI v5.0 Exports — Local DOCX + OMML, OCR Preproc, Full AST Parser, BLAKE3 Shuffle
+// ============================================================================
+
+#[wasm_bindgen]
+pub fn extract_docx_local(bytes: &[u8]) -> String {
+    match docx::extract_docx_local_impl(bytes) {
+        Ok(res) => to_json_string(&res),
+        Err(err) => json!({
+            "error": err,
+            "kind": "docx_extract_v1",
+            "plain_text": "",
+            "elements": [],
+            "media": [],
+            "omml_count": 0,
+            "warnings": [err]
+        })
+        .to_string(),
+    }
+}
+
+#[wasm_bindgen]
+pub fn preprocess_ocr_rgba(rgba: &[u8], width: u32, height: u32, opts_json: &str) -> Vec<u8> {
+    ocr_preproc::preprocess_ocr_rgba_impl(rgba, width, height, opts_json)
+}
+
+#[wasm_bindgen]
+pub fn detect_ocr_layout_rgba(rgba: &[u8], width: u32, height: u32) -> String {
+    match ocr_preproc::detect_ocr_layout_rgba_impl(rgba, width, height) {
+        Ok(res) => to_json_string(&res),
+        Err(err) => json!({
+            "error": err,
+            "width": width,
+            "height": height,
+            "deskew_angle_deg": 0.0,
+            "is_two_column": false,
+            "columns": [],
+            "contrast_score": 0.0,
+            "blur_estimate": 0.0,
+            "needs_enhancement": false,
+            "elapsed_us": 0
+        })
+        .to_string(),
+    }
+}
+
+#[wasm_bindgen]
+pub fn parse_exam_ast(input: &str) -> String {
+    let res = ast_parser::parse_exam_ast_impl(input);
+    to_json_string(&res)
+}
+
+#[wasm_bindgen]
+pub fn shuffle_exam_deterministic(
+    exam_json: &str,
+    exam_id: &str,
+    user_id: &str,
+    opts_json: &str,
+) -> String {
+    match shuffle::shuffle_exam_deterministic_impl(exam_json, exam_id, user_id, opts_json) {
+        Ok(res) => to_json_string(&res),
+        Err(err) => json!({
+            "error": err,
+            "seed_hex": "",
+            "exam_id": exam_id,
+            "user_id": user_id,
+            "question_order": [],
+            "questions": [],
+            "answer_key": []
+        })
+        .to_string(),
+    }
+}
+
+#[wasm_bindgen]
+pub fn generate_exam_variants(
+    exam_json: &str,
+    count: usize,
+    start_code: u32,
+    opts_json: &str,
+) -> String {
+    match shuffle::generate_exam_variants_impl(exam_json, count, start_code, opts_json) {
+        Ok(res) => to_json_string(&res),
+        Err(err) => json!({
+            "error": err,
+            "exam_id": "",
+            "variant_count": 0,
+            "codes": [],
+            "variants": [],
+            "master_answer_key_matrix": []
+        })
+        .to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -507,5 +606,66 @@ mod tests {
         let bad_sim: serde_json::Value =
             serde_json::from_str(&sim_compute("nonexistent", "{}")).unwrap();
         assert!(bad_sim.get("error").is_some());
+
+        // v5.0 entry points + deterministic grading < 5ms benchmark
+        let ast_val: serde_json::Value = serde_json::from_str(&parse_exam_ast(
+            "Môn: Toán học\nCâu 1: 2+2=?\nA. 3\n*B. 4\nC. 5\nD. 6",
+        ))
+        .unwrap();
+        assert_eq!(ast_val["questions"][0]["correct_index"], 1);
+        assert_eq!(ast_val["questions"][0]["confidence"], "green");
+
+        let shuf: serde_json::Value = serde_json::from_str(&shuffle_exam_deterministic(
+            r#"{"id":"ex1","questions":[{"id":"q1","options":["A","B","C","D"],"correct_index":1},{"id":"q2","options":["1","2","3","4"],"correct_index":0}]}"#,
+            "ex1",
+            "user1",
+            "{}",
+        ))
+        .unwrap();
+        assert_eq!(shuf["questions"].as_array().unwrap().len(), 2);
+
+        let vars: serde_json::Value = serde_json::from_str(&generate_exam_variants(
+            r#"{"id":"ex1","questions":[{"id":"q1","options":["A","B","C","D"],"correct_index":1},{"id":"q2","options":["1","2","3","4"],"correct_index":0}]}"#,
+            4,
+            101,
+            "{}",
+        ))
+        .unwrap();
+        assert_eq!(vars["variant_count"], 4);
+
+        let bad_docx: serde_json::Value =
+            serde_json::from_str(&extract_docx_local(b"not-a-zip")).unwrap();
+        assert!(bad_docx.get("error").is_some());
+
+        // 50-question GDPT 2018 deterministic grading benchmark (< 5ms in release)
+        let mut qs = Vec::with_capacity(50);
+        let mut ans = serde_json::Map::new();
+        for i in 1..=36 {
+            let id = format!("q{i}");
+            qs.push(json!({"id": id, "section": "PART_I", "question_type": "MCQ_SINGLE", "points_milli": 250, "correct_index": i % 4}));
+            ans.insert(format!("q{i}"), json!(i % 4));
+        }
+        for i in 37..=44 {
+            let id = format!("q{i}");
+            qs.push(json!({"id": id, "section": "PART_II", "question_type": "TRUE_FALSE_GROUP", "points_milli": 1000, "true_false_items": [
+                {"id":"a","content":"a","is_true":true},{"id":"b","content":"b","is_true":false},
+                {"id":"c","content":"c","is_true":true},{"id":"d","content":"d","is_true":false}
+            ]}));
+            ans.insert(format!("q{i}"), json!({"a":true,"b":false,"c":true,"d":false}));
+        }
+        for i in 45..=50 {
+            let id = format!("q{i}");
+            qs.push(json!({"id": id, "section": "PART_III", "question_type": "SHORT_ANSWER", "points_milli": 500, "accepted_answers": ["12.5"], "numeric_tolerance": 0.01}));
+            ans.insert(format!("q{i}"), json!("12,5"));
+        }
+        let snap_s = serde_json::to_string(&json!({"questions": qs})).unwrap();
+        let ans_s = serde_json::to_string(&serde_json::Value::Object(ans)).unwrap();
+        let t_grade = std::time::Instant::now();
+        let graded: serde_json::Value = serde_json::from_str(&score_exam_sections(&snap_s, &ans_s)).unwrap();
+        let grade_us = t_grade.elapsed().as_micros();
+        println!("[BENCH] 50-Q GDPT 2018 deterministic grading: {} us ({:.2} ms)", grade_us, grade_us as f64 / 1000.0);
+        assert_eq!(graded["correct_count"], 50);
+        #[cfg(not(debug_assertions))]
+        assert!(grade_us < 5_000, "Expected 50-Q grading < 5ms, got {} us", grade_us);
     }
 }

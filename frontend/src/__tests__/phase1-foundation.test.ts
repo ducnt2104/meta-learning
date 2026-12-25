@@ -209,7 +209,7 @@ describe('Phase 1 Foundation — Verifier Regression Guards (api, ws, usePaginat
       total_pages: 1,
     });
 
-    // publicCacheable must strip caller-supplied Authorization & X-Guest-Session-Id on GET
+    // publicCacheable must strip caller-supplied Authorization & never send X-Guest-Session-Id
     const origFetch = globalThis.fetch;
     let capturedHeaders: Headers | null = null;
     globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
@@ -226,7 +226,7 @@ describe('Phase 1 Foundation — Verifier Regression Guards (api, ws, usePaginat
         publicCacheable: true,
         headers: {
           Authorization: 'Bearer secret-token',
-          'X-Guest-Session-Id': 'guest-123',
+          'X-Guest-Session-Id': 'legacy-header',
         },
       });
       expect(capturedHeaders).not.toBeNull();

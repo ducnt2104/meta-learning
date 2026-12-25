@@ -1,4 +1,5 @@
 mod access;
+mod ai_cache;
 mod ai_grading;
 mod analytics;
 mod auth;
@@ -140,7 +141,6 @@ async fn main() {
         .route("/api/auth/profile", patch(routes::auth::update_profile))
         .route("/api/auth/dashboard-layout", put(routes::profile_radar::update_dashboard_layout))
         .route("/api/auth/change-password", post(routes::auth::change_password))
-        .route("/api/auth/sync-guest", post(routes::auth::sync_guest))
         .route("/api/users/{id}/public-profile", get(routes::profile_radar::get_public_profile))
         // Feedback (Đội ngũ DNT)
         .route("/api/feedback", post(routes::feedback::create_feedback))
@@ -271,12 +271,25 @@ async fn main() {
         .route("/api/exams/templates/{format}", get(routes::exams::download_exam_template))
         .route("/api/exams/parse-file", post(routes::exams::parse_exam_file))
         .route("/api/exams/parse-file-v2", post(routes::v2::parse_exam_file_v2))
+        .route(
+            "/api/exams/parse-file-v2/stream",
+            post(routes::ai_stream::parse_exam_file_v2_stream),
+        )
         .route("/api/exams/generate-ai", post(routes::exams::generate_exam_ai))
         .route("/api/exams/ai-enrich", post(routes::v2::ai_enrich_exam))
+        .route(
+            "/api/exams/ai-enrich/stream",
+            post(routes::ai_stream::ai_enrich_exam_stream),
+        )
+        .route(
+            "/api/exams/media/upload",
+            post(routes::v2::upload_exam_media),
+        )
         .route(
             "/api/exams/{id}",
             get(routes::exams::get_exam)
                 .patch(routes::exams::update_exam)
+                .put(routes::exams::update_exam)
                 .delete(routes::exams::delete_exam),
         )
         .route("/api/exams/{id}/duplicate", post(routes::exams::duplicate_exam))
@@ -289,6 +302,12 @@ async fn main() {
         .route("/api/exams/{id}/analytics", get(routes::exams::get_analytics))
         .route("/api/exams/{id}/export-csv", get(routes::exams::export_csv))
         .route("/api/exams/{id}/export-print", get(routes::exams::export_exam_print))
+        .route("/api/exams/{id}/export-variants", get(routes::exams::export_exam_variants))
+        .route("/api/exams/{id}/proctor-logs", get(routes::exams::get_exam_proctor_logs))
+        .route(
+            "/api/exams/{id}/create-remedial-exam",
+            post(routes::exams::create_remedial_exam_from_analytics),
+        )
         .route("/api/ws/proctor/{exam_id}", get(routes::exams::proctor_ws_handler))
         .route("/api/public/featured-exams", get(routes::exams::featured_exams))
         .route("/api/public/exams", get(routes::exam_studio::list_public_exams))
@@ -310,6 +329,10 @@ async fn main() {
         .route(
             "/api/submissions/{id}/sync-mistakes",
             post(routes::exam_studio::sync_submission_mistakes),
+        )
+        .route(
+            "/api/submissions/{id}/create-remedial-exam",
+            post(routes::v2::create_remedial_exam_from_submission),
         )
         .route(
             "/api/submissions/{id}/questions/{qid}/override",
@@ -376,6 +399,14 @@ async fn main() {
         .route(
             "/api/ai/explain-question/stream",
             post(routes::exams::explain_question_stream),
+        )
+        .route(
+            "/api/ai/hint/stream",
+            post(routes::ai_stream::socratic_hint_stream),
+        )
+        .route(
+            "/api/ai/ocr-fix/stream",
+            post(routes::ai_stream::ocr_fix_stream),
         )
         // Shared Virtual Lab Library (Upgrade Module 2)
         .route(
@@ -788,7 +819,6 @@ fn build_cors(origin_cfg: &str) -> CorsLayer {
             header::CONTENT_TYPE,
             header::ACCEPT,
             header::IF_NONE_MATCH,
-            header::HeaderName::from_static("x-guest-session-id"),
             header::HeaderName::from_static("x-exam-room-token"),
         ])
         .expose_headers([

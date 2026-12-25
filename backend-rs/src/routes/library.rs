@@ -1,4 +1,4 @@
-use crate::auth::{extract_guest_header, AuthUser, OptionalAuthUser};
+use crate::auth::{AuthUser, OptionalAuthUser};
 use crate::error::{AppError, AppResult};
 use crate::http_cache::{json_response_with_etag, CachePolicy};
 use crate::labs::sanitize_virtual_lab_html;
@@ -121,18 +121,13 @@ pub struct HideLibraryItemRequest {
     pub hidden: bool,
 }
 
-#[derive(Deserialize)]
-pub struct UpvoteLabRequest {
-    #[serde(default)]
-    pub guest_session_id: Option<String>,
-}
+#[derive(Deserialize, Default)]
+pub struct UpvoteLabRequest {}
 
 #[derive(Deserialize)]
 pub struct FlagLabRequest {
     #[serde(default)]
     pub reason: String,
-    #[serde(default)]
-    pub guest_session_id: Option<String>,
 }
 
 fn json_with_cache<T: serde::Serialize>(data: T, cache_status: &'static str) -> Response {
@@ -191,12 +186,8 @@ pub async fn load_all_library_items(state: &AppState) -> AppResult<(Vec<SharedLa
     Ok((items, false))
 }
 
-fn actor_key_opt(opt_auth: &OptionalAuthUser, headers: &axum::http::HeaderMap) -> Option<String> {
-    opt_auth
-        .0
-        .as_ref()
-        .map(|u| format!("user:{}", u.id))
-        .or_else(|| extract_guest_header(headers).map(|g| format!("guest:{g}")))
+fn actor_key_opt(opt_auth: &OptionalAuthUser) -> Option<String> {
+    opt_auth.0.as_ref().map(|u| format!("user:{}", u.id))
 }
 
 fn attach_user_meta(
@@ -241,29 +232,12 @@ fn sanitize_item_for_response(mut item: SharedLabItem, include_flags: bool) -> S
         item.creator_name = "Đóng góp ẩn danh".to_string();
         item.creator_id = None;
     }
-    // Never expose user IDs or raw guest session bearer IDs in API responses
+    // Never expose user IDs or raw session IDs in API responses
     item.upvoted_by.clear();
     if !include_flags {
         item.flags.clear();
     }
     item
-}
-
-fn mask_guest_reporter(guest_id: &str) -> String {
-    let trimmed = guest_id.trim();
-    let tail: String = trimmed
-        .chars()
-        .rev()
-        .take(4)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    if tail.is_empty() {
-        "Khách".to_string()
-    } else {
-        format!("Khách (…{tail})")
-    }
 }
 
 /// Combines Moka-cached shared_library items with a MongoDB `$text` index lookup
@@ -360,7 +334,7 @@ pub async fn list_library_manifest(
     Query(q): Query<ManifestQuery>,
 ) -> AppResult<Response> {
     let show_hidden = can_view_hidden(&opt_auth, q.include_hidden);
-    let actor = actor_key_opt(&opt_auth, &headers);
+    let actor = actor_key_opt(&opt_auth);
     let (all_items, hit) = load_all_library_items(&state).await?;
     let manifest: Vec<SharedLabManifestItem> = all_items
         .iter()
@@ -609,7 +583,7 @@ pub async fn list_library(
     let show_hidden = can_view_hidden(&opt_auth, q.include_hidden);
     let page = q.page.unwrap_or(1).max(1);
     let limit = q.limit.unwrap_or(24).clamp(1, 100);
-    let actor = actor_key_opt(&opt_auth, &headers);
+    let actor = actor_key_opt(&opt_auth);
 
     // Batch-fetch caller's lab completion status in ONE single MongoDB query when authenticated (ZERO N+1!)
     let mut completed_slugs: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -822,31 +796,12 @@ pub async fn get_library_item(
 
 pub async fn upvote_library_item(
     State(state): State<AppState>,
-    opt_auth: OptionalAuthUser,
-    headers: axum::http::HeaderMap,
+    auth: AuthUser,
     Path(id_or_slug): Path<String>,
-    Json(req): Json<UpvoteLabRequest>,
+    _req: Option<Json<UpvoteLabRequest>>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let actor = opt_auth
-        .0
-        .as_ref()
-        .map(|u| format!("user:{}", u.id))
-        .or_else(|| {
-            req.guest_session_id
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .or_else(|| extract_guest_header(&headers))
-                .map(|g| format!("guest:{g}"))
-        })
-        .ok_or_else(|| {
-            AppError::bad_request("Cần đăng nhập hoặc gửi guest_session_id để bình chọn.")
-        })?;
-
-    let is_mod = opt_auth
-        .0
-        .as_ref()
-        .map(|u| matches!(u.role, Role::Admin | Role::Teacher))
-        .unwrap_or(false);
+    let actor = format!("user:{}", auth.user.id);
+    let is_mod = matches!(auth.user.role, Role::Admin | Role::Teacher);
     let db = state.db.get().await?;
     let col = db.collection::<SharedLabItem>("shared_library");
     let item = col
@@ -912,28 +867,12 @@ pub async fn upvote_library_item(
 
 pub async fn flag_library_item(
     State(state): State<AppState>,
-    opt_auth: OptionalAuthUser,
-    headers: axum::http::HeaderMap,
+    auth: AuthUser,
     Path(id_or_slug): Path<String>,
     Json(req): Json<FlagLabRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let is_mod = opt_auth
-        .0
-        .as_ref()
-        .map(|u| matches!(u.role, Role::Admin | Role::Teacher))
-        .unwrap_or(false);
-    let reporter = opt_auth
-        .0
-        .as_ref()
-        .map(|u| u.username.clone())
-        .or_else(|| {
-            req.guest_session_id
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .map(mask_guest_reporter)
-                .or_else(|| extract_guest_header(&headers).map(|g| mask_guest_reporter(&g)))
-        })
-        .unwrap_or_else(|| "Khách".to_string());
+    let is_mod = matches!(auth.user.role, Role::Admin | Role::Teacher);
+    let reporter = auth.user.username.clone();
 
     let db = state.db.get().await?;
     let col = db.collection::<SharedLabItem>("shared_library");
@@ -1395,17 +1334,14 @@ mod tests {
     use crate::seed_labs::build_all_seed_assets;
 
     #[test]
-    fn sanitizes_responses_and_masks_guest_reporters() {
+    fn sanitizes_responses_and_hides_flags_for_non_moderators() {
         let mut item = build_all_seed_assets().into_iter().next().expect("seed item");
-        item.upvoted_by = vec!["guest:secret-session-123456".to_string(), "user:u1".to_string()];
+        item.upvoted_by = vec!["user:u1".to_string()];
         item.flags = vec![LabFlagEntry {
             reason: "Lỗi hiển thị".to_string(),
-            reporter: mask_guest_reporter("guest_abcdef9876"),
+            reporter: "student_1".to_string(),
             created_at: now_iso(),
         }];
-
-        assert_eq!(item.flags[0].reporter, "Khách (…9876)");
-        assert!(!item.flags[0].reporter.contains("abcdef"));
 
         let public_view = sanitize_item_for_response(item.clone(), false);
         assert!(public_view.upvoted_by.is_empty());

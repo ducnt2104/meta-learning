@@ -6,6 +6,7 @@ import {
   ArrowLeft,
   Bookmark,
   BookmarkPlus,
+  BookOpen,
   Brain,
   CheckCircle2,
   ChevronDown,
@@ -35,6 +36,7 @@ import { RichQuestionContent } from '@/components/RichQuestionContent';
 import { A50AnswerSheet, isQuestionAnswered } from '@/components/A50AnswerSheet';
 import { A50ShortAnswerInput } from '@/components/A50ShortAnswerInput';
 import { LeaderboardPanel } from '@/components/LeaderboardPanel';
+import { DiagnosticGapReportCard } from '@/components/exams/DiagnosticGapReportCard';
 import { EmptyState, LoadingSpinner } from '@/components/EmptyState';
 import { ConfirmModal } from '@/components/ConfirmModal';
 import { useAuth } from '@/contexts/AuthContext';
@@ -51,21 +53,29 @@ import {
   syncSubmissionMistakes,
 } from '@/lib/api';
 import {
+  appendPendingCheatLogToSession,
   deleteExamDraft,
-  getGuestSessionId,
+  deleteExamSessionSnapshot,
   getQuestionFlags,
   loadExamDraft,
+  loadExamSessionSnapshot,
   saveExamDraft,
+  saveExamSessionSnapshot,
   saveLocalSubmission,
   setQuestionFlag,
 } from '@/lib/indexedDb';
+import { createId } from '@/lib/id';
 import { enqueueOfflineSubmission } from '@/lib/offlineQueue';
+import { flushExamSessionOutbox } from '@/lib/outboxSync';
 import { formatDurationSeconds, formatScore, optionLetter } from '@/lib/format';
 import type {
+  ExamSessionSnapshot,
   ExamStartResponse,
   ExplainQuestionPayload,
+  PendingCheatLogEvent,
   PublicExamResponse,
   Question,
+  ReadingPassage,
   SubmissionDetail,
   SubmissionResult,
 } from '@/types';
@@ -219,15 +229,22 @@ export function ExamRoomPage() {
   const [totalScoreCenti, setTotalScoreCenti] = useState<number | null>(null);
   const [examMode, setExamMode] = useState<'EXAM' | 'PRACTICE'>('EXAM');
   const [questions, setQuestions] = useState<Question[]>([]);
+  const [passages, setPassages] = useState<ReadingPassage[]>([]);
   const [answerState, setAnswerState] = useState<AttemptAnswerState>(EMPTY_ANSWERS);
   const [timingsMs, setTimingsMs] = useState<Record<string, number>>({});
   const [tabSwitches, setTabSwitches] = useState(0);
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(() =>
+    typeof document !== 'undefined' ? Boolean(document.fullscreenElement) : false
+  );
   const [antiCheatWarning, setAntiCheatWarning] = useState<string | null>(null);
   const [isUnlimitedTime, setIsUnlimitedTime] = useState(false);
   const [remainingSec, setRemainingSec] = useState(0);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [expiresAtClientMs, setExpiresAtClientMs] = useState<number | null>(null);
   const [lastSavedAt, setLastSavedAt] = useState<number | null>(null);
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine !== false : true
+  );
   const [confirmSubmitOpen, setConfirmSubmitOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [scratchpadOpen, setScratchpadOpen] = useState(false);
@@ -248,6 +265,127 @@ export function ExamRoomPage() {
   const latestViolationsRef = useRef(0);
   const practiceStreakRef = useRef(0);
   const practiceCorrectIdsRef = useRef<Set<string>>(new Set());
+  const pendingCheatLogsRef = useRef<PendingCheatLogEvent[]>([]);
+  const dirtySyncRef = useRef(false);
+  const snapshotRefs = useRef({
+    exam: null as PublicExamResponse | null,
+    attemptId: '',
+    questions: [] as Question[],
+    passages: [] as ReadingPassage[],
+    studentName: '',
+    className: '',
+    subExamCode: null as string | null,
+    sectionOrder: ['PART_I', 'PART_II', 'PART_III', 'PART_IV'] as ExamSection[],
+    hideGroupTitles: false,
+    restartNumberingPerPart: false,
+    totalScoreCenti: null as number | null,
+    examMode: 'EXAM' as 'EXAM' | 'PRACTICE',
+    isUnlimitedTime: false,
+    expiresAtClientMs: null as number | null,
+    remainingSec: 0,
+    elapsedSec: 0,
+    answerState: EMPTY_ANSWERS,
+    flaggedMap: {} as Record<string, boolean>,
+    timingsMs: {} as Record<string, number>,
+    tabSwitches: 0,
+  });
+  snapshotRefs.current = {
+    exam,
+    attemptId,
+    questions,
+    passages,
+    studentName,
+    className,
+    subExamCode,
+    sectionOrder,
+    hideGroupTitles,
+    restartNumberingPerPart,
+    totalScoreCenti,
+    examMode,
+    isUnlimitedTime,
+    expiresAtClientMs,
+    remainingSec,
+    elapsedSec,
+    answerState,
+    flaggedMap,
+    timingsMs,
+    tabSwitches,
+  };
+
+  const persistSessionSnapshot = useCallback(
+    (overrides?: Partial<ExamSessionSnapshot>, opts?: { silent?: boolean }) => {
+      const s = snapshotRefs.current;
+      const resolvedExam = overrides?.exam_meta ?? s.exam;
+      const resolvedAttemptId = overrides?.attempt_id ?? s.attemptId;
+      if (!examCode || !resolvedExam || !resolvedAttemptId) return;
+      if (overrides?.dirty_sync !== undefined) {
+        dirtySyncRef.current = overrides.dirty_sync;
+      }
+      if (overrides?.pending_cheat_logs !== undefined) {
+        pendingCheatLogsRef.current = overrides.pending_cheat_logs;
+      }
+      const snap: ExamSessionSnapshot = {
+        share_code: examCode,
+        attempt_id: resolvedAttemptId,
+        exam_meta: resolvedExam,
+        questions: overrides?.questions ?? s.questions,
+        passages: overrides?.passages ?? s.passages,
+        student_name: overrides?.student_name ?? s.studentName,
+        class_name: overrides?.class_name ?? s.className,
+        sub_exam_code: overrides?.sub_exam_code !== undefined ? overrides.sub_exam_code : s.subExamCode,
+        section_order: overrides?.section_order ?? s.sectionOrder,
+        hide_group_titles: overrides?.hide_group_titles ?? s.hideGroupTitles,
+        restart_numbering_per_part:
+          overrides?.restart_numbering_per_part ?? s.restartNumberingPerPart,
+        total_score_centi:
+          overrides?.total_score_centi !== undefined ? overrides.total_score_centi : s.totalScoreCenti,
+        exam_mode: overrides?.exam_mode ?? s.examMode,
+        is_unlimited_time: overrides?.is_unlimited_time ?? s.isUnlimitedTime,
+        started_at_ms: overrides?.started_at_ms ?? startedAtClientRef.current,
+        ends_at_ms: overrides?.ends_at_ms !== undefined ? overrides.ends_at_ms : s.expiresAtClientMs,
+        remaining_sec: overrides?.remaining_sec ?? s.remainingSec,
+        elapsed_sec: overrides?.elapsed_sec ?? s.elapsedSec,
+        answers: overrides?.answers ?? s.answerState,
+        question_flags: overrides?.question_flags ?? s.flaggedMap,
+        timings_ms: overrides?.timings_ms ?? s.timingsMs,
+        tab_switch_count: overrides?.tab_switch_count ?? s.tabSwitches,
+        pending_cheat_logs: pendingCheatLogsRef.current,
+        dirty_sync: dirtySyncRef.current,
+        updated_at_ms: Date.now(),
+      };
+      void saveExamSessionSnapshot(snap).then(() => {
+        if (!opts?.silent) setLastSavedAt(Date.now());
+      });
+    },
+    [examCode]
+  );
+
+  const flushExamOutboxAndReconcileRefs = useCallback(async () => {
+    const res = await flushExamSessionOutbox(examCode);
+    const refreshed = await loadExamSessionSnapshot(examCode);
+    pendingCheatLogsRef.current = refreshed?.pending_cheat_logs ?? [];
+    dirtySyncRef.current = Boolean(refreshed?.dirty_sync);
+    return res;
+  }, [examCode]);
+
+  // Track online/offline transitions & auto-flush local exam session outbox on reconnect
+  useEffect(() => {
+    const onOnline = () => {
+      setIsOnline(true);
+      void flushExamOutboxAndReconcileRefs().then((res) => {
+        if (res.syncedSessions > 0 || res.syncedCheatLogs > 0 || res.syncedSubmissions > 0) {
+          toast.success('Đã có mạng trở lại — tự động đồng bộ bài làm thành công.');
+        }
+      });
+    };
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, [flushExamOutboxAndReconcileRefs, toast]);
 
   // Result state
   const [result, setResult] = useState<SubmissionResult | null>(null);
@@ -307,20 +445,86 @@ export function ExamRoomPage() {
     focusedStartRef.current = { qId: questions[focusedIdx]?.id || null, at: Date.now() };
   }, [phase, focusedIdx, questions, flushFocusedTiming]);
 
-  // Load exam metadata & attempt resume
+  // Load exam metadata & bulletproof online/offline attempt resume
   useEffect(() => {
     if (!examCode) return;
     let active = true;
+
+    const restoreFromLocalSnapshot = (snap: ExamSessionSnapshot, offlineMode: boolean) => {
+      const now = Date.now();
+      const computedRem = snap.is_unlimited_time
+        ? 0
+        : snap.ends_at_ms
+        ? Math.max(0, Math.ceil((snap.ends_at_ms - now) / 1000))
+        : Math.max(0, snap.remaining_sec);
+      if (!snap.is_unlimited_time && computedRem <= 0) {
+        return false;
+      }
+      setExam(snap.exam_meta);
+      setAttemptId(snap.attempt_id);
+      sessionStorage.setItem(`ml_active_attempt_${examCode}`, snap.attempt_id);
+      setStudentName(snap.student_name || '');
+      setClassName(snap.class_name || '');
+      setSubExamCode(snap.sub_exam_code || null);
+      setSectionOrder(
+        snap.section_order && snap.section_order.length > 0
+          ? snap.section_order
+          : ['PART_I', 'PART_II', 'PART_III', 'PART_IV']
+      );
+      setHideGroupTitles(Boolean(snap.hide_group_titles));
+      setRestartNumberingPerPart(Boolean(snap.restart_numbering_per_part));
+      setTotalScoreCenti(snap.total_score_centi ?? null);
+      setExamMode(snap.exam_mode || 'EXAM');
+      setQuestions(snap.questions || []);
+      setPassages(snap.passages || snap.exam_meta?.passages || []);
+      setIsUnlimitedTime(snap.is_unlimited_time);
+      startedAtClientRef.current = snap.started_at_ms || now;
+      if (snap.is_unlimited_time) {
+        setExpiresAtClientMs(null);
+        setElapsedSec(Math.max(snap.elapsed_sec || 0, Math.floor((now - startedAtClientRef.current) / 1000)));
+      } else {
+        const nextEnd = snap.ends_at_ms || now + computedRem * 1000;
+        setExpiresAtClientMs(nextEnd);
+        setRemainingSec(computedRem);
+      }
+      setAnswerState(snap.answers || EMPTY_ANSWERS);
+      setFlaggedMap((prev) => ({ ...prev, ...(snap.question_flags || {}) }));
+      setTimingsMs(snap.timings_ms || {});
+      setTabSwitches(snap.tab_switch_count || 0);
+      pendingCheatLogsRef.current = snap.pending_cheat_logs || [];
+      dirtySyncRef.current = Boolean(snap.dirty_sync);
+      setLastSavedAt(snap.updated_at_ms || now);
+      setPhase('taking');
+      toast.info(
+        offlineMode
+          ? 'Đang làm bài ngoại tuyến — đã khôi phục đầy đủ bài làm và thời gian còn lại trên máy.'
+          : 'Đã khôi phục phiên làm bài trước đó.'
+      );
+      return true;
+    };
+
     (async () => {
       setLoading(true);
       setLoadError('');
+      const localSnap = await loadExamSessionSnapshot(examCode);
+
+      // Fast path when reloading mid-exam while completely offline
+      if (typeof navigator !== 'undefined' && !navigator.onLine && localSnap) {
+        if (active && restoreFromLocalSnapshot(localSnap, true)) {
+          setLoading(false);
+          return;
+        }
+      }
+
       try {
         const res = await api.get<PublicExamResponse>(`/api/public/exams/${encodedCode}`);
         if (!active) return;
         setExam(res);
+        setPassages(res.passages || []);
         setExamMode(res.exam_mode || 'EXAM');
 
-        const savedAttemptId = sessionStorage.getItem(`ml_active_attempt_${examCode}`);
+        const savedAttemptId =
+          sessionStorage.getItem(`ml_active_attempt_${examCode}`) || localSnap?.attempt_id || '';
         if (savedAttemptId) {
           try {
             const resumed = await api.get<
@@ -347,6 +551,7 @@ export function ExamRoomPage() {
 
             if (unlimited || deltaMs > 0) {
               setAttemptId(resumed.attempt_id);
+              sessionStorage.setItem(`ml_active_attempt_${examCode}`, resumed.attempt_id);
               setSubExamCode(resumed.sub_exam_code || null);
               setSectionOrder(
                 resumed.section_order && resumed.section_order.length > 0
@@ -358,7 +563,10 @@ export function ExamRoomPage() {
               setTotalScoreCenti(resumed.total_score_centi ?? null);
               setExamMode(resumed.exam_mode || 'EXAM');
               setQuestions(resumed.questions || []);
+              setPassages(resumed.passages || res.passages || localSnap?.passages || []);
               setIsUnlimitedTime(unlimited);
+              const endsAt = unlimited ? null : Date.now() + deltaMs;
+              const remSec = unlimited ? 0 : Math.ceil(deltaMs / 1000);
               if (unlimited) {
                 setExpiresAtClientMs(null);
                 const initElapsed = Math.max(
@@ -368,10 +576,12 @@ export function ExamRoomPage() {
                 startedAtClientRef.current = Date.now() - initElapsed * 1000;
                 setElapsedSec(initElapsed);
               } else {
-                setExpiresAtClientMs(Date.now() + deltaMs);
-                setRemainingSec(Math.ceil(deltaMs / 1000));
+                setExpiresAtClientMs(endsAt);
+                setRemainingSec(remSec);
               }
-              setTabSwitches(resumed.cheat_violation_count || 0);
+              setTabSwitches(
+                Math.max(resumed.cheat_violation_count || 0, localSnap?.tab_switch_count || 0)
+              );
 
               const restored: AttemptAnswerState = {
                 mcq: {},
@@ -393,6 +603,17 @@ export function ExamRoomPage() {
                 }
               }
               const resumedDraftAt = resumed.draft_updated_at_ms ?? 0;
+              if (localSnap && localSnap.attempt_id === resumed.attempt_id && localSnap.updated_at_ms > resumedDraftAt) {
+                restored.mcq = { ...restored.mcq, ...(localSnap.answers?.mcq || {}) };
+                restored.tf = { ...restored.tf, ...(localSnap.answers?.tf || {}) };
+                restored.short = { ...restored.short, ...(localSnap.answers?.short || {}) };
+                restored.essayText = { ...restored.essayText, ...(localSnap.answers?.essayText || {}) };
+                restored.essayMedia = { ...restored.essayMedia, ...(localSnap.answers?.essayMedia || {}) };
+                setFlaggedMap((prev) => ({ ...prev, ...(localSnap.question_flags || {}) }));
+                setTimingsMs((prev) => ({ ...prev, ...(localSnap.timings_ms || {}) }));
+                pendingCheatLogsRef.current = localSnap.pending_cheat_logs || [];
+                dirtySyncRef.current = Boolean(localSnap.dirty_sync);
+              }
               const localDraft = await loadExamDraft(`${examCode}:${resumed.attempt_id}`);
               if (localDraft && localDraft.updated_at > resumedDraftAt) {
                 restored.mcq = { ...restored.mcq, ...(localDraft.answers || {}) };
@@ -403,14 +624,31 @@ export function ExamRoomPage() {
               }
               setAnswerState(restored);
               setPhase('taking');
+              if (localSnap?.dirty_sync || (localSnap?.pending_cheat_logs?.length || 0) > 0) {
+                void flushExamOutboxAndReconcileRefs();
+              }
               toast.info('Đã khôi phục phiên làm bài trước đó.');
               return;
             }
-          } catch {
+          } catch (resumeErr) {
+            const isNetFail =
+              (resumeErr instanceof ApiError && (resumeErr.status === 0 || resumeErr.status >= 502)) ||
+              !navigator.onLine;
+            if (isNetFail && localSnap && restoreFromLocalSnapshot(localSnap, true)) {
+              return;
+            }
             sessionStorage.removeItem(`ml_active_attempt_${examCode}`);
+            if (resumeErr instanceof ApiError && resumeErr.status >= 400 && resumeErr.status < 500) {
+              await deleteExamSessionSnapshot(examCode);
+            }
           }
         }
       } catch (err) {
+        const isNetFail =
+          (err instanceof ApiError && (err.status === 0 || err.status >= 502)) || !navigator.onLine;
+        if (active && isNetFail && localSnap && restoreFromLocalSnapshot(localSnap, true)) {
+          return;
+        }
         if (active) setLoadError(err instanceof Error ? err.message : 'Không tìm thấy đề thi.');
       } finally {
         if (active) setLoading(false);
@@ -548,7 +786,7 @@ export function ExamRoomPage() {
     };
   }, [phase, exam?.id, attemptId, studentName, className, questions.length, sendProctorEvent]);
 
-  // Save draft locally immediately + silent 4s server autosave
+  // Save draft + full offline session snapshot locally immediately + silent 4s server autosave
   const scheduleAutosave = useCallback(
     (nextState: AttemptAnswerState, nextSwitches = tabSwitches) => {
       if (!attemptId) return;
@@ -567,8 +805,16 @@ export function ExamRoomPage() {
         updated_at: Date.now(),
       }).then(() => setLastSavedAt(Date.now()));
 
+      persistSessionSnapshot({
+        answers: nextState,
+        tab_switch_count: nextSwitches,
+        dirty_sync: true,
+      });
+
       if (autosaveTimerRef.current) clearTimeout(autosaveTimerRef.current);
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
       autosaveTimerRef.current = setTimeout(() => {
+        if (typeof navigator !== 'undefined' && !navigator.onLine) return;
         api
           .post(`/api/attempts/${attemptId}/autosave`, {
             answers: buildAnswerPayload(nextState, questions),
@@ -578,10 +824,13 @@ export function ExamRoomPage() {
             })),
             tab_switch_count: nextSwitches,
           })
+          .then(() => {
+            persistSessionSnapshot({ answers: nextState, dirty_sync: false });
+          })
           .catch(() => {});
       }, 4000);
     },
-    [attemptId, draftKey, studentName, className, timingsMs, tabSwitches, questions]
+    [attemptId, draftKey, studentName, className, timingsMs, tabSwitches, questions, persistSessionSnapshot]
   );
 
   const handleSubmitExam = useCallback(
@@ -597,7 +846,6 @@ export function ExamRoomPage() {
         attempt_id: attemptId,
         student_name: studentName.trim(),
         class_name: className.trim(),
-        guest_session_id: getGuestSessionId(),
         answers: buildAnswerPayload(answerState, questions),
         question_timings: Object.entries(timingsMs).map(([question_id, time_ms]) => ({
           question_id,
@@ -647,6 +895,7 @@ export function ExamRoomPage() {
         }
         sessionStorage.removeItem(`ml_active_attempt_${examCode}`);
         await deleteExamDraft(draftKey);
+        await deleteExamSessionSnapshot(examCode);
         await saveLocalSubmission({
           id: res.submission_id || res.id || `${examCode}_${Date.now()}`,
           exam_id: exam?.id || '',
@@ -672,6 +921,9 @@ export function ExamRoomPage() {
           (err instanceof ApiError && (err.status === 0 || err.status >= 502)) || !navigator.onLine;
         if (isNetFail) {
           const queued = await enqueueOfflineSubmission(examCode, studentName.trim(), payload);
+          await deleteExamSessionSnapshot(examCode);
+          pendingCheatLogsRef.current = [];
+          dirtySyncRef.current = false;
           setQueuedOfflineMeta({
             origBytes: queued.original_bytes,
             compBytes: queued.compressed_bytes,
@@ -716,22 +968,51 @@ export function ExamRoomPage() {
     ]
   );
 
-  // Timed countdown OR Unlimited elapsed timer
+  // Timed countdown OR Unlimited elapsed timer + throttled 15s local heartbeat & pagehide flush
   useEffect(() => {
     if (phase !== 'taking') return;
+    const HEARTBEAT_INTERVAL_SEC = 15;
+    let lastHeartbeatBucket = -1;
+
+    const flushOnLeave = () => {
+      persistSessionSnapshot(undefined, { silent: true });
+    };
+    window.addEventListener('pagehide', flushOnLeave);
+    window.addEventListener('beforeunload', flushOnLeave);
+
     if (isUnlimitedTime) {
       const tickElapsed = () => {
-        setElapsedSec(Math.max(0, Math.floor((Date.now() - startedAtClientRef.current) / 1000)));
+        const nextElapsed = Math.max(0, Math.floor((Date.now() - startedAtClientRef.current) / 1000));
+        setElapsedSec(nextElapsed);
+        const bucket = Math.floor(nextElapsed / HEARTBEAT_INTERVAL_SEC);
+        if (bucket !== lastHeartbeatBucket) {
+          lastHeartbeatBucket = bucket;
+          persistSessionSnapshot({ elapsed_sec: nextElapsed }, { silent: true });
+        }
       };
       tickElapsed();
       const t = setInterval(tickElapsed, 1000);
-      return () => clearInterval(t);
+      return () => {
+        clearInterval(t);
+        window.removeEventListener('pagehide', flushOnLeave);
+        window.removeEventListener('beforeunload', flushOnLeave);
+      };
     }
-    if (!expiresAtClientMs) return;
+    if (!expiresAtClientMs) {
+      return () => {
+        window.removeEventListener('pagehide', flushOnLeave);
+        window.removeEventListener('beforeunload', flushOnLeave);
+      };
+    }
     autoSubmitRef.current = false;
     const tick = () => {
       const left = Math.max(0, Math.ceil((expiresAtClientMs - Date.now()) / 1000));
       setRemainingSec(left);
+      const bucket = Math.floor(left / HEARTBEAT_INTERVAL_SEC);
+      if (bucket !== lastHeartbeatBucket) {
+        lastHeartbeatBucket = bucket;
+        persistSessionSnapshot({ remaining_sec: left }, { silent: true });
+      }
       if (left <= 0 && !autoSubmitRef.current) {
         autoSubmitRef.current = true;
         handleSubmitExam(true);
@@ -739,8 +1020,20 @@ export function ExamRoomPage() {
     };
     tick();
     const timer = setInterval(tick, 500);
-    return () => clearInterval(timer);
-  }, [phase, isUnlimitedTime, expiresAtClientMs, handleSubmitExam]);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('pagehide', flushOnLeave);
+      window.removeEventListener('beforeunload', flushOnLeave);
+    };
+  }, [phase, isUnlimitedTime, expiresAtClientMs, handleSubmitExam, persistSessionSnapshot]);
+
+  // Track fullscreen status for Proctoring Lite entry CTA
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const syncFs = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener('fullscreenchange', syncFs);
+    return () => document.removeEventListener('fullscreenchange', syncFs);
+  }, []);
 
   // Anti-cheat monitoring
   useEffect(() => {
@@ -762,6 +1055,18 @@ export function ExamRoomPage() {
         return nextCount;
       });
       setAntiCheatWarning(`Cảnh báo giám sát: ${detail}. Hệ thống đã ghi nhận gửi giáo viên.`);
+      const cheatEvt: PendingCheatLogEvent = {
+        id: createId('cheat'),
+        event_type,
+        detail,
+        timestamp_ms: Date.now(),
+        retry_count: 0,
+      };
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        pendingCheatLogsRef.current = [...pendingCheatLogsRef.current, cheatEvt];
+        void appendPendingCheatLogToSession(examCode, cheatEvt);
+        return;
+      }
       api
         .post<{ violation_count: number; should_auto_submit: boolean }>(
           `/api/attempts/${attemptId}/cheat-log`,
@@ -774,7 +1079,10 @@ export function ExamRoomPage() {
             handleSubmitExam(true);
           }
         })
-        .catch(() => {});
+        .catch(() => {
+          pendingCheatLogsRef.current = [...pendingCheatLogsRef.current, cheatEvt];
+          void appendPendingCheatLogToSession(examCode, cheatEvt);
+        });
     };
 
     const onVis = () => {
@@ -850,7 +1158,6 @@ export function ExamRoomPage() {
         {
           student_name: studentName.trim(),
           class_name: className.trim(),
-          guest_session_id: getGuestSessionId(),
           room_token: token,
         },
         { headers }
@@ -873,22 +1180,33 @@ export function ExamRoomPage() {
       setRestartNumberingPerPart(Boolean(res.restart_numbering_per_part));
       setTotalScoreCenti(res.total_score_centi ?? null);
       setExamMode(res.exam_mode || exam.exam_mode || 'EXAM');
-      setQuestions(res.questions || []);
+      const startedQuestions = res.questions || [];
+      const startedPassages = res.passages || exam.passages || [];
+      setQuestions(startedQuestions);
+      setPassages(startedPassages);
       setIsUnlimitedTime(unlimited);
-      startedAtClientRef.current = Date.now();
+      const startedNow = Date.now();
+      startedAtClientRef.current = startedNow;
       setElapsedSec(0);
 
+      let initialEndsAt: number | null = null;
+      let initialRemSec = 0;
       if (unlimited) {
         setExpiresAtClientMs(null);
         setRemainingSec(0);
       } else {
-        const serverDeltaMs = res.expires_at_ms - (res.server_time_ms || Date.now());
-        setExpiresAtClientMs(Date.now() + Math.max(1000, serverDeltaMs));
-        setRemainingSec(Math.max(1, Math.ceil(serverDeltaMs / 1000)));
+        const serverDeltaMs = res.expires_at_ms - (res.server_time_ms || startedNow);
+        initialEndsAt = startedNow + Math.max(1000, serverDeltaMs);
+        initialRemSec = Math.max(1, Math.ceil(serverDeltaMs / 1000));
+        setExpiresAtClientMs(initialEndsAt);
+        setRemainingSec(initialRemSec);
       }
 
+      let initialAnswers: AttemptAnswerState = EMPTY_ANSWERS;
       setAnswerState(EMPTY_ANSWERS);
       setTabSwitches(0);
+      pendingCheatLogsRef.current = [];
+      dirtySyncRef.current = false;
       setSocraticHints({});
       setPracticeFeedback({});
       practiceStreakRef.current = 0;
@@ -896,14 +1214,44 @@ export function ExamRoomPage() {
 
       const localDraft = await loadExamDraft(`${examCode}:${res.attempt_id}`);
       if (localDraft) {
-        setAnswerState({
+        initialAnswers = {
           mcq: localDraft.answers || {},
           tf: localDraft.tf_answers || {},
           short: localDraft.short_answers || {},
           essayText: localDraft.essay_texts || {},
           essayMedia: localDraft.essay_media || {},
-        });
+        };
+        setAnswerState(initialAnswers);
       }
+
+      persistSessionSnapshot({
+        exam_meta: exam,
+        attempt_id: res.attempt_id,
+        questions: startedQuestions,
+        passages: startedPassages,
+        student_name: studentName.trim(),
+        class_name: className.trim(),
+        sub_exam_code: res.sub_exam_code || null,
+        section_order:
+          res.section_order && res.section_order.length > 0
+            ? res.section_order
+            : ['PART_I', 'PART_II', 'PART_III', 'PART_IV'],
+        hide_group_titles: Boolean(res.hide_group_titles),
+        restart_numbering_per_part: Boolean(res.restart_numbering_per_part),
+        total_score_centi: res.total_score_centi ?? null,
+        exam_mode: res.exam_mode || exam.exam_mode || 'EXAM',
+        is_unlimited_time: unlimited,
+        started_at_ms: startedNow,
+        ends_at_ms: initialEndsAt,
+        remaining_sec: initialRemSec,
+        elapsed_sec: 0,
+        answers: initialAnswers,
+        question_flags: flaggedMap,
+        timings_ms: {},
+        tab_switch_count: 0,
+        pending_cheat_logs: [],
+        dirty_sync: false,
+      });
 
       if (exam.anti_cheat_config?.require_fullscreen && res.exam_mode !== 'PRACTICE') {
         document.documentElement.requestFullscreen?.().catch(() => {});
@@ -917,9 +1265,11 @@ export function ExamRoomPage() {
   };
 
   const toggleFlag = (qId: string) => {
-    const next = !flaggedMap[qId];
-    setFlaggedMap((m) => ({ ...m, [qId]: next }));
-    setQuestionFlag(examCode, qId, next).catch(() => {});
+    const nextVal = !flaggedMap[qId];
+    const nextMap = { ...flaggedMap, [qId]: nextVal };
+    setFlaggedMap(nextMap);
+    setQuestionFlag(examCode, qId, nextVal).catch(() => {});
+    persistSessionSnapshot({ question_flags: nextMap });
   };
 
   const handleUploadEssayImage = async (qId: string, file: File) => {
@@ -1170,7 +1520,7 @@ export function ExamRoomPage() {
 
   // ==================== LOBBY ====================
   if (phase === 'lobby') {
-    const loginRequired = (exam.require_login ?? false) && !isAuthenticated;
+    const loginRequired = !isAuthenticated;
     const isEnded = exam.available_to ? Date.now() > new Date(exam.available_to).getTime() : false;
     const durationVal = exam.duration_minutes ?? 45;
 
@@ -1226,15 +1576,24 @@ export function ExamRoomPage() {
             ) : loginRequired ? (
               <div className="mt-6 rounded-xl border border-amber-200 bg-amber-50 p-4 dark:border-amber-900/60 dark:bg-amber-950/40">
                 <p className="text-sm font-medium text-ink">
-                  Đề thi yêu cầu đăng nhập tài khoản trước khi làm bài.
+                  Vui lòng đăng nhập tài khoản học tập để bắt đầu làm bài và lưu kết quả.
                 </p>
-                <Link
-                  to="/login"
-                  state={{ from: `/exam/${encodedCode}` }}
-                  className="btn-primary mt-3 text-xs"
-                >
-                  Đăng nhập để tiếp tục
-                </Link>
+                <div className="mt-3 flex flex-wrap gap-2">
+                  <Link
+                    to="/login"
+                    state={{ from: `/exam/${encodedCode}` }}
+                    className="btn-primary text-xs"
+                  >
+                    Đăng nhập để làm bài
+                  </Link>
+                  <Link
+                    to="/register"
+                    state={{ from: `/exam/${encodedCode}` }}
+                    className="btn-secondary text-xs"
+                  >
+                    Đăng ký tài khoản mới
+                  </Link>
+                </div>
               </div>
             ) : (
               <form onSubmit={handleStartExam} className="mt-6 space-y-4">
@@ -1554,6 +1913,29 @@ export function ExamRoomPage() {
               </Link>
             </div>
           </div>
+
+          {/* Post-Exam Diagnostic Gap Analysis & 1-Click Practice */}
+          {access !== 'DISABLED' && (
+            <DiagnosticGapReportCard
+              report={result.diagnostic_report}
+              fallbackItems={rawDetails.map((d, idx) => {
+                const srcQ = questionById.get(d.question_id);
+                return {
+                  question_id: d.question_id,
+                  question_index: idx,
+                  is_correct: d.is_correct,
+                  question_type: d.question_type || srcQ?.question_type,
+                  topic_tag: d.topic_tag || srcQ?.topic_tag,
+                  cognitive_level: d.cognitive_level || srcQ?.cognitive_level,
+                  time_spent_ms: d.time_spent_ms ?? timingsMs[d.question_id],
+                };
+              })}
+              timingsMs={timingsMs}
+              totalDurationMs={(result.time_spent_seconds || 0) * 1000}
+              submissionId={submissionServerId || null}
+              canCreateRemedial={isAuthenticated && Boolean(submissionServerId)}
+            />
+          )}
 
           {/* Instant Per-Question Answer Diff */}
           {canShowFull && (
@@ -2027,14 +2409,31 @@ export function ExamRoomPage() {
                   Tổng: <strong className="text-ink">{formatCenti(totalScoreCenti)}đ</strong>
                 </span>
               )}
-              {lastSavedAt && (
+              {!isOnline ? (
+                <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                  <WifiOff className="h-3 w-3 shrink-0" /> Đang lưu cục bộ trên máy — Tự đồng bộ khi có mạng
+                </span>
+              ) : lastSavedAt ? (
                 <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
                   <Save className="h-3 w-3" /> Đã lưu nháp tự động
                 </span>
-              )}
-              {tabSwitches > 0 && (
-                <span className="inline-flex items-center gap-1 font-medium text-amber-600 dark:text-amber-400">
-                  <ShieldAlert className="h-3 w-3" /> Cảnh báo: {tabSwitches}
+              ) : null}
+              {examMode !== 'PRACTICE' && exam.anti_cheat_config?.enabled !== false && (
+                <span
+                  className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                    tabSwitches > 0
+                      ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                      : 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+                  }`}
+                  title="Hệ thống giám sát minh bạch ghi nhận chuyển tab, rời cửa sổ hoặc thoát toàn màn hình"
+                >
+                  <ShieldAlert className="h-3 w-3 shrink-0" />
+                  Giám sát: {tabSwitches}
+                  {exam.anti_cheat_config?.max_violations &&
+                  exam.anti_cheat_config.max_violations > 0
+                    ? `/${exam.anti_cheat_config.max_violations}`
+                    : ''}{' '}
+                  cảnh báo
                 </span>
               )}
             </div>
@@ -2051,11 +2450,24 @@ export function ExamRoomPage() {
             </button>
             <button
               type="button"
-              onClick={() => document.documentElement.requestFullscreen?.().catch(() => {})}
-              className="btn-ghost hidden px-2 py-1.5 sm:inline-flex"
-              title="Toàn màn hình"
+              onClick={() => {
+                if (document.fullscreenElement) {
+                  document.exitFullscreen?.().catch(() => {});
+                } else {
+                  document.documentElement.requestFullscreen?.().catch(() => {});
+                }
+              }}
+              className={`px-2.5 py-1.5 text-xs ${
+                examMode !== 'PRACTICE' && !isFullscreen
+                  ? 'btn-secondary inline-flex'
+                  : 'btn-ghost hidden sm:inline-flex'
+              }`}
+              title={isFullscreen ? 'Thoát toàn màn hình' : 'Vào chế độ toàn màn hình'}
             >
-              <Maximize2 className="h-4 w-4" />
+              <Maximize2 className="h-3.5 w-3.5" />
+              {examMode !== 'PRACTICE' && !isFullscreen && (
+                <span className="hidden sm:inline">Toàn màn hình</span>
+              )}
             </button>
 
             {isUnlimitedTime ? (
@@ -2093,6 +2505,25 @@ export function ExamRoomPage() {
           </div>
         </div>
 
+        {examMode !== 'PRACTICE' &&
+          exam.anti_cheat_config?.enabled !== false &&
+          exam.anti_cheat_config?.require_fullscreen &&
+          !isFullscreen && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-accent-300 bg-accent-50/70 px-4 py-2.5 text-xs text-accent-900 dark:border-accent-800 dark:bg-accent-950/40 dark:text-accent-200">
+              <span className="inline-flex items-center gap-2 font-medium">
+                <Maximize2 className="h-4 w-4 shrink-0" />
+                Bài thi chính thức yêu cầu chế độ Toàn màn hình để hạn chế xao nhãng.
+              </span>
+              <button
+                type="button"
+                onClick={() => document.documentElement.requestFullscreen?.().catch(() => {})}
+                className="btn-accent min-h-[30px] px-3 py-1 text-xs font-semibold"
+              >
+                Vào Toàn màn hình
+              </button>
+            </div>
+          )}
+
         {antiCheatWarning && (
           <div className="flex items-start justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-200">
             <span>{antiCheatWarning}</span>
@@ -2109,8 +2540,10 @@ export function ExamRoomPage() {
         <div className="grid gap-6 lg:grid-cols-[1fr_270px]">
           <div
             className={`space-y-6 ${
-              exam.anti_cheat_config?.block_copy_context && examMode !== 'PRACTICE'
-                ? 'select-none'
+              examMode !== 'PRACTICE' &&
+              exam.anti_cheat_config?.enabled !== false &&
+              exam.anti_cheat_config?.block_copy_context !== false
+                ? 'select-none [&_input]:select-text [&_textarea]:select-text'
                 : ''
             }`}
           >
@@ -2132,16 +2565,64 @@ export function ExamRoomPage() {
                     const fb = practiceFeedback[q.id];
                     const soc = socraticHints[q.id];
                     const nextHintStep = (soc?.hints.length || 0) + 1;
+                    const prevPassageId = localIdx > 0 ? items[localIdx - 1]?.q.passage_id : null;
+                    const passageObj =
+                      q.passage_id && q.passage_id !== prevPassageId
+                        ? passages.find((p) => p.id === q.passage_id) || null
+                        : null;
+                    const passageRangeLabel = (() => {
+                      if (!passageObj) return '';
+                      const linkedNums = items
+                        .map((entry, li) =>
+                          entry.q.passage_id === passageObj.id
+                            ? getDisplayNum(li, entry.idx)
+                            : null
+                        )
+                        .filter((n): n is number => n !== null);
+                      if (linkedNums.length <= 1) return '';
+                      return `Câu ${linkedNums[0]} – ${linkedNums[linkedNums.length - 1]}`;
+                    })();
 
                     return (
-                      <div
-                        key={q.id}
-                        id={`exam-q-${idx}`}
-                        onClick={() => setFocusedIdx(idx)}
-                        className={`card scroll-mt-24 space-y-4 p-5 ${
-                          idx === focusedIdx ? 'border-accent-500' : ''
-                        }`}
-                      >
+                      <React.Fragment key={q.id}>
+                        {passageObj && (
+                          <div className="rounded-2xl border border-accent-300/60 bg-accent-50/40 p-4 sm:p-5 dark:border-accent-800/60 dark:bg-accent-950/25">
+                            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-2 text-xs font-semibold text-accent-800 dark:text-accent-300">
+                                <BookOpen className="h-4 w-4 shrink-0" />
+                                <span>{passageObj.title || 'Ngữ liệu đọc hiểu'}</span>
+                              </div>
+                              {passageRangeLabel && (
+                                <span className="badge-accent font-mono text-[11px]">
+                                  {passageRangeLabel}
+                                </span>
+                              )}
+                            </div>
+                            <div className="reading-prose text-sm leading-relaxed text-ink">
+                              <MathText text={passageObj.content} block />
+                            </div>
+                            {Array.isArray(passageObj.media_urls) &&
+                              passageObj.media_urls.length > 0 && (
+                                <div className="mt-3 flex flex-wrap gap-2">
+                                  {passageObj.media_urls.map((url, mi) => (
+                                    <img
+                                      key={mi}
+                                      src={url}
+                                      alt={`Hình minh họa ngữ liệu ${mi + 1}`}
+                                      className="max-h-64 rounded-lg border border-line object-contain"
+                                    />
+                                  ))}
+                                </div>
+                              )}
+                          </div>
+                        )}
+                        <div
+                          id={`exam-q-${idx}`}
+                          onClick={() => setFocusedIdx(idx)}
+                          className={`card scroll-mt-24 space-y-4 p-5 ${
+                            idx === focusedIdx ? 'border-accent-500' : ''
+                          }`}
+                        >
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex flex-wrap items-center gap-2">
                             <span className="inline-flex h-6 items-center rounded-md bg-ink px-2 font-mono text-xs font-semibold text-ink-inverse">
@@ -2500,7 +2981,8 @@ export function ExamRoomPage() {
                             )}
                           </div>
                         )}
-                      </div>
+                        </div>
+                      </React.Fragment>
                     );
                   })}
                 </section>

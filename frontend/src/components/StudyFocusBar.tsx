@@ -13,8 +13,7 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import { api } from '@/lib/api';
-import { getGuestSessionId } from '@/lib/indexedDb';
+import { api, getAuthToken } from '@/lib/api';
 import { useToast } from '@/contexts/ToastContext';
 import { awardMetaLearnCoin } from '@/contexts/EconomyContext';
 import { formatDurationSeconds } from '@/lib/format';
@@ -344,12 +343,12 @@ export function StudyFocusBar({
 
   const persistSession = useCallback(
     (completed: boolean) => {
+      if (!getAuthToken()) return;
       const total = Math.max(1, totalRef.current);
       const eff = Math.min(total, effectiveRef.current);
       const events = distractionsRef.current;
       api
         .post('/api/focus/sessions', {
-          guest_session_id: getGuestSessionId(),
           topic: goalTopic.trim(),
           preset: presetId,
           planned_seconds: focusMinutes * 60,

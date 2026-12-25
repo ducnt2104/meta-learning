@@ -424,7 +424,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
     }
 
-    // Direct audio URL fallback (e.g. guest mode or direct CORS-enabled MP3/OGG/WAV/M4A stream)
+    // Direct audio URL fallback for public direct MP3/OGG/WAV/M4A streams
     if (check.isDirectAudio) {
       return {
         ok: true,
@@ -536,7 +536,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         setIsLoadingStream(false);
         setIsPlaying(false);
         setErrorMessage(
-          'Luồng âm thanh bị chặn CORS, hết hạn hoặc không hỗ trợ. Chuyển nhanh sang Nhạc nền Tập trung?',
+          'Nguồn âm thanh hiện không khả dụng hoặc đã hết hạn. Chuyển nhanh sang Nhạc nền Tập trung?',
         );
         return false;
       }

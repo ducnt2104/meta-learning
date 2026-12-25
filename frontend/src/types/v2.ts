@@ -1323,14 +1323,275 @@ export interface SearchIndexFilters {
   question_type?: string;
   status?: string;
   mastered?: boolean;
+  diacritic_sensitive?: boolean;
+}
+
+export interface SearchIndexQueryHit {
+  id: string;
+  score: number;
+  matched_fields: string[];
+  snippet?: string;
+  match_offsets?: Array<[number, number]>;
 }
 
 export interface SearchIndexQueryResult {
   namespace: string;
-  results: Array<{ id: string; score: number; matched_fields: string[] }>;
+  results: SearchIndexQueryHit[];
   total: number;
   indexed_count: number;
   elapsed_us: number;
+}
+
+// ============================================================
+// v5.0 Local-First WASM Engine Contracts (DOCX, OCR, AST, Shuffle)
+// Exact parity with wasm-core/src/{docx,ocr_preproc,ast_parser,shuffle}.rs
+// ============================================================
+
+export interface DocxLocalMediaItem {
+  rel_id: string;
+  filename: string;
+  mime: string;
+  base64: string;
+  data_url?: string;
+  paragraph_index?: number;
+}
+
+export interface DocxLocalRun {
+  text: string;
+  bold?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+  red?: boolean;
+  color?: string | null;
+  highlight?: boolean | string | null;
+  image_rel_id?: string | null;
+}
+
+export type DocxLocalElement =
+  | {
+      type: 'paragraph';
+      index: number;
+      text: string;
+      runs: DocxLocalRun[];
+      media_rel_ids?: string[];
+    }
+  | {
+      type: 'table';
+      index: number;
+      rows: string[][];
+      markdown: string;
+    };
+
+export interface DocxLocalExtractResult {
+  kind: string;
+  plain_text: string;
+  elements: DocxLocalElement[];
+  media: DocxLocalMediaItem[];
+  omml_count: number;
+  warnings: string[];
+}
+
+export interface OcrPreprocOptions {
+  grayscale?: boolean;
+  clahe?: boolean;
+  adaptive_threshold?: boolean;
+  denoise?: boolean;
+  deskew?: boolean;
+  angle_deg?: number;
+  threshold_window?: number;
+  sauvola_k?: number;
+}
+
+export interface OcrLayoutColumn {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface OcrLayoutAnalysis {
+  width: number;
+  height: number;
+  deskew_angle_deg: number;
+  is_two_column: boolean;
+  columns: OcrLayoutColumn[];
+  contrast_score: number;
+  blur_estimate: number;
+  needs_enhancement: boolean;
+  elapsed_us: number;
+}
+
+export interface ExamAstMetadata {
+  title: string;
+  organization: string;
+  school_year: string;
+  exam_session: string;
+  subject: string;
+  grade: string;
+  original_code: string;
+  duration_minutes?: number | null;
+  total_score: number;
+  section_scores: Record<string, number>;
+  structure_summary: {
+    total_questions: number;
+    part_counts: {
+      part_i: number;
+      part_ii: number;
+      part_iii: number;
+      part_iv: number;
+    };
+    bloom_distribution: {
+      remember: number;
+      understand: number;
+      apply: number;
+      high_apply: number;
+    };
+    detected_topics: string[];
+  };
+}
+
+export interface ExamAstPassage {
+  id: string;
+  title: string;
+  content: string;
+  media_urls: string[];
+  question_indices: number[];
+  start_question: number;
+  end_question: number;
+  source_line: number;
+}
+
+export interface ExamAstTrueFalseItem {
+  id: string;
+  content: string;
+  is_true: boolean;
+  answer_detected?: boolean;
+}
+
+export interface ExamAstRubricCriterion {
+  description: string;
+  max_score: number;
+}
+
+export interface ExamAstQuestion {
+  id: string;
+  number: number;
+  section: ExamSection | string;
+  question_type: QuestionType | string;
+  content: string;
+  options: string[];
+  correct_index?: number | null;
+  true_false_items?: ExamAstTrueFalseItem[];
+  tf_scoring_tiers_pct?: [number, number, number, number, number] | null;
+  accepted_answers?: string[];
+  numeric_tolerance?: number | null;
+  sample_answer?: string | null;
+  rubric_criteria?: ExamAstRubricCriterion[];
+  explanation?: string;
+  topic_tag?: string;
+  difficulty?: 'easy' | 'medium' | 'hard' | string;
+  cognitive_level?: CognitiveLevel | string;
+  points?: number;
+  points_centi?: number | null;
+  passage_id?: string | null;
+  image_url?: string | null;
+  media_urls?: string[];
+  confidence: 'green' | 'yellow';
+  confidence_score: number;
+  review_reasons: string[];
+  source_line: number;
+  source_snippet: string;
+}
+
+export interface ExamAstParseResult {
+  metadata: ExamAstMetadata;
+  passages: ExamAstPassage[];
+  questions: ExamAstQuestion[];
+  media: DocxLocalMediaItem[];
+  confidence: number;
+  green_count: number;
+  yellow_count: number;
+  detected_answer_key_count: number;
+  warnings: string[];
+  elapsed_us: number;
+  source_kind: string;
+}
+
+export interface ShuffleExamOptions {
+  shuffle_questions?: boolean;
+  shuffle_options?: boolean;
+  shuffle_true_false_items?: boolean;
+  keep_sections_ordered?: boolean;
+  keep_passages_contiguous?: boolean;
+}
+
+export interface ExamShuffleQuestionInput {
+  id: string;
+  section?: ExamSection | string;
+  question_type?: QuestionType | string;
+  content?: string;
+  options?: string[];
+  option_order?: number[];
+  correct_index?: number | null;
+  pinned_option_indices?: number[];
+  true_false_items?: TrueFalseSubItem[];
+  accepted_answers?: string[];
+  passage_id?: string | null;
+}
+
+export interface ExamShuffleInput {
+  id?: string;
+  title?: string;
+  questions: ExamShuffleQuestionInput[];
+  passages?: Array<{
+    id: string;
+    title?: string;
+    content: string;
+    media_urls?: string[];
+    question_indices?: number[];
+  }>;
+}
+
+export interface ShuffledAnswerKeyEntry {
+  question_number: number;
+  question_id: string;
+  section: string;
+  question_type: string;
+  answer_display: string;
+  correct_index?: number | null;
+}
+
+export interface ShuffledExamResult {
+  seed_hex: string;
+  exam_id: string;
+  user_id: string;
+  /** Original 0-based indices of questions in their new shuffled order. */
+  question_order: number[];
+  questions: ExamShuffleQuestionInput[];
+  answer_key: ShuffledAnswerKeyEntry[];
+}
+
+export interface ExamVariantCode {
+  code: string;
+  seed_hex: string;
+  question_order: number[];
+  questions: ExamShuffleQuestionInput[];
+  answer_key: ShuffledAnswerKeyEntry[];
+}
+
+export interface ExamMasterKeyRow {
+  question_number: number;
+  section: string;
+  question_type: string;
+  answers_by_code: Record<string, string>;
+}
+
+export interface ExamVariantsResult {
+  exam_id: string;
+  variant_count: number;
+  codes: string[];
+  variants: ExamVariantCode[];
+  master_answer_key_matrix: ExamMasterKeyRow[];
 }
 
 export interface FsrsCardInput {

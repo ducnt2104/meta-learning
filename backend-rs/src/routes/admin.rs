@@ -3,7 +3,7 @@ use crate::cache::CacheStats;
 use crate::error::{AppError, AppResult};
 use crate::gemini::PoolSummary;
 use crate::matching::estimate_tokens_saved;
-use crate::models::{now_iso, AuditEvent, Role, SharedLabItem, User, UserPublic};
+use crate::models::{now_iso, AuditEvent, Role, User, UserPublic};
 use crate::routes::admin_v2::record_admin_audit;
 use crate::state::AppState;
 use axum::extract::{Path, Query, State};
@@ -149,8 +149,37 @@ pub async fn get_stats(
     let subs_col = db.collection::<Document>("submissions");
     let paths_col = db.collection::<Document>("learning_paths");
     let lib_col = db.collection::<Document>("shared_library");
-    let lib_typed_col = db.collection::<SharedLabItem>("shared_library");
     let feedback_col = db.collection::<Document>("feedbacks");
+
+    let lib_agg_pipeline = vec![doc! {
+        "$group": {
+            "_id": null,
+            "lesson_usage": {
+                "$sum": {
+                    "$cond": [
+                        { "$eq": [{ "$toUpper": { "$ifNull": ["$asset_type", ""] } }, "LESSON"] },
+                        { "$ifNull": ["$usage_count", 0_i64] },
+                        0_i64
+                    ]
+                }
+            },
+            "lab_usage": {
+                "$sum": {
+                    "$cond": [
+                        { "$ne": [{ "$toUpper": { "$ifNull": ["$asset_type", ""] } }, "LESSON"] },
+                        { "$ifNull": ["$usage_count", 0_i64] },
+                        0_i64
+                    ]
+                }
+            },
+            "verified_count": {
+                "$sum": { "$cond": [{ "$eq": ["$is_verified", true] }, 1_i64, 0_i64] }
+            },
+            "hidden_count": {
+                "$sum": { "$cond": [{ "$eq": ["$is_hidden", true] }, 1_i64, 0_i64] }
+            }
+        }
+    }];
 
     let (
         total_users,
@@ -164,7 +193,7 @@ pub async fn get_stats(
         total_learning_paths,
         total_library_labs,
         open_feedbacks,
-        lib_items,
+        lib_agg_rows,
         gemini_pool,
     ) = tokio::join!(
         users.count_documents(doc! {}),
@@ -179,38 +208,36 @@ pub async fn get_stats(
         lib_col.count_documents(doc! {}),
         feedback_col.count_documents(doc! { "status": "open" }),
         async {
-            match lib_typed_col.find(doc! {}).await {
-                Ok(cur) => cur.try_collect::<Vec<SharedLabItem>>().await,
+            match lib_col.aggregate(lib_agg_pipeline).await {
+                Ok(cur) => cur.try_collect::<Vec<Document>>().await,
                 Err(e) => Err(e),
             }
         },
         async { Ok::<_, mongodb::error::Error>(state.gemini.summary().await) }
     );
 
-    let items = match lib_items {
-        Ok(list) => list,
-        Err(e) => {
-            tracing::warn!(error = %e, "Failed to read shared_library for token-savings KPI");
-            Vec::new()
-        }
+    let read_u64 = |d: &Document, k: &str| -> u64 {
+        d.get_i64(k)
+            .map(|v| v.max(0) as u64)
+            .or_else(|_| d.get_i32(k).map(|v| v.max(0) as u64))
+            .unwrap_or(0)
     };
-    let mut lesson_library_usage = 0u64;
-    let mut lab_library_usage = 0u64;
-    let mut verified_library_assets = 0u64;
-    let mut hidden_library_assets = 0u64;
-    for it in &items {
-        if it.asset_type.eq_ignore_ascii_case("LESSON") {
-            lesson_library_usage = lesson_library_usage.saturating_add(it.usage_count);
-        } else {
-            lab_library_usage = lab_library_usage.saturating_add(it.usage_count);
-        }
-        if it.is_verified {
-            verified_library_assets += 1;
-        }
-        if it.is_hidden {
-            hidden_library_assets += 1;
-        }
-    }
+    let (lesson_library_usage, lab_library_usage, verified_library_assets, hidden_library_assets) =
+        match lib_agg_rows {
+            Ok(rows) => match rows.first() {
+                Some(row) => (
+                    read_u64(row, "lesson_usage"),
+                    read_u64(row, "lab_usage"),
+                    read_u64(row, "verified_count"),
+                    read_u64(row, "hidden_count"),
+                ),
+                None => (0, 0, 0, 0),
+            },
+            Err(e) => {
+                tracing::warn!(error = %e, "Failed to aggregate shared_library for token-savings KPI");
+                (0, 0, 0, 0)
+            }
+        };
     let total_library_usage = lesson_library_usage.saturating_add(lab_library_usage);
     let estimated_tokens_saved = estimate_tokens_saved(lesson_library_usage, lab_library_usage);
 

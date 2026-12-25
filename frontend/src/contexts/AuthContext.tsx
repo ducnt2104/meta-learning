@@ -8,12 +8,6 @@ import {
   setAuthToken,
   updateProfile as apiUpdateProfile,
 } from '@/lib/api';
-import {
-  clearGuestLocalStores,
-  getGuestSessionId,
-  getLocalLearningPaths,
-  getLocalSubmissions,
-} from '@/lib/indexedDb';
 import type {
   AuthResponse,
   OtpPurpose,
@@ -29,7 +23,6 @@ interface AuthContextValue {
   token: string | null;
   loading: boolean;
   isAuthenticated: boolean;
-  guestSessionId: string;
   login: (identifier: string, password: string) => Promise<User>;
   requestOtp: (email: string, purpose: OtpPurpose) => Promise<RequestOtpResponse>;
   register: (payload: RegisterV2Payload) => Promise<User>;
@@ -37,7 +30,6 @@ interface AuthContextValue {
   updateProfile: (payload: UpdateProfilePayload) => Promise<User>;
   logout: () => void;
   refreshMe: () => Promise<User | null>;
-  syncGuestData: () => Promise<{ synced_paths: number; synced_submissions: number }>;
   homePathForRole: (role?: User['role']) => string;
 }
 
@@ -60,7 +52,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [token, setTokenState] = useState<string | null>(() => getAuthToken());
   const [loading, setLoading] = useState<boolean>(true);
-  const guestSessionId = getGuestSessionId();
 
   const refreshMe = useCallback(async (): Promise<User | null> => {
     const existing = getAuthToken();
@@ -141,31 +132,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setUser(null);
   }, []);
 
-  const syncGuestData = useCallback(async () => {
-    const [paths, submissions] = await Promise.all([getLocalLearningPaths(), getLocalSubmissions()]);
-    const safeSubmissions = submissions.map((s) => ({
-      ...s,
-      exam_id: s.exam_id || '',
-      answers: Array.isArray(s.answers) ? s.answers : [],
-      score: s.score ?? 0,
-      correct_count: s.correct_count ?? 0,
-      total_questions: s.total_questions ?? 0,
-      time_spent_seconds: s.time_spent_seconds ?? 0,
-      tab_switch_count: s.tab_switch_count ?? 0,
-      submitted_at: s.submitted_at || new Date().toISOString(),
-    }));
-    const res = await api.post<{ synced_paths?: number; synced_submissions?: number }>('/api/auth/sync-guest', {
-      guest_session_id: getGuestSessionId(),
-      learning_paths: paths,
-      local_submissions: safeSubmissions,
-    });
-    await clearGuestLocalStores();
-    return {
-      synced_paths: res?.synced_paths ?? paths.length,
-      synced_submissions: res?.synced_submissions ?? safeSubmissions.length,
-    };
-  }, []);
-
   return (
     <AuthContext.Provider
       value={{
@@ -173,7 +139,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         token,
         loading,
         isAuthenticated: Boolean(user && token),
-        guestSessionId,
         login,
         requestOtp,
         register,
@@ -181,7 +146,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         updateProfile,
         logout,
         refreshMe,
-        syncGuestData,
         homePathForRole,
       }}
     >

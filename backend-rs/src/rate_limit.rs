@@ -184,7 +184,8 @@ pub fn classify_rate_limit_rule(method: &str, path: &str) -> Option<(&'static st
     } else if method == "POST"
         && (path.starts_with("/api/ai/")
             || path == "/api/exams/generate-ai"
-            || path == "/api/exams/ai-enrich"
+            || path.starts_with("/api/exams/ai-enrich")
+            || path == "/api/exams/parse-file-v2/stream"
             || path.starts_with("/api/learning/onboarding-diagnostic")
             || path == "/api/learning/photo-to-study"
             || path == "/api/learning/socratic-hint"
@@ -240,7 +241,14 @@ pub fn classify_rate_limit_rule(method: &str, path: &str) -> Option<(&'static st
             || (path.starts_with("/api/inbox/") && path.contains("/claim")))
     {
         Some(("shop_action", 25.0, 1.5))
-    } else if matches!(method, "POST" | "PATCH" | "DELETE")
+    } else if method == "GET"
+        && path.starts_with("/api/exams/")
+        && path.ends_with("/export-variants")
+    {
+        Some(("export", 15.0, 0.5))
+    } else if method == "POST" && path == "/api/exams/media/upload" {
+        Some(("media_upload", 30.0, 2.0))
+    } else if matches!(method, "POST" | "PUT" | "PATCH" | "DELETE")
         && (path == "/api/exams"
             || (path.starts_with("/api/exams/")
                 && (path.ends_with("/duplicate")
@@ -248,8 +256,10 @@ pub fn classify_rate_limit_rule(method: &str, path: &str) -> Option<(&'static st
                     || path.ends_with("/rate")
                     || path.ends_with("/visibility")
                     || path.ends_with("/restore")
-                    || method == "DELETE"))
-            || (path.starts_with("/api/submissions/") && path.ends_with("/sync-mistakes"))
+                    || path.ends_with("/create-remedial-exam")
+                    || matches!(method, "PUT" | "PATCH" | "DELETE")))
+            || (path.starts_with("/api/submissions/")
+                && (path.ends_with("/sync-mistakes") || path.ends_with("/create-remedial-exam")))
             || (path.starts_with("/api/mistakes/") && path.ends_with("/review")))
     {
         Some(("exam_write", 20.0, 1.0))
@@ -420,9 +430,47 @@ mod tests {
             classify_rate_limit_rule("DELETE", "/api/classes/c1").map(|r| r.0),
             Some("class_action")
         );
+        // Phase 2B SSE AI Streaming routes all hit the strict "ai" rate-limit bucket
+        for ai_path in [
+            "/api/ai/explain-question/stream",
+            "/api/ai/hint/stream",
+            "/api/ai/ocr-fix/stream",
+            "/api/exams/ai-enrich/stream",
+            "/api/exams/parse-file-v2/stream",
+        ] {
+            assert_eq!(
+                classify_rate_limit_rule("POST", ai_path).map(|r| r.0),
+                Some("ai"),
+                "Expected 'ai' bucket for {ai_path}"
+            );
+        }
         assert_eq!(
             classify_rate_limit_rule("DELETE", "/api/chat/messages/m1").map(|r| r.0),
             Some("chat_write")
+        );
+        assert_eq!(
+            classify_rate_limit_rule("POST", "/api/exams/media/upload").map(|r| r.0),
+            Some("media_upload")
+        );
+        assert_eq!(
+            classify_rate_limit_rule("PUT", "/api/exams/e1").map(|r| r.0),
+            Some("exam_write")
+        );
+        assert_eq!(
+            classify_rate_limit_rule("PATCH", "/api/exams/e1").map(|r| r.0),
+            Some("exam_write")
+        );
+        assert_eq!(
+            classify_rate_limit_rule("GET", "/api/exams/e1/export-variants").map(|r| r.0),
+            Some("export")
+        );
+        assert_eq!(
+            classify_rate_limit_rule("POST", "/api/exams/e1/create-remedial-exam").map(|r| r.0),
+            Some("exam_write")
+        );
+        assert_eq!(
+            classify_rate_limit_rule("POST", "/api/submissions/s1/create-remedial-exam").map(|r| r.0),
+            Some("exam_write")
         );
         assert_eq!(
             classify_rate_limit_rule("POST", "/api/library/progress").map(|r| r.0),

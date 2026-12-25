@@ -1,5 +1,5 @@
 use crate::analytics::build_diagnostic_report;
-use crate::auth::{extract_guest_header, OptionalAuthUser};
+use crate::auth::AuthUser;
 use crate::error::{AppError, AppResult};
 use crate::extract::{extract_document, MAX_UPLOAD_BYTES};
 use crate::gemini::{
@@ -18,7 +18,7 @@ use crate::routes::library::find_matching_library_candidates;
 use crate::state::AppState;
 use crate::worker::{infer_education_level, ArchiveAssetPayload, BgJob};
 use axum::body::to_bytes;
-use axum::extract::{Multipart, Path, Query, Request, State};
+use axum::extract::{Multipart, Path, Request, State};
 use axum::http::header;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
@@ -34,19 +34,12 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 #[derive(Deserialize)]
-pub struct GuestQuery {
-    pub guest_session_id: Option<String>,
-}
-
-#[derive(Deserialize)]
 pub struct ExtractTextJson {
     pub text: String,
 }
 
 #[derive(Deserialize)]
 pub struct OnboardingDiagnosticRequest {
-    #[serde(default)]
-    pub guest_session_id: Option<String>,
     #[serde(default)]
     pub topic: String,
     #[serde(default)]
@@ -94,8 +87,6 @@ pub struct DiagnosticAnswerItem {
 
 #[derive(Deserialize)]
 pub struct SubmitDiagnosticRequest {
-    #[serde(default)]
-    pub guest_session_id: Option<String>,
     pub answers: Vec<DiagnosticAnswerItem>,
     #[serde(default)]
     pub force_regenerate: bool,
@@ -106,8 +97,6 @@ pub struct SubmitDiagnosticRequest {
 #[derive(Deserialize)]
 pub struct GenerateLabRequest {
     #[serde(default)]
-    pub guest_session_id: Option<String>,
-    #[serde(default)]
     pub force_regenerate: bool,
     #[serde(default)]
     pub anonymous_author: bool,
@@ -116,8 +105,6 @@ pub struct GenerateLabRequest {
 #[derive(Deserialize)]
 pub struct CompleteModuleRequest {
     #[serde(default)]
-    pub guest_session_id: Option<String>,
-    #[serde(default)]
     pub mini_check_answers: Vec<AnswerEntry>,
     #[serde(default)]
     pub anonymous_author: bool,
@@ -125,8 +112,6 @@ pub struct CompleteModuleRequest {
 
 #[derive(Deserialize, Default)]
 pub struct GenerateModulesStreamRequest {
-    #[serde(default)]
-    pub guest_session_id: Option<String>,
     #[serde(default)]
     pub force_regenerate: bool,
     #[serde(default)]
@@ -139,8 +124,6 @@ pub struct GenerateModulesStreamRequest {
 
 #[derive(Deserialize, Default)]
 pub struct GenerateMindmapRequest {
-    #[serde(default)]
-    pub guest_session_id: Option<String>,
     #[serde(default)]
     pub force_regenerate: bool,
 }
@@ -211,22 +194,10 @@ pub async fn extract_learning_document(
 
 pub async fn onboarding_diagnostic(
     State(state): State<AppState>,
-    opt_auth: OptionalAuthUser,
-    headers: axum::http::HeaderMap,
+    auth: AuthUser,
     Json(req): Json<OnboardingDiagnosticRequest>,
 ) -> AppResult<Json<OnboardingDiagnosticResponse>> {
-    let guest_session_id = req
-        .guest_session_id
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| extract_guest_header(&headers));
-
-    let user_id = opt_auth.0.as_ref().map(|u| u.id.clone());
-    if user_id.is_none() && guest_session_id.is_none() {
-        return Err(AppError::bad_request(
-            "Vui lòng đăng nhập hoặc gửi guest_session_id để bắt đầu lộ trình.",
-        ));
-    }
+    let user_id = Some(auth.user.id.clone());
 
     let topic = if !req.topic.trim().is_empty() {
         req.topic.trim().to_string()
@@ -313,7 +284,7 @@ pub async fn onboarding_diagnostic(
     let path_doc = LearningPath {
         id: path_id.clone(),
         user_id,
-        guest_session_id,
+        guest_session_id: None,
         topic: resolved_topic.clone(),
         subject: req.subject.trim().to_string(),
         grade: req.grade.trim().to_string(),
@@ -350,8 +321,7 @@ pub async fn onboarding_diagnostic(
 
 pub async fn submit_diagnostic(
     State(state): State<AppState>,
-    opt_auth: OptionalAuthUser,
-    headers: axum::http::HeaderMap,
+    auth: AuthUser,
     Path(path_id): Path<String>,
     Json(req): Json<SubmitDiagnosticRequest>,
 ) -> AppResult<Json<LearningPath>> {
@@ -362,12 +332,7 @@ pub async fn submit_diagnostic(
         .await?
         .ok_or_else(|| AppError::not_found("Không tìm thấy lộ trình học tập."))?;
 
-    let guest_id = req
-        .guest_session_id
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| extract_guest_header(&headers));
-    check_path_access(&path, opt_auth.0.as_ref(), guest_id.as_deref())?;
+    check_path_access(&path, &auth.user)?;
 
     let answers: Vec<AnswerEntry> = req
         .answers
@@ -470,7 +435,7 @@ pub async fn submit_diagnostic(
             &state,
             &path,
             &modules,
-            opt_auth.0.as_ref(),
+            Some(&auth.user),
             req.anonymous_author,
         );
     }
@@ -489,8 +454,7 @@ pub async fn submit_diagnostic(
 
 pub async fn generate_virtual_lab(
     State(state): State<AppState>,
-    opt_auth: OptionalAuthUser,
-    headers: axum::http::HeaderMap,
+    auth: AuthUser,
     Path((path_id, module_id)): Path<(String, String)>,
     Json(req): Json<GenerateLabRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
@@ -501,12 +465,7 @@ pub async fn generate_virtual_lab(
         .await?
         .ok_or_else(|| AppError::not_found("Không tìm thấy lộ trình học tập."))?;
 
-    let guest_id = req
-        .guest_session_id
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| extract_guest_header(&headers));
-    check_path_access(&path, opt_auth.0.as_ref(), guest_id.as_deref())?;
+    check_path_access(&path, &auth.user)?;
 
     let module_idx = path
         .modules
@@ -704,11 +663,7 @@ pub async fn generate_virtual_lab(
 
     // Auto-archive freshly generated AI lab (never archive template_fallback!)
     if source == "ai" {
-        let edu_level = opt_auth
-            .0
-            .as_ref()
-            .map(|u| infer_education_level(&path.grade, &u.education_level))
-            .unwrap_or_else(|| infer_education_level(&path.grade, ""));
+        let edu_level = infer_education_level(&path.grade, &auth.user.education_level);
         state.worker.try_send(BgJob::ArchiveLibraryAsset(Box::new(ArchiveAssetPayload {
             title: topic_hint.clone(),
             asset_type: "INTERACTIVE_LAB".to_string(),
@@ -724,12 +679,8 @@ pub async fn generate_virtual_lab(
             mindmap_tree: path.modules[module_idx].mindmap_tree.clone(),
             model_3d_config: None,
             anonymous_author: req.anonymous_author,
-            creator_id: opt_auth.0.as_ref().map(|u| u.id.clone()),
-            creator_name: opt_auth
-                .0
-                .as_ref()
-                .map(|u| u.full_name.clone())
-                .unwrap_or_else(|| "MetaLearn AI".to_string()),
+            creator_id: Some(auth.user.id.clone()),
+            creator_name: auth.user.full_name.clone(),
         })));
     }
 
@@ -760,8 +711,7 @@ pub async fn generate_virtual_lab(
 /// giving students a fresh perspective when they want to bypass a reused library lesson.
 pub async fn regenerate_lesson_module(
     State(state): State<AppState>,
-    opt_auth: OptionalAuthUser,
-    headers: axum::http::HeaderMap,
+    auth: AuthUser,
     Path((path_id, module_id)): Path<(String, String)>,
     Json(req): Json<GenerateLabRequest>,
 ) -> AppResult<Json<LearningPath>> {
@@ -772,12 +722,7 @@ pub async fn regenerate_lesson_module(
         .await?
         .ok_or_else(|| AppError::not_found("Không tìm thấy lộ trình học tập."))?;
 
-    let guest_id = req
-        .guest_session_id
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| extract_guest_header(&headers));
-    check_path_access(&path, opt_auth.0.as_ref(), guest_id.as_deref())?;
+    check_path_access(&path, &auth.user)?;
 
     let module_idx = path
         .modules
@@ -853,11 +798,7 @@ pub async fn regenerate_lesson_module(
     col.replace_one(doc! { "id": &path_id }, &path).await?;
 
     if lesson_source == "ai" && new_md.trim().len() >= 100 {
-        let edu_level = opt_auth
-            .0
-            .as_ref()
-            .map(|u| infer_education_level(&path.grade, &u.education_level))
-            .unwrap_or_else(|| infer_education_level(&path.grade, ""));
+        let edu_level = infer_education_level(&path.grade, &auth.user.education_level);
         state.worker.try_send(BgJob::ArchiveLibraryAsset(Box::new(ArchiveAssetPayload {
             title: format!("{} - {}", path.topic, mod_title),
             asset_type: "LESSON".to_string(),
@@ -873,12 +814,8 @@ pub async fn regenerate_lesson_module(
             mindmap_tree: Some(new_tree),
             model_3d_config: None,
             anonymous_author: req.anonymous_author,
-            creator_id: opt_auth.0.as_ref().map(|u| u.id.clone()),
-            creator_name: opt_auth
-                .0
-                .as_ref()
-                .map(|u| u.full_name.clone())
-                .unwrap_or_else(|| "MetaLearn AI".to_string()),
+            creator_id: Some(auth.user.id.clone()),
+            creator_name: auth.user.full_name.clone(),
         })));
     }
 
@@ -887,8 +824,7 @@ pub async fn regenerate_lesson_module(
 
 pub async fn complete_module(
     State(state): State<AppState>,
-    opt_auth: OptionalAuthUser,
-    headers: axum::http::HeaderMap,
+    auth: AuthUser,
     Path((path_id, module_id)): Path<(String, String)>,
     Json(req): Json<CompleteModuleRequest>,
 ) -> AppResult<Json<LearningPath>> {
@@ -899,12 +835,7 @@ pub async fn complete_module(
         .await?
         .ok_or_else(|| AppError::not_found("Không tìm thấy lộ trình học tập."))?;
 
-    let guest_id = req
-        .guest_session_id
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| extract_guest_header(&headers));
-    check_path_access(&path, opt_auth.0.as_ref(), guest_id.as_deref())?;
+    check_path_access(&path, &auth.user)?;
 
     let module = path
         .modules
@@ -953,7 +884,7 @@ pub async fn complete_module(
             &state,
             &path,
             &[completed_snapshot],
-            opt_auth.0.as_ref(),
+            Some(&auth.user),
             req.anonymous_author,
         );
     }
@@ -969,8 +900,7 @@ pub async fn complete_module(
 /// Generates or repairs a structured JSON-Tree `MindmapNode` (0% syntax errors).
 pub async fn generate_module_mindmap(
     State(state): State<AppState>,
-    opt_auth: OptionalAuthUser,
-    headers: axum::http::HeaderMap,
+    auth: AuthUser,
     Path((path_id, module_id)): Path<(String, String)>,
     body: Option<Json<GenerateMindmapRequest>>,
 ) -> AppResult<Json<serde_json::Value>> {
@@ -982,12 +912,7 @@ pub async fn generate_module_mindmap(
         .await?
         .ok_or_else(|| AppError::not_found("Không tìm thấy lộ trình học tập."))?;
 
-    let guest_id = req
-        .guest_session_id
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| extract_guest_header(&headers));
-    check_path_access(&path, opt_auth.0.as_ref(), guest_id.as_deref())?;
+    check_path_access(&path, &auth.user)?;
 
     let idx = path
         .modules
@@ -1064,8 +989,7 @@ pub async fn generate_module_mindmap(
 /// 3. Persists modules to `learning_paths` and triggers background library re-enrichment.
 pub async fn generate_modules_stream(
     State(state): State<AppState>,
-    opt_auth: OptionalAuthUser,
-    headers: axum::http::HeaderMap,
+    auth: AuthUser,
     Path(path_id): Path<String>,
     body: Option<Json<GenerateModulesStreamRequest>>,
 ) -> AppResult<impl IntoResponse> {
@@ -1077,15 +1001,9 @@ pub async fn generate_modules_stream(
         .await?
         .ok_or_else(|| AppError::not_found("Không tìm thấy lộ trình học tập."))?;
 
-    let guest_id = req
-        .guest_session_id
-        .clone()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| extract_guest_header(&headers));
-    check_path_access(&path, opt_auth.0.as_ref(), guest_id.as_deref())?;
+    check_path_access(&path, &auth.user)?;
 
-    let auth_user = opt_auth.0.clone();
+    let auth_user = Some(auth.user);
     let edu_level = req
         .education_level
         .clone()
@@ -1464,6 +1382,7 @@ pub async fn generate_modules_stream(
 /// Progressive 3-step Socratic tutoring hint that guides student reasoning WITHOUT revealing the direct final answer.
 pub async fn socratic_hint(
     State(state): State<AppState>,
+    _auth: AuthUser,
     Json(req): Json<SocraticHintRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
     let q_content = req.question_content.trim();
@@ -1547,7 +1466,7 @@ pub async fn socratic_hint(
 /// analyzes with `state.gemini.generate_vision_json(...)`, returns LaTeX + explanation + concepts + suggested mistake snapshot.
 pub async fn photo_to_study(
     State(state): State<AppState>,
-    opt_auth: OptionalAuthUser,
+    auth: AuthUser,
     mut mp: Multipart,
 ) -> AppResult<Json<serde_json::Value>> {
     let mut image_bytes: Option<Vec<u8>> = None;
@@ -1596,7 +1515,7 @@ pub async fn photo_to_study(
 
     // Save media through unified storage (Cloudinary -> Disk -> MongoDB)
     let db = state.db.get().await?;
-    let owner_id = opt_auth.0.as_ref().map(|u| u.id.clone());
+    let owner_id = Some(auth.user.id.clone());
     let saved = save_media(
         &db,
         &state.config,
@@ -1709,26 +1628,10 @@ pub async fn photo_to_study(
 
 pub async fn list_paths(
     State(state): State<AppState>,
-    opt_auth: OptionalAuthUser,
-    headers: axum::http::HeaderMap,
-    Query(q): Query<GuestQuery>,
+    auth: AuthUser,
 ) -> AppResult<Json<Vec<LearningPath>>> {
     let db = state.db.get().await?;
-    let guest_id = q
-        .guest_session_id
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| extract_guest_header(&headers));
-
-    let filter = if let Some(user) = opt_auth.0 {
-        doc! { "user_id": user.id }
-    } else if let Some(gid) = guest_id {
-        doc! { "guest_session_id": gid, "user_id": null }
-    } else {
-        return Err(AppError::unauthorized(
-            "Vui lòng đăng nhập hoặc cung cấp guest_session_id.",
-        ));
-    };
+    let filter = doc! { "user_id": &auth.user.id };
 
     let list = db
         .collection::<LearningPath>("learning_paths")
@@ -1743,10 +1646,8 @@ pub async fn list_paths(
 
 pub async fn get_path(
     State(state): State<AppState>,
-    opt_auth: OptionalAuthUser,
-    headers: axum::http::HeaderMap,
+    auth: AuthUser,
     Path(path_id): Path<String>,
-    Query(q): Query<GuestQuery>,
 ) -> AppResult<Json<LearningPath>> {
     let db = state.db.get().await?;
     let path = db
@@ -1754,21 +1655,14 @@ pub async fn get_path(
         .find_one(doc! { "id": &path_id })
         .await?
         .ok_or_else(|| AppError::not_found("Không tìm thấy lộ trình học tập."))?;
-    let guest_id = q
-        .guest_session_id
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| extract_guest_header(&headers));
-    check_path_access(&path, opt_auth.0.as_ref(), guest_id.as_deref())?;
+    check_path_access(&path, &auth.user)?;
     Ok(Json(path))
 }
 
 pub async fn delete_path(
     State(state): State<AppState>,
-    opt_auth: OptionalAuthUser,
-    headers: axum::http::HeaderMap,
+    auth: AuthUser,
     Path(path_id): Path<String>,
-    Query(q): Query<GuestQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
     let db = state.db.get().await?;
     let col = db.collection::<LearningPath>("learning_paths");
@@ -1776,12 +1670,7 @@ pub async fn delete_path(
         .find_one(doc! { "id": &path_id })
         .await?
         .ok_or_else(|| AppError::not_found("Không tìm thấy lộ trình học tập."))?;
-    let guest_id = q
-        .guest_session_id
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| extract_guest_header(&headers));
-    check_path_access(&path, opt_auth.0.as_ref(), guest_id.as_deref())?;
+    check_path_access(&path, &auth.user)?;
     col.delete_one(doc! { "id": &path_id }).await?;
     Ok(Json(json!({ "ok": true })))
 }
@@ -1790,36 +1679,18 @@ pub async fn delete_path(
 // HELPERS, MINDMAP SANITIZER & DETERMINISTIC FALLBACKS
 // =========================================================================
 
-pub(crate) fn check_path_access(
-    path: &LearningPath,
-    user: Option<&User>,
-    guest_session_id: Option<&str>,
-) -> AppResult<()> {
+pub(crate) fn check_path_access(path: &LearningPath, user: &User) -> AppResult<()> {
+    if user.role == Role::Admin {
+        return Ok(());
+    }
     if let Some(ref owner_id) = path.user_id {
-        if let Some(u) = user {
-            if u.id == *owner_id || u.role == Role::Admin {
-                return Ok(());
-            }
-        }
-        return Err(AppError::forbidden(
-            "FORBIDDEN",
-            "Bạn không có quyền truy cập lộ trình học tập này.",
-        ));
-    }
-
-    if let (Some(stored_gid), Some(req_gid)) = (path.guest_session_id.as_deref(), guest_session_id) {
-        if !stored_gid.is_empty() && stored_gid == req_gid {
-            return Ok(());
-        }
-    }
-    if let Some(u) = user {
-        if u.role == Role::Admin {
+        if owner_id == &user.id {
             return Ok(());
         }
     }
     Err(AppError::forbidden(
         "FORBIDDEN",
-        "Thiếu hoặc sai mã phiên khách (guest_session_id) cho lộ trình này.",
+        "Bạn không có quyền truy cập lộ trình học tập này.",
     ))
 }
 
@@ -2758,5 +2629,44 @@ mod tests {
         walk(&tree, 1, &mut ids);
         assert_eq!(ids.len(), 4);
         assert!(tree.children[0].children[0].children[0].children.is_empty());
+    }
+
+    #[test]
+    fn check_path_access_enforces_real_account_ownership() {
+        let mut owned = sample_path("Đạo hàm", "Toán học");
+        owned.user_id = Some("user-1".to_string());
+        owned.guest_session_id = None;
+
+        let legacy_guest = sample_path("Tích phân", "Toán học");
+
+        let mk_user = |id: &str, role: Role| User {
+            id: id.to_string(),
+            username: id.to_string(),
+            email: format!("{id}@example.com"),
+            full_name: id.to_string(),
+            role,
+            password_hash: String::new(),
+            is_active: true,
+            email_verified: true,
+            education_level: "THPT".to_string(),
+            grade_level: "12".to_string(),
+            school_name: None,
+            muted_until_ms: None,
+            dashboard_layout: vec![],
+            token_version: 0,
+            created_at: now_iso(),
+            updated_at: now_iso(),
+        };
+
+        let owner = mk_user("user-1", Role::Student);
+        let other = mk_user("user-2", Role::Student);
+        let admin = mk_user("admin-1", Role::Admin);
+
+        assert!(check_path_access(&owned, &owner).is_ok());
+        assert!(check_path_access(&owned, &other).is_err());
+        assert!(check_path_access(&owned, &admin).is_ok());
+        // Legacy unowned guest path cannot be hijacked by normal students, only admin can inspect
+        assert!(check_path_access(&legacy_guest, &owner).is_err());
+        assert!(check_path_access(&legacy_guest, &admin).is_ok());
     }
 }

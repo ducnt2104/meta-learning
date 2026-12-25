@@ -5,7 +5,6 @@ import {
   isAbortError,
   setAiCachedValue,
 } from './aiLocalCache';
-import { getGuestSessionId } from './indexedDb';
 import type {
   AddStudentResponse,
   AdminAuditLogEntry,
@@ -115,6 +114,76 @@ export class ApiError extends Error {
     this.code = code;
     this.retryAfterSec = retryAfterSec;
   }
+}
+
+const TECHNICAL_ERROR_PATTERN =
+  /<!DOCTYPE|<html\b|<body\b|<head\b|<title\b|<\/(html|body|div|p|h1|title)>|\b(WASM|WebAssembly|IndexedDB|SQLite|OPFS|WebGPU|ONNX|CORS|JWT|BSON|MongoDB|ECONNREFUSED|ENOTFOUND|ETIMEDOUT|HTTP_\d{3}|ERR_[A-Z0-9_]+|WORKER_[A-Z0-9_]+|TypeError|SyntaxError|ReferenceError|RangeError|AbortError|NetworkError|Failed to fetch|Failed to deserialize|Failed to parse|Load failed|Unexpected token|JSON\.parse|stack trace|panicked at|Internal server error|Bad Gateway|Service Unavailable|Gateway Time-?out|missing field|invalid type:|serde_json|axum::|hyper::|reqwest::|nginx|cloudflare)\b|(\n\s*at\s+\S+)|(\{\s*"(error|code|stack|detail)")/i;
+
+function friendlyMessageForHttpStatus(status: number, retryAfterSec?: number): string {
+  switch (status) {
+    case 0:
+      return 'Không thể kết nối đến máy chủ. Vui lòng kiểm tra kết nối mạng và thử lại.';
+    case 400:
+      return 'Thông tin gửi lên chưa hợp lệ. Vui lòng kiểm tra lại và thử lại.';
+    case 401:
+      return 'Phiên đăng nhập đã hết hạn hoặc bạn chưa đăng nhập. Vui lòng đăng nhập lại.';
+    case 403:
+      return 'Bạn không có quyền thực hiện thao tác này.';
+    case 404:
+      return 'Không tìm thấy nội dung bạn yêu cầu.';
+    case 409:
+      return 'Dữ liệu bị trùng lặp hoặc đã có thay đổi. Vui lòng tải lại trang và thử lại.';
+    case 410:
+      return 'Nội dung hoặc phiên làm việc này không còn khả dụng.';
+    case 413:
+      return 'Tệp tải lên vượt quá dung lượng cho phép. Vui lòng chọn tệp nhỏ hơn.';
+    case 422:
+      return 'Dữ liệu chưa đúng định dạng yêu cầu. Vui lòng kiểm tra lại các trường thông tin.';
+    case 429:
+      return retryAfterSec && retryAfterSec > 0
+        ? `Bạn thao tác hơi nhanh. Vui lòng đợi khoảng ${Math.ceil(retryAfterSec)} giây rồi thử lại.`
+        : 'Hệ thống đang bận xử lý. Vui lòng đợi một lát rồi thử lại.';
+    default:
+      if (status >= 500) {
+        return 'Hệ thống đang gặp sự cố tạm thời. Vui lòng thử lại sau ít phút.';
+      }
+      return 'Không thể hoàn tất yêu cầu lúc này. Vui lòng thử lại sau.';
+  }
+}
+
+/**
+ * Converts any caught error (ApiError, Error, raw string, or unknown) into a clean,
+ * user-friendly Vietnamese message without leaking stack traces, HTTP codes, or technical jargon.
+ */
+export function toFriendlyErrorMessage(
+  err: unknown,
+  fallback = 'Đã xảy ra sự cố tạm thời. Vui lòng thử lại sau.'
+): string {
+  if (err instanceof ApiError) {
+    const raw = (err.message || '').trim();
+    if (
+      !raw ||
+      /^Yêu cầu thất bại\s*\(\d+\)$/i.test(raw) ||
+      /^Lỗi tải tệp\s*\(\d+\)$/i.test(raw) ||
+      TECHNICAL_ERROR_PATTERN.test(raw)
+    ) {
+      return friendlyMessageForHttpStatus(err.status, err.retryAfterSec);
+    }
+    return raw.split('\n')[0].trim().slice(0, 240);
+  }
+
+  const raw =
+    err instanceof Error
+      ? (err.message || '').trim()
+      : typeof err === 'string'
+      ? err.trim()
+      : '';
+
+  if (!raw || TECHNICAL_ERROR_PATTERN.test(raw)) {
+    return fallback;
+  }
+  const firstLine = raw.split('\n')[0].trim();
+  return firstLine ? firstLine.slice(0, 240) : fallback;
 }
 
 export function getAuthToken(): string | null {
@@ -293,12 +362,7 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
   } else if (token && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${token}`);
   }
-  // Keep public catalog/discovery GETs free of per-session headers so browser ETag/304 & HTTP caches hit cleanly
-  if (publicCacheable && isGet) {
-    headers.delete('X-Guest-Session-Id');
-  } else {
-    headers.set('X-Guest-Session-Id', getGuestSessionId());
-  }
+  headers.delete('X-Guest-Session-Id');
 
   const isFormData = typeof FormData !== 'undefined' && fetchInit.body instanceof FormData;
   if (!isFormData && fetchInit.body !== undefined && !headers.has('Content-Type')) {
@@ -321,7 +385,7 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
 
   if (isBlob) {
     if (!res.ok) {
-      throw new ApiError(`Lỗi tải tệp (${res.status})`, res.status);
+      throw new ApiError(friendlyMessageForHttpStatus(res.status), res.status);
     }
     return (await res.blob()) as unknown as T;
   }
@@ -338,11 +402,6 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
 
   if (!res.ok) {
     const errObj = (typeof data === 'object' && data !== null ? data : {}) as Record<string, unknown>;
-    const message =
-      (typeof errObj.error === 'string' && errObj.error) ||
-      (typeof errObj.message === 'string' && errObj.message) ||
-      `Yêu cầu thất bại (${res.status})`;
-    const code = typeof errObj.code === 'string' ? errObj.code : `HTTP_${res.status}`;
     const rawRetry = errObj.retry_after_sec ?? errObj.retryAfterSec;
     const headerRetry = Number(res.headers.get('Retry-After'));
     const retryAfterSec =
@@ -351,6 +410,15 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
         : Number.isFinite(headerRetry) && headerRetry > 0
         ? headerRetry
         : undefined;
+    const rawServerMsg =
+      (typeof errObj.error === 'string' && errObj.error.trim()) ||
+      (typeof errObj.message === 'string' && errObj.message.trim()) ||
+      '';
+    const message =
+      rawServerMsg && !TECHNICAL_ERROR_PATTERN.test(rawServerMsg)
+        ? rawServerMsg.split('\n')[0].trim().slice(0, 240)
+        : friendlyMessageForHttpStatus(res.status, retryAfterSec);
+    const code = typeof errObj.code === 'string' ? errObj.code : `HTTP_${res.status}`;
     throw new ApiError(message, res.status, code, retryAfterSec);
   }
 
@@ -374,7 +442,7 @@ export interface SseEvent {
 }
 
 /**
- * Streams Server-Sent Events from a POST endpoint (supports Auth & Guest headers).
+ * Streams Server-Sent Events from a POST endpoint (supports both JSON and multipart FormData).
  */
 export async function apiStreamPost(
   path: string,
@@ -382,31 +450,53 @@ export async function apiStreamPost(
   onEvent: (ev: SseEvent) => void,
   signal?: AbortSignal
 ): Promise<void> {
+  const isFormData = typeof FormData !== 'undefined' && body instanceof FormData;
   const headers = new Headers({
-    'Content-Type': 'application/json',
     Accept: 'text/event-stream',
-    'X-Guest-Session-Id': getGuestSessionId(),
   });
+  if (!isFormData) {
+    headers.set('Content-Type', 'application/json');
+  }
   const token = getAuthToken();
   if (token) headers.set('Authorization', `Bearer ${token}`);
 
   const res = await fetch(path, {
     method: 'POST',
     headers,
-    body: body !== undefined ? JSON.stringify(body) : undefined,
+    body: body === undefined ? undefined : isFormData ? (body as FormData) : JSON.stringify(body),
     signal,
   });
 
   if (!res.ok) {
     const text = await res.text().catch(() => '');
-    let msg = `Yêu cầu thất bại (${res.status})`;
+    let rawMsg = '';
+    let code = `HTTP_${res.status}`;
+    let rawRetry: unknown;
     try {
-      const parsed = JSON.parse(text) as { error?: string; message?: string };
-      msg = parsed.error || parsed.message || msg;
+      const parsed = JSON.parse(text) as Record<string, unknown>;
+      rawMsg =
+        (typeof parsed.error === 'string' && parsed.error.trim()) ||
+        (typeof parsed.message === 'string' && parsed.message.trim()) ||
+        '';
+      if (typeof parsed.code === 'string' && parsed.code) {
+        code = parsed.code;
+      }
+      rawRetry = parsed.retry_after_sec ?? parsed.retryAfterSec;
     } catch {
-      if (text) msg = text;
+      rawMsg = text.trim();
     }
-    throw new ApiError(msg, res.status);
+    const headerRetry = Number(res.headers.get('Retry-After'));
+    const retryAfterSec =
+      typeof rawRetry === 'number' && Number.isFinite(rawRetry)
+        ? rawRetry
+        : Number.isFinite(headerRetry) && headerRetry > 0
+        ? headerRetry
+        : undefined;
+    const msg =
+      rawMsg && !TECHNICAL_ERROR_PATTERN.test(rawMsg)
+        ? rawMsg.split('\n')[0].trim().slice(0, 240)
+        : friendlyMessageForHttpStatus(res.status, retryAfterSec);
+    throw new ApiError(msg, res.status, code, retryAfterSec);
   }
 
   if (!res.body) return;
@@ -535,8 +625,185 @@ export const parseExamFileV2 = (file: File, autoEnrich = false) => {
 export const aiEnrichExam = (payload: { metadata: ExamParseV2Metadata; questions: Question[] }) =>
   api.post<ExamAiEnrichResponse>('/api/exams/ai-enrich', payload);
 
+export interface AiEnrichStreamEvent {
+  event: 'progress' | 'question_enriched' | 'question' | 'done' | 'error' | string;
+  data: Record<string, unknown>;
+}
+
+/**
+ * Streams per-question AI enrichment (detailed explanations, Bloom level, topic tag, missing key)
+ * via SSE (`POST /api/exams/ai-enrich/stream`).
+ */
+export async function aiEnrichExamStream(
+  payload: { metadata?: ExamParseV2Metadata; questions: Question[]; force?: boolean },
+  onEvent: (ev: AiEnrichStreamEvent) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  await apiStreamPost(
+    '/api/exams/ai-enrich/stream',
+    payload,
+    (raw) => {
+      let parsed: Record<string, unknown> = {};
+      try {
+        parsed = JSON.parse(raw.data) as Record<string, unknown>;
+      } catch {
+        parsed = { text: raw.data };
+      }
+      onEvent({ event: raw.event || 'message', data: parsed });
+    },
+    signal
+  );
+}
+
+/**
+ * Streams progressive Socratic hints via SSE (`POST /api/ai/hint/stream`).
+ */
+export async function socraticHintStream(
+  payload: SocraticHintPayload,
+  onEvent: (ev: SseEvent) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  await apiStreamPost('/api/ai/hint/stream', payload, onEvent, signal);
+}
+
+export interface OcrFixStreamPayload {
+  text: string;
+  subject?: string;
+  is_two_column?: boolean;
+  deep?: boolean;
+}
+
+/**
+ * Normalizes noisy OCR text & math/chemistry formulas into clean LaTeX via SSE (`POST /api/ai/ocr-fix/stream`).
+ */
+export async function ocrFixStream(
+  payload: OcrFixStreamPayload,
+  onEvent: (ev: SseEvent) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  await apiStreamPost('/api/ai/ocr-fix/stream', payload, onEvent, signal);
+}
+
+export interface ParseExamFileStreamPayload {
+  text?: string;
+  filename?: string;
+  use_ai?: boolean;
+  auto_enrich?: boolean;
+}
+
+/**
+ * Streams exam parsing progress & structured result via SSE (`POST /api/exams/parse-file-v2/stream`).
+ * Accepts either a `File` (sent as multipart FormData) or a JSON text payload.
+ */
+export async function parseExamFileV2Stream(
+  input: File | ParseExamFileStreamPayload,
+  onEvent: (ev: SseEvent) => void,
+  options?: { useAi?: boolean; signal?: AbortSignal }
+): Promise<void> {
+  if (typeof File !== 'undefined' && input instanceof File) {
+    const fd = new FormData();
+    fd.append('file', input);
+    if (options?.useAi) fd.append('use_ai', 'true');
+    await apiStreamPost('/api/exams/parse-file-v2/stream', fd, onEvent, options?.signal);
+    return;
+  }
+  await apiStreamPost('/api/exams/parse-file-v2/stream', input, onEvent, options?.signal);
+}
+
 export const exportExamPrint = (examId: string, format: 'docx' | 'html' = 'docx') =>
   api.downloadBlob(`/api/exams/${encodeURIComponent(examId)}/export-print${toQueryString({ format })}`);
+
+/**
+ * Downloads multi-code BLAKE3-shuffled printable exam variants (`docx` | `html` | `zip`)
+ * with Master Cross-Code Answer Key Matrix.
+ */
+export const exportExamVariantsBlob = (
+  examId: string,
+  count = 4,
+  startCode = 101,
+  format: 'docx' | 'html' | 'zip' = 'docx'
+) => {
+  const safeCount = Math.max(1, Math.min(8, Math.floor(count || 4)));
+  const safeStart = Math.max(1, Math.floor(startCode || 101));
+  return api.downloadBlob(
+    `/api/exams/${encodeURIComponent(examId)}/export-variants${toQueryString({
+      count: safeCount,
+      start_code: safeStart,
+      format,
+    })}`
+  );
+};
+
+/**
+ * Fetches JSON preview of multi-code shuffled variants and Master Answer Key Matrix.
+ */
+export const previewExamVariantsJson = (examId: string, count = 4, startCode = 101) => {
+  const safeCount = Math.max(1, Math.min(8, Math.floor(count || 4)));
+  const safeStart = Math.max(1, Math.floor(startCode || 101));
+  return api.get<import('@/types').ExamVariantsPreviewResponse>(
+    `/api/exams/${encodeURIComponent(examId)}/export-variants${toQueryString({
+      count: safeCount,
+      start_code: safeStart,
+      format: 'json',
+    })}`
+  );
+};
+
+/**
+ * Fetches paginated exam proctoring violation logs & per-student summaries (Owner/Admin only).
+ */
+export const getExamProctorLogs = (
+  examId: string,
+  params?: { page?: number; limit?: number; studentId?: string }
+) =>
+  api.get<import('@/types').ProctorLogsResponse>(
+    `/api/exams/${encodeURIComponent(examId)}/proctor-logs${toQueryString({
+      page: params?.page ?? 1,
+      limit: params?.limit ?? 30,
+      student_id: params?.studentId || undefined,
+    })}`
+  );
+
+/**
+ * Creates a private practice remedial exam containing the student's wrong questions from a submission.
+ */
+export const createRemedialExamFromSubmission = (submissionId: string) =>
+  api.post<import('@/types').CreateRemedialExamResponse>(
+    `/api/submissions/${encodeURIComponent(submissionId)}/create-remedial-exam`
+  );
+
+/**
+ * Creates a teacher remedial exam from the exam's top most-missed questions.
+ */
+export const createRemedialExamFromAnalytics = (examId: string, topN = 15) => {
+  const safeTopN = Math.max(1, Math.min(50, Math.floor(topN || 15)));
+  return api.post<import('@/types').CreateRemedialExamResponse>(
+    `/api/exams/${encodeURIComponent(examId)}/create-remedial-exam`,
+    { top_n: safeTopN }
+  );
+};
+
+export interface ExamMediaUploadResponse {
+  ok: boolean;
+  id: string;
+  url: string;
+  mime?: string;
+  size_bytes?: number;
+}
+
+/**
+ * Uploads an exam figure (WebP/PNG/JPEG, <= 5MB) either as multipart FormData or JSON `{ data_url, filename }`.
+ */
+export async function uploadExamMedia(
+  input: File | { data_url: string; filename?: string }
+): Promise<ExamMediaUploadResponse> {
+  if (typeof File !== 'undefined' && input instanceof File) {
+    const fd = new FormData();
+    fd.append('file', input);
+    return api.post<ExamMediaUploadResponse>('/api/exams/media/upload', fd);
+  }
+  return api.post<ExamMediaUploadResponse>('/api/exams/media/upload', input);
+}
 
 function buildExplainCacheKey(payload: ExplainQuestionPayload): string {
   return buildAiCacheKey('explain_question', {
@@ -1803,6 +2070,11 @@ export const v2Api = {
   parseExamFileV2,
   aiEnrichExam,
   exportExamPrint,
+  exportExamVariantsBlob,
+  previewExamVariantsJson,
+  getExamProctorLogs,
+  createRemedialExamFromSubmission,
+  createRemedialExamFromAnalytics,
   explainQuestion,
   explainQuestionStream,
   buildProctorWsUrl,

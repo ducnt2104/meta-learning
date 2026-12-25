@@ -3,7 +3,7 @@ use crate::gemini::{strip_json_fences, wrap_untrusted_input, GeminiPool};
 use crate::matching::normalize_vn;
 use crate::models::{
     now_iso, CognitiveLevel, ExamMedia, ExamMode, ExamSection, Question, QuestionType,
-    ReviewPolicy, RubricCriterion, SubExamConfig, SubExamMode, TrueFalseSubItem,
+    ReadingPassage, ReviewPolicy, RubricCriterion, SubExamConfig, SubExamMode, TrueFalseSubItem,
 };
 use crate::scoring::{points_to_centi, validate_a50_short_answer};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -12,7 +12,7 @@ use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Cursor, Read};
 use std::sync::OnceLock;
 use uuid::Uuid;
@@ -40,6 +40,43 @@ pub struct ParsedQuestionWarning {
     pub severity: String, // "warning" | "error"
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct ParsedPartCounts {
+    pub part_i: usize,
+    pub part_ii: usize,
+    pub part_iii: usize,
+    pub part_iv: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct ParsedBloomDistribution {
+    pub remember: usize,
+    pub understand: usize,
+    pub apply: usize,
+    pub high_apply: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct ParsedStructureSummary {
+    pub total_questions: usize,
+    pub part_counts: ParsedPartCounts,
+    pub bloom_distribution: ParsedBloomDistribution,
+    #[serde(default)]
+    pub detected_topics: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParsedQuestionConfidence {
+    pub question_id: String,
+    pub question_number: usize,
+    pub confidence: String, // "green" | "yellow"
+    pub confidence_score: f32,
+    #[serde(default)]
+    pub review_reasons: Vec<String>,
+    pub source_line: usize,
+    pub source_snippet: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ParsedExamMetadata {
     #[serde(default)]
@@ -47,15 +84,29 @@ pub struct ParsedExamMetadata {
     #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
+    pub organization: Option<String>,
+    #[serde(default)]
+    pub school_year: Option<String>,
+    #[serde(default)]
+    pub exam_session: Option<String>,
+    #[serde(default)]
     pub subject: Option<String>,
     #[serde(default)]
     pub education_level: Option<String>,
     #[serde(default)]
     pub grade_level: Option<String>,
     #[serde(default)]
+    pub original_code: Option<String>,
+    #[serde(default)]
     pub custom_slug: Option<String>,
     #[serde(default)]
     pub duration_minutes: Option<u32>,
+    #[serde(default)]
+    pub total_score: Option<f64>,
+    #[serde(default)]
+    pub section_scores: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub structure_summary: Option<ParsedStructureSummary>,
     #[serde(default)]
     pub mode: Option<ExamMode>,
     #[serde(default)]
@@ -68,7 +119,15 @@ pub struct ParsedExamMetadata {
 pub struct ImportPreviewResult {
     #[serde(default)]
     pub metadata: ParsedExamMetadata,
+    #[serde(default)]
+    pub passages: Vec<ReadingPassage>,
     pub questions: Vec<Question>,
+    #[serde(default)]
+    pub question_confidences: Vec<ParsedQuestionConfidence>,
+    #[serde(default)]
+    pub green_count: usize,
+    #[serde(default)]
+    pub yellow_count: usize,
     pub confidence: f64,
     pub warnings: Vec<String>,
     pub structured_warnings: Vec<ParsedQuestionWarning>,
@@ -96,6 +155,7 @@ pub struct ExtractedMediaRef {
 struct RunStyle {
     is_red: bool,
     is_bold: bool,
+    is_italic: bool,
     is_underline: bool,
     is_highlight: bool,
 }
@@ -109,6 +169,7 @@ impl RunStyle {
     fn merge(&mut self, other: &RunStyle) {
         self.is_red |= other.is_red;
         self.is_bold |= other.is_bold;
+        self.is_italic |= other.is_italic;
         self.is_underline |= other.is_underline;
         self.is_highlight |= other.is_highlight;
     }
@@ -135,8 +196,11 @@ impl RichParagraph {
         s.trim().to_string()
     }
 
-    fn first_image_rel(&self) -> Option<String> {
-        self.spans.iter().find_map(|s| s.image_rel_id.clone())
+    fn all_image_rels(&self) -> Vec<String> {
+        self.spans
+            .iter()
+            .filter_map(|s| s.image_rel_id.clone())
+            .collect()
     }
 
     fn has_label_style(&self, pred: impl Fn(&RunStyle) -> bool) -> bool {
@@ -473,6 +537,45 @@ fn parse_document_elements(xml: &str) -> Vec<DocElement> {
                         run_text.clear();
                     }
                     b"rPr" if in_run => in_rpr = true,
+                    b"color" if in_rpr => {
+                        if let Some(v) = attr_val(&e, b"val") {
+                            if is_red_hex_color(&v) {
+                                run_style.is_red = true;
+                            }
+                        }
+                    }
+                    b"b" if in_rpr => {
+                        let v = attr_val(&e, b"val").unwrap_or_default().to_ascii_lowercase();
+                        if v != "0" && v != "false" && v != "off" {
+                            run_style.is_bold = true;
+                        }
+                    }
+                    b"i" if in_rpr => {
+                        let v = attr_val(&e, b"val").unwrap_or_default().to_ascii_lowercase();
+                        if v != "0" && v != "false" && v != "off" {
+                            run_style.is_italic = true;
+                        }
+                    }
+                    b"u" if in_rpr => {
+                        let v = attr_val(&e, b"val").unwrap_or_default().to_ascii_lowercase();
+                        if v != "none" && v != "0" && v != "false" {
+                            run_style.is_underline = true;
+                        }
+                    }
+                    b"highlight" if in_rpr => {
+                        let v = attr_val(&e, b"val").unwrap_or_default().to_ascii_lowercase();
+                        if !v.is_empty() && v != "none" && v != "white" {
+                            run_style.is_highlight = true;
+                        }
+                    }
+                    b"shd" if in_rpr => {
+                        if let Some(fill) = attr_val(&e, b"fill") {
+                            let f = fill.trim().trim_start_matches('#').to_ascii_lowercase();
+                            if !f.is_empty() && f != "auto" && f != "ffffff" && f != "000000" {
+                                run_style.is_highlight = true;
+                            }
+                        }
+                    }
                     b"t" if in_run || in_cell => in_wt = true,
                     b"oMath" | b"oMathPara" => {
                         let latex = read_omml_to_latex(&mut reader, local.as_ref());
@@ -508,6 +611,12 @@ fn parse_document_elements(xml: &str) -> Vec<DocElement> {
                         let v = attr_val(&e, b"val").unwrap_or_default().to_ascii_lowercase();
                         if v != "0" && v != "false" && v != "off" {
                             run_style.is_bold = true;
+                        }
+                    }
+                    b"i" if in_rpr => {
+                        let v = attr_val(&e, b"val").unwrap_or_default().to_ascii_lowercase();
+                        if v != "0" && v != "false" && v != "off" {
+                            run_style.is_italic = true;
                         }
                     }
                     b"u" if in_rpr => {
@@ -982,44 +1091,112 @@ fn parse_section_default_points(line: &str) -> Option<i64> {
     }
 }
 
+fn parse_section_total_points(line: &str) -> Option<f64> {
+    static RE_SEC_PAREN_PTS: OnceLock<Regex> = OnceLock::new();
+    let re = RE_SEC_PAREN_PTS.get_or_init(|| {
+        Regex::new(r"(?i)\(\s*([0-9]+(?:[.,][0-9]+)?)\s*(?:điểm|diem|đ)\s*\)").expect("secparenpts")
+    });
+    let cap = re.captures(line)?;
+    let num = cap[1].replace(',', ".").parse::<f64>().ok()?;
+    if (0.0..=100.0).contains(&num) {
+        Some(num)
+    } else {
+        None
+    }
+}
+
+fn section_code_key(sec: ExamSection) -> &'static str {
+    match sec {
+        ExamSection::PartI => "PART_I",
+        ExamSection::PartIi => "PART_II",
+        ExamSection::PartIii => "PART_III",
+        ExamSection::PartIv => "PART_IV",
+    }
+}
+
 fn parse_question_meta_paren(raw: &str) -> (String, Option<i64>, Option<String>, Option<CognitiveLevel>) {
     static RE_Q_META: OnceLock<Regex> = OnceLock::new();
+    static RE_PAREN_SIMPLE_PTS: OnceLock<Regex> = OnceLock::new();
+    static RE_BLOOM_TAG: OnceLock<Regex> = OnceLock::new();
+
     let re = RE_Q_META.get_or_init(|| {
         Regex::new(r"^\s*\(([^)]{2,140})\)\s*[:\.\-]?\s*(.*)$").expect("qmeta")
     });
-    let Some(cap) = re.captures(raw) else {
-        return (raw.to_string(), None, None, None);
-    };
-    let inside = &cap[1];
-    let rest = cap[2].trim().to_string();
-    let norm_in = normalize_vn(inside);
-    if !norm_in.contains("diem") && !norm_in.contains("chu de") && !norm_in.contains("muc do") && !norm_in.contains("chủ đề") {
-        return (raw.to_string(), None, None, None);
-    }
+    let re_simple_pts = RE_PAREN_SIMPLE_PTS.get_or_init(|| {
+        Regex::new(r"(?i)^\s*([0-9]+(?:[.,][0-9]+)?)\s*(?:điểm|diem|đ)\s*$").expect("simplepts")
+    });
+    let re_bloom = RE_BLOOM_TAG.get_or_init(|| {
+        Regex::new(r"(?i)^\s*\[(NB|TH|VD|VDC)\]\s*(.*)$").expect("bloomtag")
+    });
+
+    let mut working = raw.trim().to_string();
     let mut pts: Option<i64> = None;
     let mut topic: Option<String> = None;
     let mut cog: Option<CognitiveLevel> = None;
-    for seg in inside.split('|') {
-        let s = seg.trim();
-        if let Some((k, v)) = s.split_once(':') {
-            let kn = normalize_vn(k);
-            let vv = v.trim();
-            if kn.contains("diem") {
-                if let Ok(f) = vv.replace(',', ".").parse::<f64>() {
-                    if (0.0..=100.0).contains(&f) {
-                        pts = Some(points_to_centi(f));
+
+    if let Some(bcap) = re_bloom.captures(&working.clone()) {
+        cog = match bcap[1].to_ascii_uppercase().as_str() {
+            "NB" => Some(CognitiveLevel::Remember),
+            "TH" => Some(CognitiveLevel::Understand),
+            "VD" => Some(CognitiveLevel::Apply),
+            "VDC" => Some(CognitiveLevel::HighApply),
+            _ => None,
+        };
+        working = bcap[2].trim().to_string();
+    }
+
+    if let Some(cap) = re.captures(&working.clone()) {
+        let inside = &cap[1];
+        let rest = cap[2].trim().to_string();
+        if let Some(sp) = re_simple_pts.captures(inside) {
+            if let Ok(f) = sp[1].replace(',', ".").parse::<f64>() {
+                if (0.0..=100.0).contains(&f) {
+                    pts = Some(points_to_centi(f));
+                    working = rest;
+                }
+            }
+        } else {
+            let norm_in = normalize_vn(inside);
+            if norm_in.contains("diem") || norm_in.contains("chu de") || norm_in.contains("muc do") {
+                for seg in inside.split('|') {
+                    let s = seg.trim();
+                    if let Some((k, v)) = s.split_once(':') {
+                        let kn = normalize_vn(k);
+                        let vv = v.trim();
+                        if kn.contains("diem") {
+                            if let Ok(f) = vv.replace(',', ".").parse::<f64>() {
+                                if (0.0..=100.0).contains(&f) {
+                                    pts = Some(points_to_centi(f));
+                                }
+                            }
+                        } else if kn.contains("chu de") || kn.contains("topic") || kn.contains("chuong") {
+                            if !vv.is_empty() {
+                                topic = Some(vv.to_string());
+                            }
+                        } else if kn.contains("muc") || kn.contains("do kho") || kn.contains("level") {
+                            cog = Some(CognitiveLevel::from_difficulty(vv));
+                        }
                     }
                 }
-            } else if kn.contains("chu de") || kn.contains("topic") || kn.contains("chuong") {
-                if !vv.is_empty() {
-                    topic = Some(vv.to_string());
-                }
-            } else if kn.contains("muc") || kn.contains("do kho") || kn.contains("level") {
-                cog = Some(CognitiveLevel::from_difficulty(vv));
+                working = rest;
             }
         }
     }
-    (rest, pts, topic, cog)
+
+    if cog.is_none() {
+        if let Some(bcap) = re_bloom.captures(&working.clone()) {
+            cog = match bcap[1].to_ascii_uppercase().as_str() {
+                "NB" => Some(CognitiveLevel::Remember),
+                "TH" => Some(CognitiveLevel::Understand),
+                "VD" => Some(CognitiveLevel::Apply),
+                "VDC" => Some(CognitiveLevel::HighApply),
+                _ => None,
+            };
+            working = bcap[2].trim().to_string();
+        }
+    }
+
+    (working, pts, topic, cog)
 }
 
 fn parse_directive_line(line: &str) -> Option<(String, String)> {
@@ -1041,6 +1218,30 @@ fn apply_exam_metadata_directive(meta: &mut ParsedExamMetadata, key: &str, val: 
         }
         "MO_TA" | "DESCRIPTION" => {
             if !val.is_empty() { meta.description = Some(val.to_string()); }
+            true
+        }
+        "DON_VI" | "TRUONG" | "SO_GD" | "ORGANIZATION" => {
+            if !val.is_empty() { meta.organization = Some(val.to_string()); }
+            true
+        }
+        "NAM_HOC" | "SCHOOL_YEAR" => {
+            if !val.is_empty() { meta.school_year = Some(val.to_string()); }
+            true
+        }
+        "KY_THI" | "EXAM_SESSION" => {
+            if !val.is_empty() { meta.exam_session = Some(val.to_string()); }
+            true
+        }
+        "MA_DE_GOC" | "ORIGINAL_CODE" => {
+            if !val.is_empty() { meta.original_code = Some(val.to_string()); }
+            true
+        }
+        "TONG_DIEM" | "TOTAL_SCORE" => {
+            if let Ok(s) = val.replace(',', ".").parse::<f64>() {
+                if (0.0..=1000.0).contains(&s) {
+                    meta.total_score = Some(s);
+                }
+            }
             true
         }
         "MON" | "MON_HOC" | "SUBJECT" => {
@@ -1267,6 +1468,349 @@ fn parse_answer_key_table(rows: &[Vec<String>], bundle: &mut AnswerKeyBundle) {
     }
 }
 
+fn detect_passage_header(line: &str) -> Option<(usize, usize)> {
+    static RE_PASSAGE_RANGE: OnceLock<Regex> = OnceLock::new();
+    static RE_PASSAGE_SIMPLE: OnceLock<Regex> = OnceLock::new();
+
+    let norm = normalize_vn(line);
+    if line.len() > 260
+        || (!norm.contains("doan van")
+            && !norm.contains("ngu lieu")
+            && !norm.contains("thong tin")
+            && !norm.contains("van ban")
+            && !norm.contains("passage")
+            && !norm.contains("following text"))
+    {
+        return None;
+    }
+
+    let re_range = RE_PASSAGE_RANGE.get_or_init(|| {
+        Regex::new(r"(?i)(?:từ\s*câu|câu|questions?)\s*(\d{1,3})\s*(?:đến\s*(?:câu\s*)?|[-–—]|to\s*(?:question\s*)?)\s*(\d{1,3})")
+            .expect("passage_range")
+    });
+    if let Some(cap) = re_range.captures(line) {
+        if let (Ok(s), Ok(e)) = (cap[1].parse::<usize>(), cap[2].parse::<usize>()) {
+            if s >= 1 && e >= s {
+                return Some((s, e));
+            }
+        }
+    }
+
+    let re_simple = RE_PASSAGE_SIMPLE.get_or_init(|| {
+        Regex::new(r"(?i)^(?:đọc\s+(?:đoạn\s+văn|ngữ\s+liệu|văn\s+bản)|dựa\s+vào\s+(?:thông\s+tin|đoạn\s+văn)|read\s+the\s+following\s+(?:passage|text))")
+            .expect("passage_simple")
+    });
+    if re_simple.is_match(line.trim()) {
+        return Some((0, 0));
+    }
+    None
+}
+
+fn extract_natural_vn_metadata(header_lines: &[String], meta: &mut ParsedExamMetadata) {
+    static RE_ORG: OnceLock<Regex> = OnceLock::new();
+    static RE_SESSION: OnceLock<Regex> = OnceLock::new();
+    static RE_SCHOOL_YEAR: OnceLock<Regex> = OnceLock::new();
+    static RE_SUBJECT_HDR: OnceLock<Regex> = OnceLock::new();
+    static RE_GRADE_HDR: OnceLock<Regex> = OnceLock::new();
+    static RE_DURATION_HDR: OnceLock<Regex> = OnceLock::new();
+    static RE_ORIG_CODE: OnceLock<Regex> = OnceLock::new();
+    static RE_TOTAL_SCORE_HDR: OnceLock<Regex> = OnceLock::new();
+
+    let re_org = RE_ORG.get_or_init(|| {
+        Regex::new(r"(?i)^(?:SỞ\s+(?:GIÁO\s+DỤC|GD\s*[&và]\s*ĐT)|BỘ\s+GIÁO\s+DỤC|PHÒNG\s+(?:GIÁO\s+DỤC|GD\s*[&và]\s*ĐT)|TRƯỜNG\s+(?:THPT|THCS|TIỂU\s+HỌC|ĐẠI\s+HỌC|PHỔ\s+THÔNG)|UBND\s+)")
+            .expect("re_org")
+    });
+    let re_session = RE_SESSION.get_or_init(|| {
+        Regex::new(r"(?i)^(?:KỲ\s+THI|ĐỀ\s+(?:THI|KIỂM\s+TRA)|BÀI\s+KIỂM\s+TRA|KHẢO\s+SÁT\s+CHẤT\s+LƯỢNG)")
+            .expect("re_session")
+    });
+    let re_year = RE_SCHOOL_YEAR.get_or_init(|| {
+        Regex::new(r"(?i)(?:NĂM\s+HỌC|NIÊN\s+KHÓA)\s*[:\-]?\s*(\d{4}\s*[-–—/]\s*\d{4}|\d{4})")
+            .expect("re_year")
+    });
+    let re_subj = RE_SUBJECT_HDR.get_or_init(|| {
+        Regex::new(r"(?i)(?:MÔN\s*(?:THI|HỌC)?|BÀI\s+THI\s+MÔN)\s*[:\-]\s*([^|\n\r;()]+)")
+            .expect("re_subj")
+    });
+    let re_grade = RE_GRADE_HDR.get_or_init(|| {
+        Regex::new(r"(?i)(?:KHỐI|LỚP)\s*[:\-]?\s*(\d{1,2}[A-Z]?)\b").expect("re_grade")
+    });
+    let re_dur = RE_DURATION_HDR.get_or_init(|| {
+        Regex::new(r"(?i)(?:THỜI\s+GIAN\s*(?:LÀM\s+BÀI)?|DURATION)\s*[:\-]?\s*(\d{1,3})\s*(?:PHÚT|P\b|MIN)")
+            .expect("re_dur")
+    });
+    let re_code = RE_ORIG_CODE.get_or_init(|| {
+        Regex::new(r"(?i)MÃ\s+ĐỀ(?:\s+THI)?\s*[:\-]?\s*([A-Z0-9\-]{2,16})").expect("re_code")
+    });
+    let re_total_score = RE_TOTAL_SCORE_HDR.get_or_init(|| {
+        Regex::new(r"(?i)(?:TỔNG\s+ĐIỂM|THANG\s+ĐIỂM)\s*[:\-]?\s*(\d+(?:[.,]\d+)?)")
+            .expect("re_total_score")
+    });
+
+    for raw in header_lines {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if meta.organization.is_none() && re_org.is_match(line) {
+            meta.organization = Some(line.to_string());
+        }
+        if meta.exam_session.is_none() && re_session.is_match(line) {
+            meta.exam_session = Some(line.to_string());
+        }
+        if meta.school_year.is_none() {
+            if let Some(cap) = re_year.captures(line) {
+                let norm = cap[1]
+                    .replace(['–', '—', '/'], "-")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join("");
+                meta.school_year = Some(norm);
+            }
+        }
+        if meta.subject.is_none() {
+            if let Some(cap) = re_subj.captures(line) {
+                let s = cap[1].trim().trim_end_matches(&['.', ',', '-', '|'][..]).trim();
+                if !s.is_empty() {
+                    meta.subject = Some(s.to_string());
+                }
+            }
+        }
+        if meta.grade_level.is_none() {
+            if let Some(cap) = re_grade.captures(line) {
+                let g = cap[1].trim().to_string();
+                if !g.is_empty() {
+                    meta.grade_level = Some(g);
+                }
+            }
+        }
+        if meta.duration_minutes.is_none() {
+            if let Some(cap) = re_dur.captures(line) {
+                if let Ok(mins) = cap[1].parse::<u32>() {
+                    meta.duration_minutes = Some(mins.min(600));
+                }
+            }
+        }
+        if meta.original_code.is_none() {
+            if let Some(cap) = re_code.captures(line) {
+                meta.original_code = Some(cap[1].trim().to_ascii_uppercase());
+            }
+        }
+        if meta.total_score.is_none() {
+            if let Some(cap) = re_total_score.captures(line) {
+                if let Ok(sc) = cap[1].replace(',', ".").parse::<f64>() {
+                    if (0.0..=1000.0).contains(&sc) && sc > 0.0 {
+                        meta.total_score = Some((sc * 100.0).round() / 100.0);
+                    }
+                }
+            }
+        }
+    }
+
+    if meta.title.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        if let Some(ref sess) = meta.exam_session {
+            meta.title = Some(sess.clone());
+        } else if let Some(first_non_org) = header_lines
+            .iter()
+            .map(|s| s.trim())
+            .find(|s| !s.is_empty() && meta.organization.as_deref() != Some(*s))
+        {
+            meta.title = Some(first_non_org.chars().take(160).collect());
+        }
+    }
+
+    if meta.education_level.is_none() {
+        if let Some(ref g) = meta.grade_level {
+            let digits: String = g.chars().filter(|c| c.is_ascii_digit()).collect();
+            if let Ok(num) = digits.parse::<u32>() {
+                let lvl = match num {
+                    1..=5 => Some("TIEU_HOC"),
+                    6..=9 => Some("THCS"),
+                    10..=12 => Some("THPT"),
+                    _ => None,
+                };
+                if let Some(l) = lvl {
+                    meta.education_level = Some(l.to_string());
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn compute_structure_summary(questions: &[Question]) -> ParsedStructureSummary {
+    let mut part_counts = ParsedPartCounts::default();
+    let mut bloom = ParsedBloomDistribution::default();
+    let mut topics: Vec<String> = Vec::new();
+
+    for q in questions {
+        match q.effective_section() {
+            ExamSection::PartI => part_counts.part_i += 1,
+            ExamSection::PartIi => part_counts.part_ii += 1,
+            ExamSection::PartIii => part_counts.part_iii += 1,
+            ExamSection::PartIv => part_counts.part_iv += 1,
+        }
+        match q.cognitive_level {
+            CognitiveLevel::Remember => bloom.remember += 1,
+            CognitiveLevel::Understand => bloom.understand += 1,
+            CognitiveLevel::Apply => bloom.apply += 1,
+            CognitiveLevel::HighApply => bloom.high_apply += 1,
+        }
+        let t = q.topic_tag.trim();
+        if !t.is_empty() && !topics.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+            topics.push(t.to_string());
+        }
+    }
+
+    ParsedStructureSummary {
+        total_questions: questions.len(),
+        part_counts,
+        bloom_distribution: bloom,
+        detected_topics: topics,
+    }
+}
+
+fn build_snippet(content: &str) -> String {
+    let compact: String = content.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.chars().count() <= 160 {
+        compact
+    } else {
+        let mut s: String = compact.chars().take(157).collect();
+        s.push_str("...");
+        s
+    }
+}
+
+pub(crate) fn evaluate_question_confidence(
+    q: &Question,
+    qnum: usize,
+    answer_detected: bool,
+    source_line: usize,
+) -> ParsedQuestionConfidence {
+    let mut reasons = Vec::new();
+    let mut score: f32 = 1.0;
+
+    if q.content.trim().is_empty() {
+        reasons.push("Thiếu nội dung câu hỏi.".to_string());
+        score -= 0.45;
+    } else if q.content.contains('\u{FFFD}') {
+        reasons.push("Phát hiện ký tự lỗi có thể do nhận diện OCR.".to_string());
+        score -= 0.25;
+    }
+
+    match q.question_type {
+        QuestionType::McqSingle => {
+            let filled_opts = q.options.iter().filter(|o| !o.trim().is_empty()).count();
+            if filled_opts < 4 {
+                reasons.push(format!("Chỉ nhận diện được {filled_opts}/4 phương án trả lời."));
+                score -= 0.30;
+            }
+            if !answer_detected {
+                reasons.push("Chưa xác định được đáp án đúng.".to_string());
+                score -= 0.35;
+            }
+        }
+        QuestionType::TrueFalseGroup => {
+            if q.true_false_items.len() < 4 {
+                reasons.push(format!(
+                    "Chỉ nhận diện được {}/4 mệnh đề Đúng/Sai.",
+                    q.true_false_items.len()
+                ));
+                score -= 0.30;
+            }
+            if !answer_detected {
+                reasons.push("Chưa nhận diện đủ nhãn Đúng/Sai cho các mệnh đề.".to_string());
+                score -= 0.30;
+            }
+        }
+        QuestionType::ShortAnswer => {
+            if q.accepted_answers.is_empty() || !answer_detected {
+                reasons.push("Chưa xác định được đáp án trả lời ngắn.".to_string());
+                score -= 0.40;
+            }
+        }
+        QuestionType::Essay => {
+            let has_rubric = !q.rubric_criteria.is_empty();
+            let has_sample = q
+                .sample_answer
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            if !has_rubric && !has_sample {
+                reasons.push("Chưa có biểu điểm Rubric hoặc hướng dẫn chấm tự luận.".to_string());
+                score -= 0.25;
+            }
+        }
+    }
+
+    let confidence_score = score.clamp(0.15, 1.0);
+    let confidence = if reasons.is_empty() {
+        "green".to_string()
+    } else {
+        "yellow".to_string()
+    };
+
+    ParsedQuestionConfidence {
+        question_id: q.id.clone(),
+        question_number: qnum,
+        confidence,
+        confidence_score,
+        review_reasons: reasons,
+        source_line,
+        source_snippet: build_snippet(&q.content),
+    }
+}
+
+/// Ensures `structure_summary`, `total_score`, `question_confidences`, `green_count`,
+/// `yellow_count`, and `missing_fields` are always computed consistently across every parser path.
+pub(crate) fn finalize_preview_metrics(preview: &mut ImportPreviewResult) {
+    if preview.question_confidences.len() != preview.questions.len() {
+        preview.question_confidences = preview
+            .questions
+            .iter()
+            .enumerate()
+            .map(|(i, q)| {
+                let answer_ok = match q.question_type {
+                    QuestionType::McqSingle => q.correct_index < q.options.len() && q.options.iter().filter(|o| !o.trim().is_empty()).count() >= 2,
+                    QuestionType::TrueFalseGroup => q.true_false_items.len() >= 4,
+                    QuestionType::ShortAnswer => !q.accepted_answers.is_empty(),
+                    QuestionType::Essay => !q.rubric_criteria.is_empty() || q.sample_answer.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false),
+                };
+                evaluate_question_confidence(q, i + 1, answer_ok, i + 1)
+            })
+            .collect();
+    }
+
+    preview.green_count = preview
+        .question_confidences
+        .iter()
+        .filter(|c| c.confidence == "green")
+        .count();
+    preview.yellow_count = preview
+        .question_confidences
+        .len()
+        .saturating_sub(preview.green_count);
+
+    preview.metadata.structure_summary = Some(compute_structure_summary(&preview.questions));
+
+    if preview.metadata.total_score.is_none() {
+        if !preview.metadata.section_scores.is_empty() {
+            let sum: f64 = preview.metadata.section_scores.values().copied().sum();
+            if sum > 0.0 {
+                preview.metadata.total_score = Some((sum * 100.0).round() / 100.0);
+            }
+        } else if !preview.questions.is_empty() {
+            let sum_centi: i64 = preview
+                .questions
+                .iter()
+                .map(|q| q.points_centi.unwrap_or_else(|| q.question_type.default_points_centi()))
+                .sum();
+            preview.metadata.total_score = Some((sum_centi as f64 / 100.0 * 100.0).round() / 100.0);
+        }
+    }
+
+    preview.missing_fields = compute_missing_fields(&preview.metadata, &preview.questions);
+}
+
 fn build_questions_from_elements(
     elements: &[DocElement],
     rel_to_url: &HashMap<String, String>,
@@ -1275,8 +1819,10 @@ fn build_questions_from_elements(
     static RE_OPT_LINE: OnceLock<Regex> = OnceLock::new();
     static RE_TF_SUB: OnceLock<Regex> = OnceLock::new();
     static RE_ANS_KEY_HEAD: OnceLock<Regex> = OnceLock::new();
+    static RE_EXPL_SEC_HEAD: OnceLock<Regex> = OnceLock::new();
     static RE_INLINE_ANS: OnceLock<Regex> = OnceLock::new();
     static RE_EXPL: OnceLock<Regex> = OnceLock::new();
+    static RE_RUBRIC_BULLET: OnceLock<Regex> = OnceLock::new();
 
     let re_q_head = RE_Q_HEAD.get_or_init(|| {
         Regex::new(r"(?i)^\s*(?:câu|bài|question)\s*(\d{1,3})\s*(?:[:\.\)]\s*(.*)|(\(.*))$").expect("qhead")
@@ -1290,11 +1836,17 @@ fn build_questions_from_elements(
     let re_ans_key_head = RE_ANS_KEY_HEAD.get_or_init(|| {
         Regex::new(r"(?i)^\s*(?:bảng\s+đáp\s+án|đáp\s+án\s+chi\s+tiết|đáp\s+án|answer\s+key)\s*[:\-]?\s*$").expect("akhead")
     });
+    let re_expl_sec_head = RE_EXPL_SEC_HEAD.get_or_init(|| {
+        Regex::new(r"(?i)^\s*(?:hướng\s+dẫn\s+giải(?:\s+chi\s+tiết)?|lời\s+giải\s+chi\s+tiết|giải\s+chi\s+tiết|lời\s+giải)\s*[:\-]?\s*$").expect("explsec")
+    });
     let re_inline_ans = RE_INLINE_ANS.get_or_init(|| {
         Regex::new(r"(?i)^\s*(?:đáp\s*án|dap\s*an|chọn)\s*[:\-]?\s*(.+)$").expect("ians")
     });
     let re_expl = RE_EXPL.get_or_init(|| {
         Regex::new(r"(?i)^\s*(?:lời\s*giải|giải\s*thích|hướng\s*dẫn(?:\s*giải)?|hd)\s*[:\-]\s*(.*)$").expect("expl")
+    });
+    let re_rubric_bullet = RE_RUBRIC_BULLET.get_or_init(|| {
+        Regex::new(r"(?i)^(?:[-*+•]\s*)?(?:([0-9]+(?:[.,][0-9]+)?)\s*(?:điểm|diem|đ)\s*[:\-]\s*(.+)|(.+?)\s*\(([0-9]+(?:[.,][0-9]+)?)\s*(?:điểm|diem|đ)\)\s*)$").expect("rubric")
     });
 
     #[derive(Clone)]
@@ -1313,27 +1865,57 @@ fn build_questions_from_elements(
         short_ans: Option<String>,
         mcq_ans: Option<usize>,
         explanation: Vec<String>,
+        rubric_criteria: Vec<RubricCriterion>,
         hint: String,
         topic_tag: String,
         points_centi: Option<i64>,
         cognitive_level: Option<CognitiveLevel>,
         in_expl: bool,
         image_url: Option<String>,
+        media_urls: Vec<String>,
+        source_line: usize,
+        unbounded_passage_id: Option<String>,
+    }
+
+    struct PassageDraft {
+        id: String,
+        title: String,
+        content: Vec<String>,
+        media_urls: Vec<String>,
+        start_q: usize,
+        end_q: usize,
     }
 
     let mut metadata = ParsedExamMetadata::default();
+    let mut header_lines: Vec<String> = Vec::new();
+    let mut seen_exam_body = false;
     let mut section_default_points: HashMap<ExamSection, i64> = HashMap::new();
     let mut drafts: Vec<Draft> = Vec::new();
     let mut current: Option<Draft> = None;
+    let mut passages: Vec<PassageDraft> = Vec::new();
+    let mut active_passage: Option<PassageDraft> = None;
+    let mut current_unbounded_passage_id: Option<String> = None;
     let mut current_sec = ExamSection::PartI;
-    let mut in_answer_key = false;
+    let mut mode: u8 = 0; // 0 = questions, 1 = answer key, 2 = trailing explanations
     let mut answer_key_sec = ExamSection::PartI;
     let mut key_bundle = AnswerKeyBundle::default();
+    let mut trailing_expl_map: HashMap<usize, String> = HashMap::new();
+    let mut cur_expl_qnum: Option<usize> = None;
+    let mut cur_expl_buf: Vec<String> = Vec::new();
 
-    for elem in elements {
+    let flush_passage = |active: &mut Option<PassageDraft>, out: &mut Vec<PassageDraft>| {
+        if let Some(p) = active.take() {
+            if !p.content.is_empty() || !p.media_urls.is_empty() {
+                out.push(p);
+            }
+        }
+    };
+
+    for (elem_idx, elem) in elements.iter().enumerate() {
+        let line_no = elem_idx + 1;
         match elem {
             DocElement::Table(rows) => {
-                if in_answer_key || table_looks_like_answer_key(rows) {
+                if mode == 1 || table_looks_like_answer_key(rows) {
                     parse_answer_key_table(rows, &mut key_bundle);
                 } else if let Some(d) = current.as_mut() {
                     let md_table = rows
@@ -1342,11 +1924,23 @@ fn build_questions_from_elements(
                         .collect::<Vec<_>>()
                         .join("\n");
                     d.content.push(md_table);
+                } else if let Some(p) = active_passage.as_mut() {
+                    let md_table = rows
+                        .iter()
+                        .map(|r| format!("| {} |", r.join(" | ")))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    p.content.push(md_table);
                 }
             }
             DocElement::Paragraph(p) => {
                 let text = p.plain_text();
-                let img_url = p.first_image_rel().and_then(|rid| rel_to_url.get(&rid).cloned());
+                let para_media_urls: Vec<String> = p
+                    .all_image_rels()
+                    .into_iter()
+                    .filter_map(|rid| rel_to_url.get(&rid).cloned())
+                    .collect();
+                let img_url = para_media_urls.first().cloned();
 
                 // Top-level or question-level `@DIRECTIVE: value` tags
                 if let Some((dkey, dval)) = parse_directive_line(&text) {
@@ -1389,7 +1983,12 @@ fn build_questions_from_elements(
                             }
                             "ANH" | "IMAGE" | "IMG" => {
                                 if !dval.is_empty() {
-                                    d.image_url = Some(dval);
+                                    if d.image_url.is_none() {
+                                        d.image_url = Some(dval.clone());
+                                    }
+                                    if !d.media_urls.contains(&dval) {
+                                        d.media_urls.push(dval);
+                                    }
                                 }
                                 continue;
                             }
@@ -1418,21 +2017,88 @@ fn build_questions_from_elements(
                     }
                 }
 
-                if re_ans_key_head.is_match(&text) && !drafts.is_empty() {
+                // Trailing Answer Key section switch
+                if re_ans_key_head.is_match(&text) && (!drafts.is_empty() || current.is_some()) {
+                    flush_passage(&mut active_passage, &mut passages);
                     if let Some(prev) = current.take() {
                         drafts.push(prev);
                     }
-                    in_answer_key = true;
+                    if let Some(qn) = cur_expl_qnum.take() {
+                        let txt = cur_expl_buf.join("\n").trim().to_string();
+                        if !txt.is_empty() {
+                            trailing_expl_map.insert(qn, txt);
+                        }
+                        cur_expl_buf.clear();
+                    }
+                    mode = 1;
                     answer_key_sec = ExamSection::PartI;
                     continue;
                 }
 
-                if in_answer_key {
+                // Trailing Explanation section switch (lookahead guard so inline `Lời giải:` on Essay stays attached!)
+                if text.len() <= 96
+                    && (!drafts.is_empty() || current.is_some())
+                    && re_expl_sec_head.is_match(&text)
+                {
+                    let next_is_q_or_sec = elements[elem_idx + 1..]
+                        .iter()
+                        .find_map(|el| match el {
+                            DocElement::Paragraph(np) => {
+                                let t = np.plain_text();
+                                if t.is_empty() { None } else { Some(t) }
+                            }
+                            _ => None,
+                        })
+                        .is_some_and(|next| {
+                            re_q_head.is_match(&next) || detect_section_header(&next).is_some()
+                        });
+                    if next_is_q_or_sec {
+                        flush_passage(&mut active_passage, &mut passages);
+                        if let Some(prev) = current.take() {
+                            drafts.push(prev);
+                        }
+                        mode = 2;
+                        cur_expl_qnum = None;
+                        cur_expl_buf.clear();
+                        continue;
+                    }
+                }
+
+                if mode == 1 {
                     parse_answer_key_text(&text, &mut answer_key_sec, &mut key_bundle);
                     continue;
                 }
 
+                if mode == 2 {
+                    if let Some(cap) = re_q_head.captures(&text) {
+                        if let Some(qn) = cur_expl_qnum.take() {
+                            let txt = cur_expl_buf.join("\n").trim().to_string();
+                            if !txt.is_empty() {
+                                trailing_expl_map.insert(qn, txt);
+                            }
+                            cur_expl_buf.clear();
+                        }
+                        if let Ok(qn) = cap[1].parse::<usize>() {
+                            cur_expl_qnum = Some(qn);
+                            let rest = cap
+                                .get(2)
+                                .or_else(|| cap.get(3))
+                                .map(|m| m.as_str().trim())
+                                .unwrap_or("");
+                            if !rest.is_empty() {
+                                cur_expl_buf.push(rest.to_string());
+                            }
+                        }
+                    } else if cur_expl_qnum.is_some() && !text.is_empty() {
+                        cur_expl_buf.push(text);
+                    }
+                    continue;
+                }
+
                 if let Some(sec) = detect_section_header(&text) {
+                    seen_exam_body = true;
+                    flush_passage(&mut active_passage, &mut passages);
+                    current_unbounded_passage_id = None;
                     if let Some(prev) = current.take() {
                         drafts.push(prev);
                     }
@@ -1440,10 +2106,40 @@ fn build_questions_from_elements(
                     if let Some(pts) = parse_section_default_points(&text) {
                         section_default_points.insert(sec, pts);
                     }
+                    if let Some(sec_total) = parse_section_total_points(&text) {
+                        metadata
+                            .section_scores
+                            .insert(section_code_key(sec).to_string(), sec_total);
+                    }
+                    continue;
+                }
+
+                if let Some((ps, pe)) = detect_passage_header(&text) {
+                    seen_exam_body = true;
+                    flush_passage(&mut active_passage, &mut passages);
+                    if let Some(prev) = current.take() {
+                        drafts.push(prev);
+                    }
+                    let pid = format!("p{}", passages.len() + 1);
+                    current_unbounded_passage_id = if ps == 0 && pe == 0 {
+                        Some(pid.clone())
+                    } else {
+                        None
+                    };
+                    active_passage = Some(PassageDraft {
+                        id: pid,
+                        title: text,
+                        content: Vec::new(),
+                        media_urls: para_media_urls,
+                        start_q: ps,
+                        end_q: pe,
+                    });
                     continue;
                 }
 
                 if let Some(cap) = re_q_head.captures(&text) {
+                    seen_exam_body = true;
+                    flush_passage(&mut active_passage, &mut passages);
                     if let Some(prev) = current.take() {
                         drafts.push(prev);
                     }
@@ -1463,13 +2159,36 @@ fn build_questions_from_elements(
                         short_ans: None,
                         mcq_ans: None,
                         explanation: Vec::new(),
+                        rubric_criteria: Vec::new(),
                         hint: String::new(),
                         topic_tag: q_topic.unwrap_or_default(),
                         points_centi: q_pts.or_else(|| section_default_points.get(&current_sec).copied()),
                         cognitive_level: q_cog,
                         in_expl: false,
                         image_url: img_url,
+                        media_urls: para_media_urls,
+                        source_line: line_no,
+                        unbounded_passage_id: current_unbounded_passage_id.clone(),
                     });
+                    continue;
+                }
+
+                if let Some(pa) = active_passage.as_mut() {
+                    if !text.is_empty() {
+                        pa.content.push(text);
+                    }
+                    for u in para_media_urls {
+                        if !pa.media_urls.contains(&u) {
+                            pa.media_urls.push(u);
+                        }
+                    }
+                    continue;
+                }
+
+                if !seen_exam_body && current.is_none() {
+                    if !text.is_empty() {
+                        header_lines.push(text);
+                    }
                     continue;
                 }
 
@@ -1478,6 +2197,11 @@ fn build_questions_from_elements(
                 };
                 if d.image_url.is_none() && img_url.is_some() {
                     d.image_url = img_url;
+                }
+                for u in para_media_urls {
+                    if !d.media_urls.contains(&u) {
+                        d.media_urls.push(u);
+                    }
                 }
                 if text.is_empty() {
                     continue;
@@ -1492,6 +2216,26 @@ fn build_questions_from_elements(
                     continue;
                 }
                 if d.in_expl {
+                    if d.section == ExamSection::PartIv {
+                        if let Some(rcap) = re_rubric_bullet.captures(&text) {
+                            let (pts_s, desc_s) = if let (Some(pt), Some(desc)) = (rcap.get(1), rcap.get(2)) {
+                                (pt.as_str(), desc.as_str())
+                            } else if let (Some(desc), Some(pt)) = (rcap.get(3), rcap.get(4)) {
+                                (pt.as_str(), desc.as_str())
+                            } else {
+                                ("", "")
+                            };
+                            if let Ok(ms) = pts_s.replace(',', ".").parse::<f64>() {
+                                if (0.0..=100.0).contains(&ms) && !desc_s.trim().is_empty() {
+                                    d.rubric_criteria.push(RubricCriterion {
+                                        id: Uuid::new_v4().to_string(),
+                                        description: desc_s.trim().to_string(),
+                                        max_score_centi: points_to_centi(ms),
+                                    });
+                                }
+                            }
+                        }
+                    }
                     d.explanation.push(text);
                     continue;
                 }
@@ -1526,8 +2270,11 @@ fn build_questions_from_elements(
                             || is_ul
                             || is_hl
                             || lower.contains("[đ]")
+                            || lower.contains("(đ)")
                             || lower.contains("(đúng)");
-                        let explicit_false = lower.contains("[s]") || lower.contains("(sai)");
+                        let explicit_false = lower.contains("[s]")
+                            || lower.contains("(s)")
+                            || lower.contains("(sai)");
                         let truth = if explicit_true {
                             Some(true)
                         } else if explicit_false {
@@ -1538,10 +2285,16 @@ fn build_questions_from_elements(
                         let clean_body = raw_body
                             .replace("[Đ]", "")
                             .replace("[đ]", "")
+                            .replace("(Đ)", "")
+                            .replace("(đ)", "")
                             .replace("[S]", "")
                             .replace("[s]", "")
+                            .replace("(S)", "")
+                            .replace("(s)", "")
                             .replace("(Đúng)", "")
+                            .replace("(đúng)", "")
                             .replace("(Sai)", "")
+                            .replace("(sai)", "")
                             .trim()
                             .to_string();
                         d.tf_items.push((id, clean_body, truth));
@@ -1580,24 +2333,71 @@ fn build_questions_from_elements(
         }
     }
 
+    flush_passage(&mut active_passage, &mut passages);
     if let Some(prev) = current.take() {
         drafts.push(prev);
     }
+    if let Some(qn) = cur_expl_qnum.take() {
+        let txt = cur_expl_buf.join("\n").trim().to_string();
+        if !txt.is_empty() {
+            trailing_expl_map.insert(qn, txt);
+        }
+    }
 
-    // Build final typed `Question`s and structured warnings
+    extract_natural_vn_metadata(&header_lines, &mut metadata);
+
+    // Build ReadingPassages and link question numbers to passage IDs
+    let mut final_passages: Vec<ReadingPassage> = passages
+        .iter()
+        .map(|p| ReadingPassage {
+            id: p.id.clone(),
+            title: p.title.clone(),
+            content: p.content.join("\n").trim().to_string(),
+            media_urls: p.media_urls.clone(),
+            question_indices: Vec::new(),
+        })
+        .collect();
+
+    // Build final typed `Question`s, confidence indicators, and structured warnings
     let mut questions = Vec::new();
+    let mut question_confidences = Vec::new();
     let mut warnings = Vec::new();
     let mut structured_warnings = Vec::new();
     let mut detected_answers = 0usize;
 
     for d in drafts {
+        let q_idx = questions.len();
         let content = d.content.join("\n").trim().to_string();
-        let explanation = d.explanation.join("\n").trim().to_string();
+        let mut explanation = d.explanation.join("\n").trim().to_string();
+        if explanation.is_empty() {
+            if let Some(tr_expl) = trailing_expl_map.get(&d.num) {
+                explanation = tr_expl.clone();
+            }
+        }
         let difficulty = if content.len() > 260 { "hard" } else { "medium" }.to_string();
         let cognitive_level = d.cognitive_level.unwrap_or_else(|| CognitiveLevel::from_difficulty(&difficulty));
         let topic_tag = d.topic_tag;
         let hint = d.hint;
         let explicit_pts = d.points_centi;
+        let source_line = d.source_line;
+        let qnum = d.num;
+        let media_urls = d.media_urls;
+        let mut passage_id: Option<String> = None;
+        for (pi, p_draft) in passages.iter().enumerate() {
+            if p_draft.start_q > 0 && p_draft.end_q >= p_draft.start_q && qnum >= p_draft.start_q && qnum <= p_draft.end_q {
+                passage_id = Some(p_draft.id.clone());
+                final_passages[pi].question_indices.push(q_idx);
+                break;
+            }
+        }
+        if passage_id.is_none() {
+            if let Some(ref ub_pid) = d.unbounded_passage_id {
+                if let Some(pi) = final_passages.iter().position(|fp| &fp.id == ub_pid) {
+                    passage_id = Some(ub_pid.clone());
+                    final_passages[pi].question_indices.push(q_idx);
+                }
+            }
+        }
 
         match d.section {
             ExamSection::PartI => {
@@ -1620,23 +2420,25 @@ fn build_questions_from_elements(
                 } else if !text_hits.is_empty() {
                     Some(text_hits[0])
                 } else {
-                    d.mcq_ans.or_else(|| key_bundle.part1.get(&d.num).copied())
+                    d.mcq_ans.or_else(|| key_bundle.part1.get(&qnum).copied())
                 };
 
                 let mut options: Vec<String> = d.options.into_iter().map(|o| o.text).collect();
                 while options.len() < 4 {
                     options.push(String::new());
                 }
+                let mut answer_detected = false;
                 let correct_index = match chosen_ans {
                     Some(i) if i < options.len() => {
                         detected_answers += 1;
+                        answer_detected = true;
                         i
                     }
                     _ => {
-                        let msg = format!("Câu {} thiếu đáp án đúng (tạm gán A, vui lòng kiểm tra lại).", d.num);
+                        let msg = format!("Câu {} thiếu đáp án đúng (tạm gán A, vui lòng kiểm tra lại).", qnum);
                         warnings.push(msg.clone());
                         structured_warnings.push(ParsedQuestionWarning {
-                            question_number: d.num,
+                            question_number: qnum,
                             section: ExamSection::PartI,
                             message: msg,
                             severity: "warning".to_string(),
@@ -1645,10 +2447,10 @@ fn build_questions_from_elements(
                     }
                 };
                 if options.iter().filter(|s| !s.trim().is_empty()).count() < 4 {
-                    let msg = format!("Câu {} Phần I có ít hơn 4 phương án rõ ràng.", d.num);
+                    let msg = format!("Câu {} Phần I có ít hơn 4 phương án rõ ràng.", qnum);
                     warnings.push(msg.clone());
                     structured_warnings.push(ParsedQuestionWarning {
-                        question_number: d.num,
+                        question_number: qnum,
                         section: ExamSection::PartI,
                         message: msg,
                         severity: "warning".to_string(),
@@ -1669,13 +2471,21 @@ fn build_questions_from_elements(
                 q.points_centi = Some(explicit_pts.unwrap_or(25));
                 q.hint = hint;
                 q.cognitive_level = cognitive_level;
+                q.passage_id = passage_id;
+                q.media_urls = media_urls;
+                question_confidences.push(evaluate_question_confidence(
+                    &q,
+                    qnum,
+                    answer_detected,
+                    source_line,
+                ));
                 questions.push(q);
             }
             ExamSection::PartIi => {
                 let mut items = Vec::new();
                 let mut known_truth = 0usize;
                 for (id, body, inline_truth) in d.tf_items {
-                    let from_key = key_bundle.part2.get(&(d.num, id.clone())).copied();
+                    let from_key = key_bundle.part2.get(&(qnum, id.clone())).copied();
                     let final_truth = inline_truth.or(from_key);
                     if final_truth.is_some() {
                         known_truth += 1;
@@ -1686,14 +2496,15 @@ fn build_questions_from_elements(
                         is_true: final_truth.unwrap_or(false),
                     });
                 }
-                if items.len() < 4 || known_truth < items.len() {
+                let answer_detected = items.len() >= 4 && known_truth >= items.len();
+                if !answer_detected {
                     let msg = format!(
                         "Câu {} Phần II chỉ nhận diện được {}/4 ý có đáp án Đúng/Sai.",
-                        d.num, known_truth
+                        qnum, known_truth
                     );
                     warnings.push(msg.clone());
                     structured_warnings.push(ParsedQuestionWarning {
-                        question_number: d.num,
+                        question_number: qnum,
                         section: ExamSection::PartIi,
                         message: msg,
                         severity: "warning".to_string(),
@@ -1717,15 +2528,25 @@ fn build_questions_from_elements(
                 q.true_false_items = items;
                 q.hint = hint;
                 q.cognitive_level = cognitive_level;
+                q.passage_id = passage_id;
+                q.media_urls = media_urls;
+                question_confidences.push(evaluate_question_confidence(
+                    &q,
+                    qnum,
+                    answer_detected,
+                    source_line,
+                ));
                 questions.push(q);
             }
             ExamSection::PartIii => {
                 let ans = d
                     .short_ans
-                    .or_else(|| key_bundle.part3.get(&d.num).cloned())
+                    .or_else(|| key_bundle.part3.get(&qnum).cloned())
                     .filter(|s| !s.trim().is_empty());
+                let mut answer_detected = false;
                 let accepted_answers = if let Some(raw_ans) = ans {
                     detected_answers += 1;
+                    answer_detected = true;
                     // Support multiple semicolon/pipe-separated accepted answers
                     let mut list = Vec::new();
                     for part in raw_ans.split([';', '|']) {
@@ -1736,10 +2557,10 @@ fn build_questions_from_elements(
                         match validate_a50_short_answer(trimmed) {
                             Ok(norm) => list.push(norm),
                             Err(err_msg) => {
-                                let msg = format!("Câu {} Phần III (A50): {err_msg}", d.num);
+                                let msg = format!("Câu {} Phần III (A50): {err_msg}", qnum);
                                 warnings.push(msg.clone());
                                 structured_warnings.push(ParsedQuestionWarning {
-                                    question_number: d.num,
+                                    question_number: qnum,
                                     section: ExamSection::PartIii,
                                     message: msg,
                                     severity: "warning".to_string(),
@@ -1750,10 +2571,10 @@ fn build_questions_from_elements(
                     }
                     list
                 } else {
-                    let msg = format!("Câu {} Phần III chưa có đáp án trả lời ngắn.", d.num);
+                    let msg = format!("Câu {} Phần III chưa có đáp án trả lời ngắn.", qnum);
                     warnings.push(msg.clone());
                     structured_warnings.push(ParsedQuestionWarning {
-                        question_number: d.num,
+                        question_number: qnum,
                         section: ExamSection::PartIii,
                         message: msg,
                         severity: "warning".to_string(),
@@ -1777,17 +2598,30 @@ fn build_questions_from_elements(
                 q.numeric_tolerance = Some(0.0);
                 q.hint = hint;
                 q.cognitive_level = cognitive_level;
+                q.passage_id = passage_id;
+                q.media_urls = media_urls;
+                question_confidences.push(evaluate_question_confidence(
+                    &q,
+                    qnum,
+                    answer_detected,
+                    source_line,
+                ));
                 questions.push(q);
             }
             ExamSection::PartIv => {
-                let msg = format!("Câu {} Phần IV (Tự luận) — hãy bổ sung biểu điểm Rubric trước khi xuất bản.", d.num);
-                warnings.push(msg.clone());
-                structured_warnings.push(ParsedQuestionWarning {
-                    question_number: d.num,
-                    section: ExamSection::PartIv,
-                    message: msg,
-                    severity: "warning".to_string(),
-                });
+                let has_rubric_or_sample = !d.rubric_criteria.is_empty() || !explanation.is_empty();
+                if has_rubric_or_sample {
+                    detected_answers += 1;
+                } else {
+                    let msg = format!("Câu {} Phần IV (Tự luận) — hãy bổ sung biểu điểm Rubric trước khi xuất bản.", qnum);
+                    warnings.push(msg.clone());
+                    structured_warnings.push(ParsedQuestionWarning {
+                        question_number: qnum,
+                        section: ExamSection::PartIv,
+                        message: msg,
+                        severity: "warning".to_string(),
+                    });
+                }
                 let mut q = Question::mcq_simple(
                     Uuid::new_v4().to_string(),
                     content,
@@ -1802,10 +2636,19 @@ fn build_questions_from_elements(
                 q.question_type = QuestionType::Essay;
                 q.points_centi = Some(explicit_pts.unwrap_or(200));
                 q.sample_answer = if explanation.is_empty() { None } else { Some(explanation) };
+                q.rubric_criteria = d.rubric_criteria;
                 q.allow_essay_images = true;
                 q.rounding_step_centi = Some(25);
                 q.hint = hint;
                 q.cognitive_level = cognitive_level;
+                q.passage_id = passage_id;
+                q.media_urls = media_urls;
+                question_confidences.push(evaluate_question_confidence(
+                    &q,
+                    qnum,
+                    has_rubric_or_sample,
+                    source_line,
+                ));
                 questions.push(q);
             }
         }
@@ -1816,22 +2659,27 @@ fn build_questions_from_elements(
     } else {
         ((detected_answers as f64 / questions.len() as f64) * 100.0).round() / 100.0
     };
-    let missing_fields = compute_missing_fields(&metadata, &questions);
 
-    ImportPreviewResult {
+    let mut result = ImportPreviewResult {
         metadata,
+        passages: final_passages,
         questions,
+        question_confidences,
+        green_count: 0,
+        yellow_count: 0,
         confidence,
         warnings,
         structured_warnings,
         detected_answer_key_count: key_bundle.total_count.max(detected_answers),
         extracted_media_count: 0,
-        missing_fields,
+        missing_fields: Vec::new(),
         source: "rule_v2".to_string(),
         media_assets: Vec::new(),
         media_to_persist: Vec::new(),
         media_raw_bytes: Vec::new(),
-    }
+    };
+    finalize_preview_metrics(&mut result);
+    result
 }
 
 fn table_looks_like_answer_key(rows: &[Vec<String>]) -> bool {
@@ -1935,21 +2783,26 @@ pub async fn parse_with_ai_chunked(
         return Err("AI Fallback Parser không trích xuất được câu hỏi nào từ văn bản.".to_string());
     }
 
-    let missing_fields = compute_missing_fields(&ParsedExamMetadata::default(), &questions);
-    Ok(ImportPreviewResult {
+    let mut res = ImportPreviewResult {
         metadata: ParsedExamMetadata::default(),
+        passages: Vec::new(),
         detected_answer_key_count: questions.len(),
+        question_confidences: Vec::new(),
+        green_count: 0,
+        yellow_count: 0,
         confidence: 0.88,
         warnings,
         structured_warnings: Vec::new(),
         extracted_media_count: 0,
-        missing_fields,
+        missing_fields: Vec::new(),
         source: "ai_chunked_v2".to_string(),
         media_assets: Vec::new(),
         media_to_persist: Vec::new(),
         media_raw_bytes: Vec::new(),
         questions,
-    })
+    };
+    finalize_preview_metrics(&mut res);
+    Ok(res)
 }
 
 /// Parses an official `.xlsx` workbook (sheets `CauHinhDe` and `DanhSachCauHoi`, or first sheet fallback).
@@ -2238,22 +3091,26 @@ pub fn parse_xlsx_smart(bytes: &[u8]) -> AppResult<ImportPreviewResult> {
     } else {
         ((detected_answers as f64 / questions.len() as f64) * 100.0).round() / 100.0
     };
-    let missing_fields = compute_missing_fields(&metadata, &questions);
-
-    Ok(ImportPreviewResult {
+    let mut res = ImportPreviewResult {
         metadata,
+        passages: Vec::new(),
         questions,
+        question_confidences: Vec::new(),
+        green_count: 0,
+        yellow_count: 0,
         confidence,
         warnings,
         structured_warnings,
         detected_answer_key_count: detected_answers,
         extracted_media_count: 0,
-        missing_fields,
+        missing_fields: Vec::new(),
         source: "xlsx_calamine_v2".to_string(),
         media_assets: Vec::new(),
         media_to_persist: Vec::new(),
         media_raw_bytes: Vec::new(),
-    })
+    };
+    finalize_preview_metrics(&mut res);
+    Ok(res)
 }
 
 fn cell_to_string(cell: &Data) -> String {
@@ -2288,6 +3145,28 @@ pub fn parse_json_exam_smart(raw: &str) -> AppResult<ImportPreviewResult> {
     }
     if let Some(d) = meta_src.get("description").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
         metadata.description = Some(d.trim().to_string());
+    }
+    if let Some(o) = meta_src.get("organization").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+        metadata.organization = Some(o.trim().to_string());
+    }
+    if let Some(sy) = meta_src.get("school_year").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+        metadata.school_year = Some(sy.trim().to_string());
+    }
+    if let Some(es) = meta_src.get("exam_session").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+        metadata.exam_session = Some(es.trim().to_string());
+    }
+    if let Some(oc) = meta_src.get("original_code").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+        metadata.original_code = Some(oc.trim().to_string());
+    }
+    if let Some(ts) = meta_src.get("total_score").and_then(|v| v.as_f64()) {
+        metadata.total_score = Some(ts);
+    }
+    if let Some(ss) = meta_src.get("section_scores").and_then(|v| v.as_object()) {
+        for (k, v) in ss {
+            if let Some(f) = v.as_f64() {
+                metadata.section_scores.insert(k.clone(), f);
+            }
+        }
     }
     if let Some(s) = meta_src.get("subject").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
         metadata.subject = Some(s.trim().to_string());
@@ -2380,22 +3259,31 @@ pub fn parse_json_exam_smart(raw: &str) -> AppResult<ImportPreviewResult> {
         }
     }
 
-    let missing_fields = compute_missing_fields(&metadata, &questions);
+    let passages: Vec<ReadingPassage> = val
+        .get("passages")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
     let q_len = questions.len();
-    Ok(ImportPreviewResult {
+    let mut res = ImportPreviewResult {
         metadata,
+        passages,
         questions,
+        question_confidences: Vec::new(),
+        green_count: 0,
+        yellow_count: 0,
         confidence: if q_len > 0 { 1.0 } else { 0.0 },
         warnings,
         structured_warnings,
         detected_answer_key_count: q_len,
         extracted_media_count: 0,
-        missing_fields,
+        missing_fields: Vec::new(),
         source: "json_v2".to_string(),
         media_assets: Vec::new(),
         media_to_persist: Vec::new(),
         media_raw_bytes: Vec::new(),
-    })
+    };
+    finalize_preview_metrics(&mut res);
+    Ok(res)
 }
 
 /// Parses an image of an exam page using Gemini Vision (`generate_vision_json`).
@@ -2449,22 +3337,27 @@ pub async fn parse_image_with_vision(
         }
     }
     let metadata = ParsedExamMetadata::default();
-    let missing_fields = compute_missing_fields(&metadata, &questions);
     let q_len = questions.len();
-    Ok(ImportPreviewResult {
+    let mut res = ImportPreviewResult {
         metadata,
+        passages: Vec::new(),
         questions,
+        question_confidences: Vec::new(),
+        green_count: 0,
+        yellow_count: 0,
         confidence: if q_len > 0 { 0.85 } else { 0.0 },
         warnings,
         structured_warnings,
         detected_answer_key_count: q_len,
         extracted_media_count: 0,
-        missing_fields,
+        missing_fields: Vec::new(),
         source: "vision_ocr_v2".to_string(),
         media_assets: Vec::new(),
         media_to_persist: Vec::new(),
         media_raw_bytes: Vec::new(),
-    })
+    };
+    finalize_preview_metrics(&mut res);
+    Ok(res)
 }
 
 /// Checks if a ZIP archive is an OOXML `.docx`, `.xlsx`, or a generic `.zip` bundle (exam + images).
@@ -2595,7 +3488,7 @@ pub fn parse_zip_bundle_smart(bytes: &[u8], owner_id: Option<String>) -> AppResu
     Ok(preview)
 }
 
-fn chunk_text_preserving_lines(raw: &str, max_chars: usize) -> Vec<String> {
+pub(crate) fn chunk_text_preserving_lines(raw: &str, max_chars: usize) -> Vec<String> {
     let mut chunks = Vec::new();
     let mut cur = String::new();
     for line in raw.lines() {
@@ -2611,7 +3504,7 @@ fn chunk_text_preserving_lines(raw: &str, max_chars: usize) -> Vec<String> {
     chunks
 }
 
-fn parse_v2_question_json(v: &serde_json::Value) -> Option<Question> {
+pub(crate) fn parse_v2_question_json(v: &serde_json::Value) -> Option<Question> {
     let content = v.get("content")?.as_str()?.trim().to_string();
     if content.is_empty() {
         return None;
@@ -2859,5 +3752,153 @@ Câu 1 (Điểm: 0 | Chủ đề: Động học): Quãng đường đi được 
         let ole = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1, 0x00];
         assert!(is_legacy_doc(&ole, "old_exam.doc"));
         assert!(!is_legacy_doc(b"PK\x03\x04...", "new.docx"));
+    }
+
+    #[test]
+    fn tracks_italic_runs_in_docx_document_xml() {
+        let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+            <w:p>
+                <w:r><w:rPr><w:i/></w:rPr><w:t>Ghi chú nghiêng</w:t></w:r>
+                <w:r><w:rPr><w:i w:val="0"/></w:rPr><w:t>Bình thường</w:t></w:r>
+                <w:r><w:rPr><w:b/><w:i></w:i></w:rPr><w:t>Đậm nghiêng</w:t></w:r>
+            </w:p>
+        </w:body></w:document>"#;
+        let elems = parse_document_elements(xml);
+        assert_eq!(elems.len(), 1);
+        match &elems[0] {
+            DocElement::Paragraph(p) => {
+                assert_eq!(p.spans.len(), 3);
+                assert!(p.spans[0].style.is_italic);
+                assert!(!p.spans[1].style.is_italic);
+                assert!(p.spans[2].style.is_bold && p.spans[2].style.is_italic);
+            }
+            _ => panic!("expected paragraph"),
+        }
+    }
+
+    #[test]
+    fn parses_natural_vn_metadata_reading_passages_and_green_yellow_confidence() {
+        let raw = r#"
+SỞ GIÁO DỤC VÀ ĐÀO TẠO HÀ NỘI
+KỲ THI THỬ TỐT NGHIỆP THPT NĂM HỌC 2025 - 2026
+Môn: Toán học | Lớp 12 | Thời gian làm bài: 90 phút
+Mã đề: 101
+
+PHẦN I. Câu trắc nghiệm nhiều lựa chọn (3,0 điểm)
+Đọc đoạn văn sau và trả lời từ câu 1 đến câu 2:
+Cho hàm số bậc ba $y = x^3 - 3x + 2$ trên $\mathbb{R}$.
+Câu 1: [NB] Đạo hàm của hàm số trên là?
+A. $3x^2 - 3$
+B. $3x^2 + 3$
+C. $x^2 - 3$
+D. $3x - 3$
+Câu 2: [TH] Điểm cực đại của hàm số là?
+A. $x = 1$
+*B. $x = -1$
+C. $x = 0$
+D. $x = 2$
+Câu 3: [VD] Câu chưa đánh dấu đáp án đúng là gì?
+A. 1
+B. 2
+C. 3
+D. 4
+
+PHẦN II. Câu trắc nghiệm đúng sai (4,0 điểm)
+Câu 4: [VD] Xét hàm số $y = x^2 - 4x + 3$:
+a) Đỉnh là $I(2; -1)$. (Đúng)
+b) Phương trình $y = 0$ vô nghiệm. (Sai)
+c) Cắt trục tung tại $(0; 3)$. (Đ)
+d) Đồng biến trên $(-\infty; 2)$. (S)
+
+PHẦN III. Câu trắc nghiệm trả lời ngắn (3,0 điểm)
+Câu 5: [VDC] Tích phân từ 0 đến 3 của $x^2 dx$ bằng?
+
+PHẦN IV. Tự luận
+Câu 6: (2,0 điểm) Chứng minh bất đẳng thức AM-GM cho $a, b > 0$.
+Lời giải:
+- 1,0 điểm: Biến đổi $(\sqrt{a} - \sqrt{b})^2 \ge 0$.
+- 1,0 điểm: Kết luận dấu bằng khi $a = b$.
+
+BẢNG ĐÁP ÁN
+PHẦN I
+1.A 2.B
+PHẦN III
+5: 9
+
+HƯỚNG DẪN GIẢI
+Câu 1: Ta có $y' = 3x^2 - 3$.
+"#;
+        let res = parse_plain_text_smart(raw);
+        assert_eq!(res.metadata.organization.as_deref(), Some("SỞ GIÁO DỤC VÀ ĐÀO TẠO HÀ NỘI"));
+        assert_eq!(
+            res.metadata.exam_session.as_deref(),
+            Some("KỲ THI THỬ TỐT NGHIỆP THPT NĂM HỌC 2025 - 2026")
+        );
+        assert_eq!(res.metadata.school_year.as_deref(), Some("2025-2026"));
+        assert_eq!(res.metadata.subject.as_deref(), Some("Toán học"));
+        assert_eq!(res.metadata.grade_level.as_deref(), Some("12"));
+        assert_eq!(res.metadata.education_level.as_deref(), Some("THPT"));
+        assert_eq!(res.metadata.original_code.as_deref(), Some("101"));
+        assert_eq!(res.metadata.duration_minutes, Some(90));
+        assert_eq!(res.metadata.section_scores.get("PART_I").copied(), Some(3.0));
+        assert_eq!(res.metadata.section_scores.get("PART_II").copied(), Some(4.0));
+        assert_eq!(res.metadata.section_scores.get("PART_III").copied(), Some(3.0));
+        assert_eq!(res.metadata.total_score, Some(10.0));
+
+        // Reading passage linked to Q1 & Q2
+        assert_eq!(res.passages.len(), 1);
+        assert_eq!(res.passages[0].question_indices, vec![0, 1]);
+        assert_eq!(res.questions[0].passage_id.as_deref(), Some("p1"));
+        assert_eq!(res.questions[1].passage_id.as_deref(), Some("p1"));
+        assert_eq!(res.questions[2].passage_id, None);
+
+        // Trailing explanation matched to Q1
+        assert!(res.questions[0].explanation.contains("3x^2 - 3"));
+
+        // Essay rubric bullets parsed cleanly (inline `Lời giải:` did not get hijacked!)
+        assert_eq!(res.questions[5].question_type, QuestionType::Essay);
+        assert_eq!(res.questions[5].points_centi, Some(200));
+        assert_eq!(res.questions[5].rubric_criteria.len(), 2);
+
+        // Per-question confidence indicators: 5 green (Q1, Q2, Q4, Q5, Q6) + 1 yellow (Q3 missing key)
+        assert_eq!(res.question_confidences.len(), 6);
+        assert_eq!(res.green_count, 5);
+        assert_eq!(res.yellow_count, 1);
+        assert_eq!(res.question_confidences[0].confidence, "green");
+        assert_eq!(res.question_confidences[2].confidence, "yellow");
+        assert!(!res.question_confidences[2].review_reasons.is_empty());
+        assert!(res.question_confidences[2].source_line > 0);
+        assert!(!res.question_confidences[2].source_snippet.is_empty());
+
+        let summary = res.metadata.structure_summary.as_ref().expect("structure_summary");
+        assert_eq!(summary.total_questions, 6);
+        assert_eq!(summary.part_counts.part_i, 3);
+        assert_eq!(summary.part_counts.part_ii, 1);
+        assert_eq!(summary.part_counts.part_iii, 1);
+        assert_eq!(summary.part_counts.part_iv, 1);
+        assert_eq!(summary.bloom_distribution.remember, 1);
+        assert_eq!(summary.bloom_distribution.understand, 2); // Q2 [TH] + Q6 default medium
+        assert_eq!(summary.bloom_distribution.apply, 2);
+        assert_eq!(summary.bloom_distribution.high_apply, 1);
+        assert_eq!(
+            summary.bloom_distribution.remember
+                + summary.bloom_distribution.understand
+                + summary.bloom_distribution.apply
+                + summary.bloom_distribution.high_apply,
+            summary.total_questions
+        );
+
+        // Verify explicit Thang điểm header + range-less passage + OCR noise yellow confidence
+        let ocr_noisy = "TRƯỜNG THPT CHU VĂN AN\nThang điểm: 10,0\nPHẦN I\nĐọc đoạn văn sau:\nNước tinh khiết sôi ở 100°C tại áp suất 1 atm.\nCâu 1: Nhiệt độ \u{FFFD} sôi của nước tinh khiết là?\n*A. 100°C\nB. 90°C\nC. 80°C\nD. 50°C\n";
+        let noisy_res = parse_plain_text_smart(ocr_noisy);
+        assert_eq!(noisy_res.metadata.total_score, Some(10.0));
+        assert_eq!(noisy_res.passages.len(), 1);
+        assert_eq!(noisy_res.passages[0].question_indices, vec![0]);
+        assert_eq!(noisy_res.questions[0].passage_id.as_deref(), Some("p1"));
+        assert_eq!(noisy_res.question_confidences[0].confidence, "yellow");
+        assert!(noisy_res.question_confidences[0]
+            .review_reasons
+            .iter()
+            .any(|r| r.contains("OCR")));
     }
 }

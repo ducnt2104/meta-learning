@@ -111,7 +111,7 @@ export function MotivationLoopCard({ compact = false }: MotivationLoopCardProps)
               </div>
               <div
                 className="rounded-lg bg-surface px-1.5 py-1.5"
-                title="Số câu sai đến lịch ôn tập ngắt quãng FSRS hôm nay"
+                title="Số câu sai đến lịch ôn tập ngắt quãng hôm nay"
               >
                 <p className="font-mono text-sm font-bold tabular-nums text-amber-600 dark:text-amber-400">
                   {metrics.mistakesDueCount}

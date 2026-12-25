@@ -62,6 +62,69 @@ impl ProctorHub {
             .insert(participant.attempt_id.clone(), participant);
     }
 
+    /// Updates participant violation state and broadcasts a `violation` `ProctorEvent`
+    /// when a cheat event arrives over REST (`POST /api/attempts/{id}/cheat-log`),
+    /// ensuring live teacher monitors receive offline-flushed or WS-dropped violations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_rest_violation(
+        &self,
+        exam_id: &str,
+        attempt_id: &str,
+        student_id: Option<String>,
+        student_name: String,
+        class_name: String,
+        violation_count: u32,
+        event_type: &str,
+        detail: &str,
+        timestamp_ms: i64,
+    ) {
+        let Some(room) = self.rooms.get(exam_id) else {
+            return;
+        };
+        let mut participant = room
+            .participants
+            .get(attempt_id)
+            .map(|p| p.value().clone())
+            .unwrap_or_else(|| LiveParticipant {
+                attempt_id: attempt_id.to_string(),
+                exam_id: exam_id.to_string(),
+                student_id: student_id.clone(),
+                student_name: student_name.clone(),
+                class_name,
+                status: "away".to_string(),
+                answered_count: 0,
+                total_questions: 0,
+                violation_count,
+                last_event: Some(event_type.to_string()),
+                joined_at_ms: timestamp_ms,
+                last_seen_ms: timestamp_ms,
+            });
+        participant.violation_count = participant.violation_count.max(violation_count);
+        participant.last_event = Some(event_type.to_string());
+        participant.last_seen_ms = timestamp_ms;
+        if matches!(event_type, "visibility_hidden" | "window_blur" | "fullscreen_exit") {
+            participant.status = "away".to_string();
+        }
+        room.participants
+            .insert(attempt_id.to_string(), participant.clone());
+
+        let detail_summary = if detail.trim().is_empty() {
+            event_type.to_string()
+        } else {
+            format!("{event_type}: {}", detail.trim())
+        };
+        let _ = room.tx.send(ProctorEvent {
+            event_type: "violation".to_string(),
+            exam_id: exam_id.to_string(),
+            attempt_id: Some(attempt_id.to_string()),
+            student_name: Some(participant.student_name.clone()),
+            detail: Some(detail_summary),
+            participant: Some(participant),
+            participants: None,
+            timestamp_ms,
+        });
+    }
+
     pub fn remove_participant(&self, exam_id: &str, attempt_id: &str) {
         if let Some(room) = self.rooms.get(exam_id) {
             room.participants.remove(attempt_id);
@@ -113,6 +176,39 @@ pub struct AppState {
     pub singleflight_lab: Arc<Singleflight<(String, String)>>,
     pub worker: BgWorkerHandle,
     pub started_at: Instant,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn proctor_hub_broadcasts_rest_violation_to_live_teacher_monitor() {
+        let hub = ProctorHub::new();
+        let mut rx = hub.subscribe("exam-proctor-1");
+
+        hub.record_rest_violation(
+            "exam-proctor-1",
+            "att-1",
+            Some("stu-1".into()),
+            "Nguyễn Văn A".into(),
+            "12A1".into(),
+            3,
+            "visibility_hidden",
+            "Chuyển sang tab khác",
+            1_700_000_000_000,
+        );
+
+        let ev = rx.recv().await.expect("live teacher must receive REST violation");
+        assert_eq!(ev.event_type, "violation");
+        assert_eq!(ev.exam_id, "exam-proctor-1");
+        assert_eq!(ev.attempt_id.as_deref(), Some("att-1"));
+        assert_eq!(ev.student_name.as_deref(), Some("Nguyễn Văn A"));
+        assert!(ev.detail.as_deref().unwrap_or("").contains("visibility_hidden"));
+        let p = ev.participant.expect("participant snapshot attached");
+        assert_eq!(p.violation_count, 3);
+        assert_eq!(p.status, "away");
+    }
 }
 
 impl AppState {

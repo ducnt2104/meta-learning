@@ -2,22 +2,28 @@ import type {
   DailyCheckinPayload,
   EarnCoinsPayload,
   EquipLoadoutPayload,
+  ExamSessionSnapshot,
   LocalOutboxRecord,
   OutboxMutationKind,
+  PendingCheatLogEvent,
   PurchaseItemPayload,
   SyncEngineStatus,
   SyncOutboxMutation,
   SyncOutboxResponse,
   UserWallet,
 } from '@/types';
-import { ApiError, getAuthToken, syncEconomyOutbox } from './api';
+import { api, ApiError, getAuthToken, syncEconomyOutbox } from './api';
 import {
   clearSyncOutbox,
+  getAllExamSessionSnapshots,
   getSyncOutboxMutations,
+  loadExamSessionSnapshot,
   putSyncOutboxMutation,
   removeSyncOutboxMutations,
+  saveExamSessionSnapshot,
   saveLocalWalletState,
 } from './indexedDb';
+import { flushSubmissionQueue } from './offlineQueue';
 import { generateUuidV7 } from './uuidv7';
 
 /** Exponential backoff schedule: 1s -> 2s -> 4s -> 8s -> 30s (+ up to 25% jitter). */
@@ -507,6 +513,149 @@ export function flushOutbox(options?: { force?: boolean }): Promise<SyncOutboxRe
   return runner;
 }
 
+let examFlushRetryTimer: ReturnType<typeof setTimeout> | null = null;
+let examFlushAttempt = 0;
+
+function buildAutosaveAnswersPayload(snapshot: ExamSessionSnapshot) {
+  return snapshot.questions.map((q) => {
+    const qt = q.question_type || 'MCQ_SINGLE';
+    if (qt === 'MCQ_SINGLE') {
+      return { question_id: q.id, selected_index: snapshot.answers.mcq[q.id] ?? null };
+    }
+    if (qt === 'TRUE_FALSE_GROUP') {
+      return {
+        question_id: q.id,
+        selected_index: null,
+        tf_answers: snapshot.answers.tf[q.id] || {},
+      };
+    }
+    if (qt === 'SHORT_ANSWER') {
+      return {
+        question_id: q.id,
+        selected_index: null,
+        short_answer: snapshot.answers.short[q.id] || '',
+      };
+    }
+    return {
+      question_id: q.id,
+      selected_index: null,
+      essay_text: snapshot.answers.essayText[q.id] || '',
+      essay_media_ids: (snapshot.answers.essayMedia[q.id] || []).map((m) => m.id),
+    };
+  });
+}
+
+export interface ExamOutboxFlushResult {
+  syncedSessions: number;
+  syncedCheatLogs: number;
+  syncedSubmissions: number;
+  failed: number;
+}
+
+/**
+ * Flushes pending offline exam session autosaves, buffered proctor cheat logs,
+ * and queued offline exam submissions using exponential backoff on transient failures.
+ */
+export async function flushExamSessionOutbox(
+  targetShareCode?: string
+): Promise<ExamOutboxFlushResult> {
+  if (!readNavigatorOnline() || !getAuthToken()) {
+    return { syncedSessions: 0, syncedCheatLogs: 0, syncedSubmissions: 0, failed: 0 };
+  }
+
+  let syncedSessions = 0;
+  let syncedCheatLogs = 0;
+  let failed = 0;
+
+  const snapshots = targetShareCode
+    ? [await loadExamSessionSnapshot(targetShareCode)].filter(
+        (x): x is ExamSessionSnapshot => Boolean(x)
+      )
+    : await getAllExamSessionSnapshots();
+
+  for (const snap of snapshots) {
+    if (!snap.attempt_id) continue;
+    let dirty = snap.dirty_sync;
+    const remainingCheatLogs: PendingCheatLogEvent[] = [];
+
+    if (dirty) {
+      try {
+        await api.post(`/api/attempts/${snap.attempt_id}/autosave`, {
+          answers: buildAutosaveAnswersPayload(snap),
+          question_timings: Object.entries(snap.timings_ms || {}).map(([question_id, time_ms]) => ({
+            question_id,
+            time_ms,
+          })),
+          tab_switch_count: snap.tab_switch_count || 0,
+        });
+        dirty = false;
+        syncedSessions += 1;
+      } catch (err) {
+        if (err instanceof ApiError && err.status >= 400 && err.status < 500 && err.status !== 429) {
+          dirty = false;
+        } else {
+          failed += 1;
+        }
+      }
+    }
+
+    for (const logEvt of snap.pending_cheat_logs || []) {
+      try {
+        await api.post(`/api/attempts/${snap.attempt_id}/cheat-log`, {
+          event_type: logEvt.event_type,
+          detail: logEvt.detail,
+        });
+        syncedCheatLogs += 1;
+      } catch (err) {
+        if (err instanceof ApiError && err.status >= 400 && err.status < 500 && err.status !== 429) {
+          // Terminal 4xx (attempt already submitted/expired) — drop cleanly
+        } else {
+          remainingCheatLogs.push({
+            ...logEvt,
+            retry_count: (logEvt.retry_count || 0) + 1,
+          });
+          failed += 1;
+        }
+      }
+    }
+
+    if (dirty !== snap.dirty_sync || remainingCheatLogs.length !== (snap.pending_cheat_logs || []).length) {
+      await saveExamSessionSnapshot({
+        ...snap,
+        dirty_sync: dirty,
+        pending_cheat_logs: remainingCheatLogs,
+        updated_at_ms: Date.now(),
+      });
+    }
+  }
+
+  const subRes = await flushSubmissionQueue();
+  failed += subRes.failed;
+
+  if (failed > 0 && readNavigatorOnline()) {
+    const delay = computeBackoffDelayMs(examFlushAttempt);
+    examFlushAttempt = Math.min(examFlushAttempt + 1, MAX_RETRY_ATTEMPTS);
+    if (examFlushRetryTimer !== null) clearTimeout(examFlushRetryTimer);
+    examFlushRetryTimer = setTimeout(() => {
+      examFlushRetryTimer = null;
+      void flushExamSessionOutbox(targetShareCode);
+    }, delay);
+  } else {
+    examFlushAttempt = 0;
+    if (examFlushRetryTimer !== null) {
+      clearTimeout(examFlushRetryTimer);
+      examFlushRetryTimer = null;
+    }
+  }
+
+  return {
+    syncedSessions,
+    syncedCheatLogs,
+    syncedSubmissions: subRes.synced,
+    failed,
+  };
+}
+
 /**
  * Attaches global online/offline/visibility auto-flush listeners once cleanly.
  * Returns an unsubscribe function to detach listeners.
@@ -519,6 +668,7 @@ export function initOutboxAutoSync(): () => void {
     clearRetryTimer();
     emitSnapshot({ isOnline: true });
     void flushOutbox({ force: true });
+    void flushExamSessionOutbox();
   };
 
   const handleOffline = () => {
@@ -529,6 +679,7 @@ export function initOutboxAutoSync(): () => void {
   const handleVisibility = () => {
     if (typeof document !== 'undefined' && document.visibilityState === 'visible' && readNavigatorOnline()) {
       void flushOutbox();
+      void flushExamSessionOutbox();
     }
   };
 
@@ -551,6 +702,10 @@ export function initOutboxAutoSync(): () => void {
       document.removeEventListener('visibilitychange', handleVisibility);
     }
     clearRetryTimer();
+    if (examFlushRetryTimer !== null) {
+      clearTimeout(examFlushRetryTimer);
+      examFlushRetryTimer = null;
+    }
     autoSyncUnsubscribe = null;
   };
 
@@ -560,6 +715,11 @@ export function initOutboxAutoSync(): () => void {
 /** Resets in-memory state and clears outbox storage (for unit tests). */
 export async function resetOutboxForTests(): Promise<void> {
   clearRetryTimer();
+  if (examFlushRetryTimer !== null) {
+    clearTimeout(examFlushRetryTimer);
+    examFlushRetryTimer = null;
+  }
+  examFlushAttempt = 0;
   isFlushing = false;
   activeFlushPromise = null;
   statusListeners.clear();

@@ -1,4 +1,4 @@
-use crate::auth::{extract_guest_header, AuthUser, OptionalAuthUser};
+use crate::auth::AuthUser;
 use crate::error::{AppError, AppResult};
 use crate::gemini::{
     strip_json_fences, wrap_untrusted_input, ModelTier, SYS_PROMPT_DIAGNOSTIC_SLIM,
@@ -15,7 +15,7 @@ use crate::routes::learning::{check_path_access, extract_markdown_bullets, sanit
 use crate::routes::library::find_matching_library_candidates;
 use crate::state::AppState;
 use crate::worker::BgJob;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use axum::http::header;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
@@ -149,8 +149,6 @@ pub async fn warmup_learning(
 #[derive(Deserialize)]
 pub struct StreamDiagnosticRequest {
     #[serde(default)]
-    pub guest_session_id: Option<String>,
-    #[serde(default)]
     pub topic: String,
     #[serde(default)]
     pub subject: String,
@@ -175,22 +173,10 @@ fn default_goal_v25() -> String {
 
 pub async fn onboarding_diagnostic_stream(
     State(state): State<AppState>,
-    opt_auth: OptionalAuthUser,
-    headers: axum::http::HeaderMap,
+    auth: AuthUser,
     Json(req): Json<StreamDiagnosticRequest>,
 ) -> AppResult<impl IntoResponse> {
-    let guest_session_id = req
-        .guest_session_id
-        .clone()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| extract_guest_header(&headers));
-    let user_id = opt_auth.0.as_ref().map(|u| u.id.clone());
-    if user_id.is_none() && guest_session_id.is_none() {
-        return Err(AppError::bad_request(
-            "Vui lòng đăng nhập hoặc gửi guest_session_id để bắt đầu chẩn đoán.",
-        ));
-    }
+    let user_id = Some(auth.user.id.clone());
 
     let topic = if !req.topic.trim().is_empty() {
         req.topic.trim().to_string()
@@ -369,7 +355,7 @@ pub async fn onboarding_diagnostic_stream(
         let path_doc = LearningPath {
             id: path_id.clone(),
             user_id: user_id.clone(),
-            guest_session_id: guest_session_id.clone(),
+            guest_session_id: None,
             topic: topic.clone(),
             subject: req.subject.trim().to_string(),
             grade: req.grade.trim().to_string(),
@@ -490,20 +476,12 @@ fn build_topic_aware_fallback_questions(topic: &str, subject: &str) -> Vec<Diagn
         .collect()
 }
 
-#[derive(Deserialize, Default)]
-pub struct SpeedFocusGuestQuery {
-    pub guest_session_id: Option<String>,
-}
-
 /// Deferred Explanation endpoint: fills explanations & misconception tags lazily after Q1 starts.
 /// Security fix: strictly enforces `check_path_access` so unauthenticated callers cannot drain Gemini quota!
 pub async fn explain_diagnostic_batch(
     State(state): State<AppState>,
-    opt_auth: OptionalAuthUser,
-    headers: axum::http::HeaderMap,
-    Query(q): Query<SpeedFocusGuestQuery>,
+    auth: AuthUser,
     Path(path_id): Path<String>,
-    body: Option<Json<SpeedFocusGuestQuery>>,
 ) -> AppResult<Json<serde_json::Value>> {
     let db = state.db.get().await?;
     let col = db.collection::<LearningPath>("learning_paths");
@@ -512,13 +490,7 @@ pub async fn explain_diagnostic_batch(
         .await?
         .ok_or_else(|| AppError::not_found("Không tìm thấy lộ trình chẩn đoán."))?;
 
-    let guest_id = body
-        .and_then(|b| b.0.guest_session_id)
-        .or(q.guest_session_id)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| extract_guest_header(&headers));
-    check_path_access(&path, opt_auth.0.as_ref(), guest_id.as_deref())?;
+    check_path_access(&path, &auth.user)?;
 
     let needs_explain = path.diagnostic_questions.iter().any(|q| q.explanation.trim().is_empty());
     if !needs_explain {
@@ -615,11 +587,8 @@ pub async fn explain_diagnostic_batch(
 /// Real background pre-warming / pre-generation for upcoming module (`mindmap_tree` + library/AI virtual lab).
 pub async fn prefetch_module(
     State(state): State<AppState>,
-    opt_auth: OptionalAuthUser,
-    headers: axum::http::HeaderMap,
-    Query(q): Query<SpeedFocusGuestQuery>,
+    auth: AuthUser,
     Path((path_id, idx)): Path<(String, usize)>,
-    body: Option<Json<SpeedFocusGuestQuery>>,
 ) -> AppResult<Json<serde_json::Value>> {
     let db = state.db.get().await?;
     let path = db
@@ -628,13 +597,7 @@ pub async fn prefetch_module(
         .await?
         .ok_or_else(|| AppError::not_found("Không tìm thấy lộ trình học."))?;
 
-    let guest_id = body
-        .and_then(|b| b.0.guest_session_id)
-        .or(q.guest_session_id)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| extract_guest_header(&headers));
-    check_path_access(&path, opt_auth.0.as_ref(), guest_id.as_deref())?;
+    check_path_access(&path, &auth.user)?;
 
     let Some(m) = path.modules.get(idx).cloned() else {
         return Ok(Json(json!({ "prefetched": false })));
@@ -841,8 +804,6 @@ pub async fn prefetch_module(
 #[derive(Deserialize)]
 pub struct SaveFocusSessionRequest {
     #[serde(default)]
-    pub guest_session_id: Option<String>,
-    #[serde(default)]
     pub topic: String,
     #[serde(default = "default_preset")]
     pub preset: String,
@@ -875,19 +836,10 @@ fn default_preset() -> String {
 
 pub async fn save_focus_session(
     State(state): State<AppState>,
-    opt_auth: OptionalAuthUser,
-    headers: axum::http::HeaderMap,
+    auth: AuthUser,
     Json(req): Json<SaveFocusSessionRequest>,
 ) -> AppResult<Json<FocusSession>> {
-    let guest_id = req
-        .guest_session_id
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| extract_guest_header(&headers));
-    let user_id = opt_auth.0.as_ref().map(|u| u.id.clone());
-    if user_id.is_none() && guest_id.is_none() {
-        return Err(AppError::bad_request("Cần đăng nhập hoặc guest_session_id."));
-    }
+    let user_id = Some(auth.user.id.clone());
 
     let now = now_iso();
     let total = req.total_session_seconds.max(1);
@@ -897,7 +849,7 @@ pub async fn save_focus_session(
     let session = FocusSession {
         id: Uuid::new_v4().to_string(),
         user_id,
-        guest_session_id: guest_id,
+        guest_session_id: None,
         topic: req.topic.trim().chars().take(160).collect(),
         preset: req.preset.trim().to_string(),
         planned_seconds: req.planned_seconds,
@@ -968,22 +920,10 @@ pub fn compute_focus_streak_days(sessions: &[FocusSession], today_date_prefix: &
 
 pub async fn list_my_focus_sessions(
     State(state): State<AppState>,
-    opt_auth: OptionalAuthUser,
-    headers: axum::http::HeaderMap,
+    auth: AuthUser,
 ) -> AppResult<Json<serde_json::Value>> {
     let db = state.db.get().await?;
-    let filter = if let Some(u) = opt_auth.0.as_ref() {
-        doc! { "user_id": &u.id }
-    } else if let Some(gid) = extract_guest_header(&headers) {
-        doc! { "guest_session_id": gid }
-    } else {
-        return Ok(Json(json!({
-            "sessions": [],
-            "total_effective_seconds": 0,
-            "avg_purity_percent": 0,
-            "streak_days": 0,
-        })));
-    };
+    let filter = doc! { "user_id": &auth.user.id };
 
     let sessions = db
         .collection::<FocusSession>("focus_sessions")

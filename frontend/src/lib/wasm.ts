@@ -1,8 +1,18 @@
 import type {
   Difficulty,
+  DocxLocalExtractResult,
   ExamAnalytics,
+  ExamAstMetadata,
+  ExamAstParseResult,
+  ExamAstPassage,
+  ExamAstQuestion,
+  ExamMasterKeyRow,
   ExamScoringValidationResult,
   ExamSection,
+  ExamShuffleInput,
+  ExamShuffleQuestionInput,
+  ExamVariantCode,
+  ExamVariantsResult,
   FsrsBatchPrioritizeResult,
   FsrsCardInput,
   FsrsParams,
@@ -10,12 +20,17 @@ import type {
   FuzzySearchResult,
   JsonCompressResult,
   NormalizeKeywordsResult,
+  OcrLayoutAnalysis,
+  OcrPreprocOptions,
   Question,
   ScoreLibraryMatchResult,
   SearchIndexBuildResult,
   SearchIndexFilters,
   SearchIndexQueryResult,
   SectionScoringMode,
+  ShuffledAnswerKeyEntry,
+  ShuffledExamResult,
+  ShuffleExamOptions,
   SubmissionResult,
   TimingAnalysisResult,
   UserRole,
@@ -67,6 +82,28 @@ interface RawWasmModule {
   fsrs_batch_prioritize?: (cardsJson: string, nowMs: number, limit: number) => string;
   sim_compute?: (engineId: string, paramsJson: string) => string;
   sim_eval_f32?: (engineId: string, paramsJson: string) => Float32Array;
+  // v5.0 Phase 2 Local-First Engine exports
+  extract_docx_local?: (bytes: Uint8Array) => string;
+  preprocess_ocr_rgba?: (
+    rgba: Uint8Array,
+    width: number,
+    height: number,
+    optsJson: string
+  ) => Uint8Array;
+  detect_ocr_layout_rgba?: (rgba: Uint8Array, width: number, height: number) => string;
+  parse_exam_ast?: (input: string) => string;
+  shuffle_exam_deterministic?: (
+    examJson: string,
+    examId: string,
+    userId: string,
+    optsJson: string
+  ) => string;
+  generate_exam_variants?: (
+    examJson: string,
+    count: number,
+    startCode: number,
+    optsJson: string
+  ) => string;
 }
 
 const wasmModules = import.meta.glob<RawWasmModule>('../wasm-pkg/wasm_core.js');
@@ -118,7 +155,7 @@ function getWorker(): Worker | null {
 async function callWorker<T>(
   fn: string,
   args: unknown[],
-  options?: { binary?: boolean }
+  options?: { binary?: boolean | 'f32' | 'u8'; transfer?: Transferable[]; timeoutMs?: number }
 ): Promise<T | null> {
   const w = getWorker();
   if (!w) return null;
@@ -127,7 +164,7 @@ async function callWorker<T>(
     const timer = setTimeout(() => {
       pendingRpcs.delete(id);
       resolve(null);
-    }, 10000);
+    }, options?.timeoutMs ?? 10000);
     pendingRpcs.set(id, {
       resolve: (val) => {
         clearTimeout(timer);
@@ -138,7 +175,12 @@ async function callWorker<T>(
         resolve(null);
       },
     });
-    w.postMessage({ id, fn, args, binary: options?.binary });
+    const payload = { id, fn, args, binary: options?.binary };
+    if (options?.transfer && options.transfer.length > 0) {
+      w.postMessage(payload, options.transfer);
+    } else {
+      w.postMessage(payload);
+    }
   });
 }
 
@@ -1224,31 +1266,117 @@ export async function searchIndexQuery(
   }
   const t0 = performance.now();
   const docs = localSearchStores.get(namespace) || [];
+  const vnStopwords = new Set([
+    'la', 'cua', 'va', 'trong', 'cho', 'cac', 'nhung', 'mot', 'duoc', 've', 'voi',
+    'tu', 'theo', 'nay', 'khi', 'tai', 'den', 'nhu', 'the', 'sau', 'de', 'co', 'khong',
+  ]);
+  const diacriticSensitive = Boolean(filters.diacritic_sensitive);
+  const rawQueryLower = (query || '').toLowerCase().trim();
   const qFold = normalizeSubjectVi(query);
-  const tokens = qFold ? qFold.split(' ').filter(Boolean) : [];
+  const tokens = (diacriticSensitive ? rawQueryLower.split(/\s+/) : qFold.split(' ')).filter(
+    Boolean
+  );
   const sFold = normalizeSubjectVi(filters.subject || '');
   const gFold = foldViMain(filters.grade || '');
 
-  const results: SearchIndexQueryResult['results'] = [];
+  // Pre-filter eligible docs and compute document frequencies for BM25 (k1=1.2, b=0.75)
+  const eligible: Array<{
+    doc: Record<string, unknown>;
+    rawText: string;
+    titleRaw: string;
+    hayNorm: string;
+    titleNorm: string;
+    toks: string[];
+  }> = [];
   for (const d of docs) {
     if (sFold && !normalizeSubjectVi(String(d.subject ?? '')).includes(sFold)) continue;
     if (gFold && !foldViMain(String(d.grade ?? d.grade_level ?? '')).includes(gFold)) continue;
     if (filters.engine_type && String(d.engine_type ?? '') !== filters.engine_type) continue;
     if (typeof filters.mastered === 'boolean' && Boolean(d.mastered) !== filters.mastered) continue;
 
-    const hay = normalizeSubjectVi(
-      `${d.title ?? d.question_content ?? ''} ${d.description ?? d.content ?? ''} ${d.subject ?? ''} ${joinKeywords(d.keywords)} ${joinKeywords(d.tags)}`
-    );
-    if (!qFold) {
-      results.push({ id: String(d.id ?? ''), score: 1, matched_fields: [] });
+    const titleRaw = String(d.title ?? d.question_content ?? '');
+    const bodyRaw = String(d.description ?? d.content ?? '');
+    const rawText = `${titleRaw} ${bodyRaw} ${String(d.subject ?? '')} ${joinKeywords(d.keywords)} ${joinKeywords(d.tags)}`.trim();
+    const hayNorm = diacriticSensitive ? rawText.toLowerCase() : normalizeSubjectVi(rawText);
+    const titleNorm = diacriticSensitive ? titleRaw.toLowerCase() : normalizeSubjectVi(titleRaw);
+    const toks = hayNorm.split(/\s+/).filter(Boolean);
+    eligible.push({ doc: d, rawText, titleRaw, hayNorm, titleNorm, toks });
+  }
+
+  const N = eligible.length;
+  const avgdl = N > 0 ? eligible.reduce((s, e) => s + e.toks.length, 0) / N : 1;
+  const df = new Map<string, number>();
+  for (const tok of tokens) {
+    let count = 0;
+    for (const e of eligible) {
+      if (e.hayNorm.includes(tok)) count += 1;
+    }
+    df.set(tok, count);
+  }
+
+  const k1 = 1.2;
+  const b = 0.75;
+  const results: SearchIndexQueryResult['results'] = [];
+
+  for (const e of eligible) {
+    const id = String(e.doc.id ?? '');
+    if (!qFold && !rawQueryLower) {
+      results.push({ id, score: 1, matched_fields: [], snippet: e.rawText.slice(0, 120) });
       continue;
     }
-    let score = hay.includes(qFold) ? 80 : 0;
+
+    let bm25 = 0;
+    const matchedFields = new Set<string>();
+    const dl = Math.max(1, e.toks.length);
     for (const tok of tokens) {
-      if (hay.includes(tok)) score += 15;
+      const docFreq = df.get(tok) || 0;
+      if (docFreq === 0) continue;
+      let tf = 0;
+      for (const dt of e.toks) {
+        if (dt === tok || dt.includes(tok)) tf += 1;
+      }
+      if (tf === 0) continue;
+      const idf = Math.log(1 + (N - docFreq + 0.5) / (docFreq + 0.5));
+      const stopDamp = vnStopwords.has(normalizeSubjectVi(tok)) ? 0.35 : 1.0;
+      const denom = tf + k1 * (1 - b + (b * dl) / Math.max(1, avgdl));
+      bm25 += stopDamp * idf * ((tf * (k1 + 1)) / denom);
+      if (e.titleNorm.includes(tok)) matchedFields.add('title');
+      else matchedFields.add('content');
     }
-    if (score > 0) {
-      results.push({ id: String(d.id ?? ''), score, matched_fields: ['title'] });
+
+    // Exact phrase & exact Vietnamese accent boost
+    const phraseTarget = diacriticSensitive ? rawQueryLower : qFold;
+    if (phraseTarget && e.titleNorm.includes(phraseTarget)) {
+      bm25 += 4.5;
+      matchedFields.add('title');
+    } else if (phraseTarget && e.hayNorm.includes(phraseTarget)) {
+      bm25 += 2.0;
+      matchedFields.add('content');
+    }
+    if (rawQueryLower && e.rawText.toLowerCase().includes(rawQueryLower)) {
+      bm25 += 1.5;
+    }
+
+    if (bm25 > 0) {
+      // Build compact match snippet around first occurrence
+      const lowerRaw = e.rawText.toLowerCase();
+      const firstPos = rawQueryLower
+        ? lowerRaw.indexOf(rawQueryLower)
+        : tokens.reduce((pos, tok) => (pos >= 0 ? pos : lowerRaw.indexOf(tok)), -1);
+      const start = firstPos > 24 ? firstPos - 24 : 0;
+      const end = Math.min(e.rawText.length, start + 110);
+      const snippet =
+        (start > 0 ? '…' : '') + e.rawText.slice(start, end).trim() + (end < e.rawText.length ? '…' : '');
+      const offsets: Array<[number, number]> =
+        firstPos >= 0 && rawQueryLower ? [[firstPos, firstPos + rawQueryLower.length]] : [];
+
+      results.push({
+        id,
+        score: Number(bm25.toFixed(4)),
+        matched_fields: Array.from(matchedFields),
+        snippet,
+        match_offsets: offsets,
+      });
     }
   }
   results.sort((a, b) => b.score - a.score);
@@ -1601,4 +1729,602 @@ export async function searchCatalogItemsWorker(
     return fromWorker;
   }
   return localSearchCatalogItems(items, query, filters);
+}
+
+// ============================================================
+// v5.0 Phase 2 — Local-First Engine Wrappers (DOCX, OCR, AST, BLAKE3 Shuffle)
+// ============================================================
+
+function toOwnedUint8Array(input: Uint8Array | Uint8ClampedArray | ArrayBuffer): Uint8Array {
+  if (input instanceof ArrayBuffer) return new Uint8Array(input.slice(0));
+  return new Uint8Array(input.buffer.slice(input.byteOffset, input.byteOffset + input.byteLength));
+}
+
+/**
+ * Extracts structured paragraphs (bold/italic/underline/color/highlight), Markdown tables,
+ * embedded images, and OMML->LaTeX formulas from a `.docx` file locally in Web Worker.
+ */
+export async function extractDocxLocal(
+  bytes: Uint8Array | ArrayBuffer
+): Promise<DocxLocalExtractResult> {
+  const owned = toOwnedUint8Array(bytes);
+  const workerCopy = owned.slice();
+  const fromWorker = await callWorker<DocxLocalExtractResult>('extract_docx_local', [workerCopy], {
+    transfer: [workerCopy.buffer],
+    timeoutMs: 25000,
+  });
+  if (fromWorker && Array.isArray(fromWorker.elements)) return fromWorker;
+
+  await initWasm();
+  if (cachedWasm?.extract_docx_local) {
+    try {
+      return JSON.parse(cachedWasm.extract_docx_local(owned)) as DocxLocalExtractResult;
+    } catch {
+      // fall through
+    }
+  }
+  return {
+    kind: 'docx_extract_v1',
+    plain_text: '',
+    elements: [],
+    media: [],
+    omml_count: 0,
+    warnings: ['Trình giải nén tệp Word cục bộ chưa sẵn sàng — sẽ tự động dùng máy chủ xử lý.'],
+  };
+}
+
+function localPreprocessOcrRgba(
+  rgba: Uint8Array,
+  width: number,
+  height: number,
+  opts: OcrPreprocOptions
+): Uint8ClampedArray {
+  const out = new Uint8ClampedArray(rgba.length);
+  const pixels = Math.min(width * height, Math.floor(rgba.length / 4));
+  let sumLuma = 0;
+  const lumas = new Uint8Array(pixels);
+  for (let i = 0; i < pixels; i++) {
+    const o = i * 4;
+    const gray = Math.round(0.299 * rgba[o] + 0.587 * rgba[o + 1] + 0.114 * rgba[o + 2]);
+    lumas[i] = gray;
+    sumLuma += gray;
+  }
+  const mean = pixels > 0 ? sumLuma / pixels : 128;
+  const threshold = Math.max(60, Math.min(210, Math.round(mean * 0.88)));
+  const binarize = opts.adaptive_threshold !== false;
+  for (let i = 0; i < pixels; i++) {
+    const v = binarize ? (lumas[i] < threshold ? 0 : 255) : lumas[i];
+    const o = i * 4;
+    out[o] = v;
+    out[o + 1] = v;
+    out[o + 2] = v;
+    out[o + 3] = 255;
+  }
+  return out;
+}
+
+/**
+ * Runs OCR image enhancement (BT.601 grayscale, CLAHE/Sauvola adaptive threshold, median denoise,
+ * deskew rotation) on raw RGBA pixel data via Worker Transferable ArrayBuffer.
+ */
+export async function preprocessOcrRgba(
+  rgba: Uint8ClampedArray | Uint8Array,
+  width: number,
+  height: number,
+  opts: OcrPreprocOptions = {}
+): Promise<Uint8ClampedArray> {
+  const owned = toOwnedUint8Array(rgba);
+  const workerCopy = owned.slice();
+  const optsJson = JSON.stringify(opts);
+  const fromWorker = await callWorker<Uint8Array>(
+    'preprocess_ocr_rgba',
+    [workerCopy, width, height, optsJson],
+    {
+      binary: 'u8',
+      transfer: [workerCopy.buffer],
+      timeoutMs: 25000,
+    }
+  );
+  if (fromWorker instanceof Uint8Array && fromWorker.length === width * height * 4) {
+    return new Uint8ClampedArray(fromWorker.buffer, fromWorker.byteOffset, fromWorker.byteLength);
+  }
+  await initWasm();
+  if (cachedWasm?.preprocess_ocr_rgba) {
+    try {
+      const res = cachedWasm.preprocess_ocr_rgba(owned, width, height, optsJson);
+      return new Uint8ClampedArray(res.buffer, res.byteOffset, res.byteLength);
+    } catch {
+      // fall through
+    }
+  }
+  return localPreprocessOcrRgba(owned, width, height, opts);
+}
+
+/**
+ * Analyzes an RGBA exam scan for deskew angle, 2-column layout splits, contrast, and blur.
+ */
+export async function detectOcrLayoutRgba(
+  rgba: Uint8ClampedArray | Uint8Array,
+  width: number,
+  height: number
+): Promise<OcrLayoutAnalysis> {
+  const owned = toOwnedUint8Array(rgba);
+  const workerCopy = owned.slice();
+  const fromWorker = await callWorker<OcrLayoutAnalysis>(
+    'detect_ocr_layout_rgba',
+    [workerCopy, width, height],
+    {
+      transfer: [workerCopy.buffer],
+      timeoutMs: 15000,
+    }
+  );
+  if (fromWorker && Array.isArray(fromWorker.columns)) return fromWorker;
+
+  await initWasm();
+  if (cachedWasm?.detect_ocr_layout_rgba) {
+    try {
+      return JSON.parse(cachedWasm.detect_ocr_layout_rgba(owned, width, height)) as OcrLayoutAnalysis;
+    } catch {
+      // fall through
+    }
+  }
+
+  // Pure-TS contrast estimation fallback
+  const pixels = Math.min(width * height, Math.floor(owned.length / 4));
+  let minL = 255;
+  let maxL = 0;
+  const step = Math.max(1, Math.floor(pixels / 4096));
+  for (let i = 0; i < pixels; i += step) {
+    const o = i * 4;
+    const l = Math.round(0.299 * owned[o] + 0.587 * owned[o + 1] + 0.114 * owned[o + 2]);
+    if (l < minL) minL = l;
+    if (l > maxL) maxL = l;
+  }
+  const contrast = Number(((maxL - minL) / 255).toFixed(3));
+  return {
+    width,
+    height,
+    deskew_angle_deg: 0,
+    is_two_column: false,
+    columns: [{ x: 0, y: 0, width, height }],
+    contrast_score: contrast,
+    blur_estimate: 0,
+    needs_enhancement: contrast < 0.55,
+    elapsed_us: 1,
+  };
+}
+
+function localParseExamAstFallback(input: string): ExamAstParseResult {
+  const t0 = typeof performance !== 'undefined' ? performance.now() : 0;
+  let rawText = input;
+  let sourceKind = 'plain_text';
+  try {
+    const maybeDocx = JSON.parse(input) as Partial<DocxLocalExtractResult>;
+    if (typeof maybeDocx?.plain_text === 'string') {
+      rawText = maybeDocx.plain_text;
+      sourceKind = maybeDocx.kind || 'docx_extract_v1';
+    }
+  } catch {
+    // plain text
+  }
+
+  const lines = rawText.split(/\r?\n/);
+  const metadata: ExamAstMetadata = {
+    title: '',
+    organization: '',
+    school_year: '',
+    exam_session: '',
+    subject: '',
+    grade: '',
+    original_code: '',
+    duration_minutes: null,
+    total_score: 10,
+    section_scores: {},
+    structure_summary: {
+      total_questions: 0,
+      part_counts: { part_i: 0, part_ii: 0, part_iii: 0, part_iv: 0 },
+      bloom_distribution: { remember: 0, understand: 0, apply: 0, high_apply: 0 },
+      detected_topics: [],
+    },
+  };
+  const headerSlice = lines.slice(0, 18).join('\n');
+  const durMatch = headerSlice.match(/thời\s*gian(?:\s*làm\s*bài)?\s*[:\-]?\s*(\d{1,3})\s*phút/i);
+  if (durMatch) metadata.duration_minutes = Number(durMatch[1]);
+  const codeMatch = headerSlice.match(/mã\s*đề(?:\s*thi)?\s*[:\-]?\s*([A-Z0-9]{2,12})/i);
+  if (codeMatch) metadata.original_code = codeMatch[1].trim();
+  const yearMatch = headerSlice.match(/năm\s*học\s*[:\-]?\s*(\d{4}\s*[\-–]\s*\d{4})/i);
+  if (yearMatch) metadata.school_year = yearMatch[1].replace(/\s+/g, '');
+  const orgLine = lines.slice(0, 6).find((l) => /sở\s+gd|trường\s+(thpt|thcs|th\b|đại học)/i.test(l));
+  if (orgLine) metadata.organization = orgLine.trim();
+  const subjMatch = headerSlice.match(/môn(?:\s*thi)?\s*[:\-]?\s*([^\n,;—\-]{2,40})/i);
+  if (subjMatch) metadata.subject = subjMatch[1].trim();
+  const gradeMatch = headerSlice.match(/lớp\s*(\d{1,2})/i);
+  if (gradeMatch) metadata.grade = `Lớp ${gradeMatch[1]}`;
+  const titleLine = lines.slice(0, 10).find((l) => /đề\s+(thi|kiểm\s+tra)|kỳ\s+thi/i.test(l));
+  if (titleLine) metadata.title = titleLine.trim();
+
+  // Detect simple shared reading passages ("Đọc đoạn văn sau và trả lời từ câu X đến câu Y")
+  const passages: ExamAstPassage[] = [];
+  const passageRangeByQNum = new Map<number, string>();
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(
+      /đọc\s+(?:đoạn\s+văn|ngữ\s+liệu|bài\s+đọc).*?(?:từ\s*)?câu\s*(\d+)\s*(?:đến|\-|–)\s*(?:câu\s*)?(\d+)/i
+    );
+    if (m) {
+      const fromQ = Number(m[1]);
+      const toQ = Number(m[2]);
+      const pLines: string[] = [];
+      let j = i + 1;
+      while (j < lines.length && !/^(?:Câu|Question)\s*\d+/i.test(lines[j].trim())) {
+        pLines.push(lines[j]);
+        j++;
+      }
+      const pid = createId('pas');
+      const indices: number[] = [];
+      for (let qn = fromQ; qn <= toQ; qn++) {
+        indices.push(qn - 1);
+        passageRangeByQNum.set(qn, pid);
+      }
+      passages.push({
+        id: pid,
+        title: lines[i].trim(),
+        content: pLines.join('\n').trim(),
+        media_urls: [],
+        question_indices: indices,
+        start_question: fromQ,
+        end_question: toQ,
+        source_line: i + 1,
+      });
+    }
+  }
+
+  // Fallback question extraction using existing JS parser
+  const baseParsed = jsParseExamText(rawText);
+  const questions: ExamAstQuestion[] = baseParsed.questions.map((q, idx) => {
+    const reasons: string[] = [];
+    if (q.options.length < 2) reasons.push('Thiếu phương án lựa chọn');
+    if (q.correct_index === null || q.correct_index === undefined) reasons.push('Chưa xác định đáp án đúng');
+    const confidence: 'green' | 'yellow' = reasons.length === 0 ? 'green' : 'yellow';
+    const srcLineIdx = lines.findIndex((l) => q.content && l.includes(q.content.slice(0, 24)));
+    return {
+      id: q.id || createId('q'),
+      number: idx + 1,
+      section: 'PART_I',
+      question_type: 'MCQ_SINGLE',
+      content: q.content,
+      options: q.options,
+      correct_index: q.correct_index,
+      accepted_answers: [],
+      true_false_items: [],
+      rubric_criteria: [],
+      explanation: q.explanation || '',
+      topic_tag: q.topic_tag || metadata.subject || '',
+      difficulty: q.difficulty || 'medium',
+      cognitive_level: 'UNDERSTAND',
+      points: 0.25,
+      points_centi: 25,
+      passage_id: passageRangeByQNum.get(idx + 1) || null,
+      media_urls: [],
+      confidence,
+      confidence_score: confidence === 'green' ? 0.92 : 0.62,
+      review_reasons: reasons,
+      source_line: srcLineIdx >= 0 ? srcLineIdx + 1 : 1,
+      source_snippet: q.content.slice(0, 100),
+    };
+  });
+
+  const greenCount = questions.filter((q) => q.confidence === 'green').length;
+  const yellowCount = questions.length - greenCount;
+  const detectedKeyCount = questions.filter((q) => typeof q.correct_index === 'number').length;
+  metadata.structure_summary.total_questions = questions.length;
+  metadata.structure_summary.part_counts.part_i = questions.length;
+  metadata.structure_summary.bloom_distribution.understand = questions.length;
+
+  const elapsed_us =
+    typeof performance !== 'undefined' ? Math.max(1, Math.round((performance.now() - t0) * 1000)) : 1;
+  return {
+    metadata,
+    passages,
+    questions,
+    media: [],
+    confidence: questions.length > 0 ? Number((greenCount / questions.length).toFixed(2)) : 0,
+    green_count: greenCount,
+    yellow_count: yellowCount,
+    detected_answer_key_count: detectedKeyCount,
+    warnings: baseParsed.warnings || [],
+    elapsed_us,
+    source_kind: sourceKind,
+  };
+}
+
+/**
+ * Full Exam AST Parser (< 20ms in WASM) supporting plain text OR `extractDocxLocal` JSON,
+ * extracting metadata, all 4 GDPT 2018 formats, reading passages, answer keys & confidence badges.
+ */
+export async function parseExamAst(input: string): Promise<ExamAstParseResult> {
+  const fromWorker = await callWorker<ExamAstParseResult>('parse_exam_ast', [input], {
+    timeoutMs: 20000,
+  });
+  if (fromWorker && Array.isArray(fromWorker.questions)) return fromWorker;
+
+  await initWasm();
+  if (cachedWasm?.parse_exam_ast) {
+    try {
+      return JSON.parse(cachedWasm.parse_exam_ast(input)) as ExamAstParseResult;
+    } catch {
+      // fall through
+    }
+  }
+  return localParseExamAstFallback(input);
+}
+
+function deterministicSeedHash(seedStr: string): { h1: number; h2: number; hex: string } {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x050c5d1f;
+  for (let i = 0; i < seedStr.length; i++) {
+    const c = seedStr.charCodeAt(i);
+    h1 ^= c & 0xff;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= (c >>> 8) ^ (c & 0xff) ^ (i & 0xff);
+    h2 = Math.imul(h2, 0x01000193);
+  }
+  const u1 = h1 >>> 0;
+  const u2 = h2 >>> 0;
+  return {
+    h1: u1,
+    h2: u2,
+    hex: u1.toString(16).padStart(8, '0') + u2.toString(16).padStart(8, '0'),
+  };
+}
+
+function makeDeterministicPrng(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function fisherYates<T>(arr: T[], rand: () => number): T[] {
+  const out = [...arr];
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = Math.floor(rand() * (i + 1));
+    [out[i], out[j]] = [out[j], out[i]];
+  }
+  return out;
+}
+
+function localShuffleExamDeterministic(
+  exam: ExamShuffleInput,
+  examId: string,
+  userId: string,
+  opts: ShuffleExamOptions
+): ShuffledExamResult {
+  const { h1, h2, hex } = deterministicSeedHash(`${examId}:${userId}`);
+  const rand = makeDeterministicPrng(h1 ^ h2);
+  const shuffleQuestions = opts.shuffle_questions !== false;
+  const shuffleOptions = opts.shuffle_options !== false;
+  const shuffleTf = Boolean(opts.shuffle_true_false_items);
+  const preserveSections = opts.keep_sections_ordered !== false;
+  const preservePassages = opts.keep_passages_contiguous !== false;
+
+  const indexedInput = (exam.questions || []).map((q, origIndex) => ({ q, origIndex }));
+
+  const groupIntoBlocks = (
+    items: Array<{ q: ExamShuffleQuestionInput; origIndex: number }>
+  ): Array<Array<{ q: ExamShuffleQuestionInput; origIndex: number }>> => {
+    if (!preservePassages) return items.map((x) => [x]);
+    const blocks: Array<Array<{ q: ExamShuffleQuestionInput; origIndex: number }>> = [];
+    const passageIndex = new Map<string, number>();
+    for (const item of items) {
+      if (item.q.passage_id) {
+        const existingIdx = passageIndex.get(item.q.passage_id);
+        if (existingIdx !== undefined) {
+          blocks[existingIdx].push(item);
+        } else {
+          passageIndex.set(item.q.passage_id, blocks.length);
+          blocks.push([item]);
+        }
+      } else {
+        blocks.push([item]);
+      }
+    }
+    return blocks;
+  };
+
+  let orderedItems: Array<{ q: ExamShuffleQuestionInput; origIndex: number }> = [];
+  if (preserveSections) {
+    const sectionOrder = ['PART_I', 'PART_II', 'PART_III', 'PART_IV'];
+    const bySec = new Map<string, Array<{ q: ExamShuffleQuestionInput; origIndex: number }>>();
+    for (const item of indexedInput) {
+      const sec = String(item.q.section || 'PART_I');
+      const list = bySec.get(sec) || [];
+      list.push(item);
+      bySec.set(sec, list);
+    }
+    const keys = [
+      ...sectionOrder.filter((s) => bySec.has(s)),
+      ...Array.from(bySec.keys()).filter((s) => !sectionOrder.includes(s)),
+    ];
+    for (const sec of keys) {
+      const blocks = groupIntoBlocks(bySec.get(sec) || []);
+      const shuffledBlocks = shuffleQuestions ? fisherYates(blocks, rand) : blocks;
+      for (const blk of shuffledBlocks) orderedItems.push(...blk);
+    }
+  } else {
+    const blocks = groupIntoBlocks(indexedInput);
+    const shuffledBlocks = shuffleQuestions ? fisherYates(blocks, rand) : blocks;
+    for (const blk of shuffledBlocks) orderedItems.push(...blk);
+  }
+
+  const finalQuestions = orderedItems.map(({ q }) => {
+    const clone: ExamShuffleQuestionInput = { ...q };
+    if (shuffleOptions && Array.isArray(q.options) && q.options.length > 1) {
+      const pinned = new Set(q.pinned_option_indices || []);
+      const unpinnedIndices = q.options.map((_, i) => i).filter((i) => !pinned.has(i));
+      const shuffledUnpinned = fisherYates(unpinnedIndices, rand);
+      let uPtr = 0;
+      const perm = q.options.map((_, i) => (pinned.has(i) ? i : shuffledUnpinned[uPtr++]));
+      clone.option_order = perm;
+      clone.options = perm.map((origIdx) => q.options![origIdx]);
+      if (typeof q.correct_index === 'number') {
+        const nextCorrect = perm.indexOf(q.correct_index);
+        if (nextCorrect >= 0) clone.correct_index = nextCorrect;
+      }
+    }
+    if (shuffleTf && Array.isArray(q.true_false_items) && q.true_false_items.length > 1) {
+      const perm = fisherYates(
+        q.true_false_items.map((_, i) => i),
+        rand
+      );
+      clone.true_false_items = perm.map((i) => q.true_false_items![i]);
+    }
+    return clone;
+  });
+
+  const answer_key: ShuffledAnswerKeyEntry[] = finalQuestions.map((q, idx) => ({
+    question_number: idx + 1,
+    question_id: q.id,
+    section: String(q.section || 'PART_I'),
+    question_type: String(q.question_type || 'MCQ_SINGLE'),
+    answer_display: formatQuestionAnswerForKey(q),
+    correct_index: typeof q.correct_index === 'number' ? q.correct_index : undefined,
+  }));
+
+  return {
+    seed_hex: hex,
+    exam_id: examId,
+    user_id: userId,
+    question_order: orderedItems.map((x) => x.origIndex),
+    questions: finalQuestions,
+    answer_key,
+  };
+}
+
+/**
+ * Deterministically shuffles an exam using BLAKE3(`examId + ":" + userId`) in WASM
+ * (keeping reading-passage blocks contiguous and respecting `pinned_option_indices`).
+ */
+export async function shuffleExamDeterministic(
+  exam: ExamShuffleInput,
+  examId: string,
+  userId: string,
+  opts: ShuffleExamOptions = {}
+): Promise<ShuffledExamResult> {
+  const examJson = JSON.stringify(exam);
+  const optsJson = JSON.stringify(opts);
+  const fromWorker = await callWorker<ShuffledExamResult>('shuffle_exam_deterministic', [
+    examJson,
+    examId,
+    userId,
+    optsJson,
+  ]);
+  if (fromWorker && Array.isArray(fromWorker.question_order)) return fromWorker;
+
+  await initWasm();
+  if (cachedWasm?.shuffle_exam_deterministic) {
+    try {
+      return JSON.parse(
+        cachedWasm.shuffle_exam_deterministic(examJson, examId, userId, optsJson)
+      ) as ShuffledExamResult;
+    } catch {
+      // fall through
+    }
+  }
+  return localShuffleExamDeterministic(exam, examId, userId, opts);
+}
+
+function formatQuestionAnswerForKey(q: ExamShuffleQuestionInput): string {
+  const qt = q.question_type || 'MCQ_SINGLE';
+  if (qt === 'MCQ_SINGLE') {
+    return typeof q.correct_index === 'number' && q.correct_index >= 0
+      ? String.fromCharCode(65 + q.correct_index)
+      : '—';
+  }
+  if (qt === 'TRUE_FALSE_GROUP' && Array.isArray(q.true_false_items)) {
+    return q.true_false_items
+      .map((it, idx) => `${String.fromCharCode(97 + idx)}-${it.is_true ? 'Đ' : 'S'}`)
+      .join(' ');
+  }
+  if (qt === 'SHORT_ANSWER' && Array.isArray(q.accepted_answers)) {
+    return q.accepted_answers[0] || '—';
+  }
+  return 'Tự luận';
+}
+
+/**
+ * Generates `count` (clamped 1..12) distinct deterministic shuffled exam codes starting from `startCode`
+ * along with a full cross-code Master Answer Key matrix.
+ */
+export async function generateExamVariants(
+  exam: ExamShuffleInput,
+  count: number,
+  startCode = 101,
+  opts: ShuffleExamOptions = {}
+): Promise<ExamVariantsResult> {
+  const safeCount = Math.max(1, Math.min(12, Math.floor(count || 4)));
+  const safeStart = Math.max(1, Math.floor(startCode || 101));
+  const examJson = JSON.stringify(exam);
+  const optsJson = JSON.stringify(opts);
+
+  const fromWorker = await callWorker<ExamVariantsResult>('generate_exam_variants', [
+    examJson,
+    safeCount,
+    safeStart,
+    optsJson,
+  ]);
+  if (fromWorker && Array.isArray(fromWorker.variants)) return fromWorker;
+
+  await initWasm();
+  if (cachedWasm?.generate_exam_variants) {
+    try {
+      return JSON.parse(
+        cachedWasm.generate_exam_variants(examJson, safeCount, safeStart, optsJson)
+      ) as ExamVariantsResult;
+    } catch {
+      // fall through
+    }
+  }
+
+  const variants: ExamVariantCode[] = [];
+  const codes: string[] = [];
+  const baseId = exam.id || 'exam';
+  for (let i = 0; i < safeCount; i++) {
+    const code = String(safeStart + i);
+    codes.push(code);
+    const shuffled = localShuffleExamDeterministic(exam, baseId, `variant_${code}`, opts);
+    variants.push({
+      code,
+      seed_hex: shuffled.seed_hex,
+      question_order: shuffled.question_order,
+      questions: shuffled.questions,
+      answer_key: shuffled.answer_key,
+    });
+  }
+
+  const maxLen = variants.reduce((m, v) => Math.max(m, v.answer_key.length), 0);
+  const master_answer_key_matrix: ExamMasterKeyRow[] = [];
+  for (let qIdx = 0; qIdx < maxLen; qIdx++) {
+    const first = variants[0]?.answer_key[qIdx];
+    const answers_by_code: Record<string, string> = {};
+    for (const v of variants) {
+      answers_by_code[v.code] = v.answer_key[qIdx]?.answer_display || '—';
+    }
+    master_answer_key_matrix.push({
+      question_number: qIdx + 1,
+      section: first?.section || 'PART_I',
+      question_type: first?.question_type || 'MCQ_SINGLE',
+      answers_by_code,
+    });
+  }
+
+  return {
+    exam_id: baseId,
+    variant_count: variants.length,
+    codes,
+    variants,
+    master_answer_key_matrix,
+  };
 }

@@ -851,7 +851,7 @@ export function ChatPage({ embedded = false }: { embedded?: boolean }) {
                   ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
                   : 'bg-surface-muted text-ink-muted'
               }`}
-              title={wsStatus === 'connected' ? 'WebSocket đang kết nối trực tiếp' : 'Đang kết nối lại'}
+              title={wsStatus === 'connected' ? 'Đang kết nối trực tuyến' : 'Đang kết nối lại'}
             >
               {wsStatus === 'connected' ? <Wifi className="h-3 w-3" /> : <WifiOff className="h-3 w-3" />}
             </span>

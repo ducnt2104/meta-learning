@@ -757,10 +757,10 @@ export function MistakeNotebookPage() {
       const intervalLabel =
         sched.scheduled_days >= 1 ? `${sched.scheduled_days} ngày` : 'trong hôm nay';
       const labels: Record<1 | 3 | 4 | 5, string> = {
-        1: `Đã đặt lại lịch FSRS — ôn lại ${intervalLabel} (Quên)`,
-        3: `FSRS hẹn ôn sau ${intervalLabel} (Khó)`,
-        4: `Tuyệt vời! FSRS hẹn ôn sau ${intervalLabel} (Nhớ tốt)`,
-        5: `Xuất sắc! FSRS giãn lịch ${intervalLabel} (Rất dễ)`,
+        1: `Đã đặt lại lịch ôn — ôn lại ${intervalLabel} (Quên)`,
+        3: `Hẹn ôn lại sau ${intervalLabel} (Khó)`,
+        4: `Tuyệt vời! Hẹn ôn lại sau ${intervalLabel} (Nhớ tốt)`,
+        5: `Xuất sắc! Giãn lịch ôn sau ${intervalLabel} (Rất dễ)`,
       };
       toast.success(labels[quality]);
       setFlipped(false);
@@ -1211,7 +1211,7 @@ export function MistakeNotebookPage() {
 
                       <div className="space-y-2">
                         <p className="text-center text-xs font-semibold text-ink-muted">
-                          Đánh giá mức độ ghi nhớ (lịch ôn thông minh FSRS-5):
+                          Đánh giá mức độ ghi nhớ (lịch ôn tập ngắt quãng thông minh):
                         </p>
                         <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
                           {(

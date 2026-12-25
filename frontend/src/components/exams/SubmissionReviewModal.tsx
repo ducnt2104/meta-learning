@@ -10,6 +10,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { MathText } from '@/components/MathText';
+import { DiagnosticGapReportCard } from '@/components/exams/DiagnosticGapReportCard';
 import { useToast } from '@/contexts/ToastContext';
 import { getSubmissionReview, syncSubmissionMistakes } from '@/lib/api';
 import { formatReviewAnswer } from '@/lib/examStudioHelpers';
@@ -234,7 +235,17 @@ export function SubmissionReviewModal({
               Không có câu hỏi nào trong nhóm lọc này.
             </p>
           ) : (
-            filtered.map((q) => (
+            <>
+              {!data.answers_hidden && (
+                <DiagnosticGapReportCard
+                  report={data.diagnostic_report}
+                  fallbackItems={data.question_results}
+                  submissionId={data.submission_id}
+                  onRemedialCreated={onClose}
+                  compact
+                />
+              )}
+              {filtered.map((q) => (
               <div
                 key={`${q.question_id}-${q.question_index}`}
                 className={`rounded-xl border p-4 ${
@@ -308,7 +319,8 @@ export function SubmissionReviewModal({
                   </div>
                 )}
               </div>
-            ))
+            ))}
+            </>
           )}
         </div>
 

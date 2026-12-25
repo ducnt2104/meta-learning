@@ -48,7 +48,7 @@ export function roleLabel(role?: UserRole | string): string {
     case 'STUDENT':
       return 'Học sinh';
     default:
-      return 'Khách';
+      return 'Thành viên';
   }
 }
 

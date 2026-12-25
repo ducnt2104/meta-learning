@@ -39,13 +39,35 @@ interface RawWasmModule {
   // Phase 5 Simulation kernel exports
   sim_compute?: (engineId: string, paramsJson: string) => string;
   sim_eval_f32?: (engineId: string, paramsJson: string) => Float32Array;
+  // v5.0 Phase 2 Local-First Engine exports
+  extract_docx_local?: (bytes: Uint8Array) => string;
+  preprocess_ocr_rgba?: (
+    rgba: Uint8Array,
+    width: number,
+    height: number,
+    optsJson: string
+  ) => Uint8Array;
+  detect_ocr_layout_rgba?: (rgba: Uint8Array, width: number, height: number) => string;
+  parse_exam_ast?: (input: string) => string;
+  shuffle_exam_deterministic?: (
+    examJson: string,
+    examId: string,
+    userId: string,
+    optsJson: string
+  ) => string;
+  generate_exam_variants?: (
+    examJson: string,
+    count: number,
+    startCode: number,
+    optsJson: string
+  ) => string;
 }
 
 interface WorkerRequest {
   id: number;
   fn: string;
   args: unknown[];
-  binary?: boolean;
+  binary?: boolean | 'f32' | 'u8';
 }
 
 const wasmModules = import.meta.glob<RawWasmModule>('../wasm-pkg/wasm_core.js');
@@ -386,7 +408,14 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
     if (mode === 'wasm' && cachedWasm) {
       const wasmFn = cachedWasm[fn as keyof RawWasmModule];
       if (typeof wasmFn === 'function') {
-        if (binary) {
+        if (binary === 'u8') {
+          const rawOut = (wasmFn as (...a: unknown[]) => Uint8Array | ArrayLike<number>)(...args);
+          const u8 =
+            rawOut instanceof Uint8Array ? new Uint8Array(rawOut) : Uint8Array.from(rawOut || []);
+          self.postMessage({ id, ok: true, mode: 'wasm', data: u8 }, [u8.buffer]);
+          return;
+        }
+        if (binary === true || binary === 'f32') {
           const rawOut = (wasmFn as (...a: unknown[]) => Float32Array | ArrayLike<number>)(...args);
           const f32 =
             rawOut instanceof Float32Array ? new Float32Array(rawOut) : Float32Array.from(rawOut || []);

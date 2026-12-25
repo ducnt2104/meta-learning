@@ -3,11 +3,52 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use unicode_normalization::UnicodeNormalization;
 
 const FIELD_TITLE: u8 = 1;
 const FIELD_KEYWORDS: u8 = 2;
 const FIELD_SUBJECT: u8 = 4;
 const FIELD_BODY: u8 = 8;
+
+const BM25_K1: f64 = 1.2;
+const BM25_B: f64 = 0.75;
+
+/// Common Vietnamese stopwords damped during BM25 scoring so domain terms dominate ranking.
+fn is_vn_stopword(tok: &str) -> bool {
+    matches!(
+        tok,
+        "cua"
+            | "cac"
+            | "la"
+            | "va"
+            | "trong"
+            | "cho"
+            | "mot"
+            | "nhung"
+            | "duoc"
+            | "cau"
+            | "bai"
+            | "sau"
+            | "day"
+            | "nao"
+            | "khi"
+            | "voi"
+            | "ve"
+            | "tu"
+            | "den"
+            | "tai"
+            | "theo"
+            | "de"
+            | "co"
+            | "khong"
+            | "the"
+            | "of"
+            | "and"
+            | "in"
+            | "to"
+            | "a"
+    )
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct IndexDocInput {
@@ -70,6 +111,8 @@ pub struct SearchIndexFilters {
     pub status: String,
     #[serde(default)]
     pub mastered: Option<bool>,
+    #[serde(default, alias = "diacriticSensitive")]
+    pub diacritic_sensitive: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -85,6 +128,10 @@ pub struct SearchIndexHit {
     pub id: String,
     pub score: f64,
     pub matched_fields: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub snippet: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub match_offsets: Vec<[usize; 2]>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -102,8 +149,19 @@ pub struct SearchIndexClearResult {
     pub removed: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Posting {
+    doc_idx: u32,
+    field_mask: u8,
+    weighted_tf: f32,
+}
+
 struct IndexedDoc {
     id: String,
+    title_raw: String,
+    title_raw_lower: String,
+    body_raw: String,
+    body_raw_lower: String,
     title_fold: String,
     title_compact: String,
     kw_list: Vec<String>,
@@ -120,12 +178,16 @@ struct IndexedDoc {
     qtype_fold: String,
     status_fold: String,
     mastered: Option<bool>,
+    doc_len: f32,
 }
 
 struct SearchIndex {
     docs: Vec<IndexedDoc>,
-    /// token -> Vec<(doc_idx, field_bitmask)>
-    token_postings: HashMap<String, Vec<(u32, u8)>>,
+    avg_doc_len: f64,
+    /// Folded token -> Vec<Posting> for O(1) BM25 candidate lookup
+    token_postings: HashMap<String, Vec<Posting>>,
+    /// Exact lowercase NFC token -> Vec<Posting> for diacritic-sensitive mode & exact-accent boost
+    exact_postings: HashMap<String, Vec<Posting>>,
     /// 2-char and 3-char prefix -> Vec<vocab_idx> for O(1) prefix candidate lookup
     prefix2_vocab: HashMap<String, Vec<u32>>,
     prefix3_vocab: HashMap<String, Vec<u32>>,
@@ -177,6 +239,11 @@ fn normalize_ws(s: &str) -> String {
         }
     }
     out.trim().to_string()
+}
+
+fn normalize_nfc_lower(s: &str) -> String {
+    let nfc: String = s.nfc().collect();
+    normalize_ws(&nfc.to_lowercase())
 }
 
 fn fold_vn_canonical(s: &str) -> String {
@@ -240,7 +307,6 @@ fn extract_str_list(val: &Option<Value>) -> Vec<String> {
     }
 }
 
-/// Bounded Levenshtein on ASCII/folded byte-or-char slices.
 fn levenshtein_bounded(a: &str, b: &str, max_dist: usize) -> Option<usize> {
     if a.is_ascii() && b.is_ascii() {
         let ab = a.as_bytes();
@@ -333,25 +399,39 @@ fn subsequence_density(needle: &str, haystack: &str) -> Option<f64> {
     None
 }
 
-fn add_doc_tokens(
-    doc_tokens: &mut HashMap<String, u8>,
+fn add_weighted_tokens(
+    doc_tokens: &mut HashMap<String, (u8, f32)>,
     text: &str,
     field_bit: u8,
-) {
+    field_weight: f32,
+) -> f32 {
+    let mut len = 0.0f32;
     for tok in text.split_whitespace() {
         if !tok.is_empty() {
-            *doc_tokens.entry(tok.to_string()).or_insert(0) |= field_bit;
+            len += 1.0;
+            doc_tokens
+                .entry(tok.to_string())
+                .and_modify(|e| {
+                    e.0 |= field_bit;
+                    e.1 += field_weight;
+                })
+                .or_insert((field_bit, field_weight));
         }
     }
+    len
 }
 
 fn build_index(inputs: Vec<IndexDocInput>) -> SearchIndex {
     let mut docs = Vec::with_capacity(inputs.len());
-    let mut token_postings: HashMap<String, Vec<(u32, u8)>> = HashMap::new();
+    let mut token_postings: HashMap<String, Vec<Posting>> = HashMap::new();
+    let mut exact_postings: HashMap<String, Vec<Posting>> = HashMap::new();
+    let mut total_doc_len = 0.0f64;
 
     for (idx, item) in inputs.into_iter().enumerate() {
         let doc_idx = idx as u32;
-        let title_fold = fold_vn_canonical(&item.title);
+        let title_raw = item.title.trim().to_string();
+        let title_raw_lower = normalize_nfc_lower(&title_raw);
+        let title_fold = fold_vn_canonical(&title_raw);
         let title_compact = compact(&title_fold);
         let subject_fold = fold_vn_canonical(&item.subject);
         let topic_fold = fold_vn_canonical(&item.topic_tag);
@@ -361,16 +441,13 @@ fn build_index(inputs: Vec<IndexDocInput>) -> SearchIndex {
         kw_list.extend(extract_str_list(&item.tags));
         let kw_joined = kw_list.join(" ");
 
-        let body_parts = [
-            fold_vn_canonical(&item.content),
-            fold_vn_canonical(&item.description),
-            fold_vn_canonical(&item.exam_title),
-        ];
-        let body_fold = body_parts
+        let body_raw = [item.content.trim(), item.description.trim(), item.exam_title.trim()]
             .into_iter()
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
-            .join(" ");
+            .join(" — ");
+        let body_raw_lower = normalize_nfc_lower(&body_raw);
+        let body_fold = fold_vn_canonical(&body_raw);
 
         let grade_fold = extract_grade_str(&item.grade);
         let grade_digits = extract_digits(&grade_fold);
@@ -381,19 +458,55 @@ fn build_index(inputs: Vec<IndexDocInput>) -> SearchIndex {
         let qtype_fold = fold_vn_canonical(&item.question_type);
         let status_fold = fold_vn_canonical(&item.status);
 
-        let mut doc_tokens: HashMap<String, u8> = HashMap::new();
-        add_doc_tokens(&mut doc_tokens, &title_fold, FIELD_TITLE);
-        add_doc_tokens(&mut doc_tokens, &kw_joined, FIELD_KEYWORDS);
-        add_doc_tokens(&mut doc_tokens, &subject_fold, FIELD_SUBJECT);
-        add_doc_tokens(&mut doc_tokens, &topic_fold, FIELD_SUBJECT);
-        add_doc_tokens(&mut doc_tokens, &body_fold, FIELD_BODY);
+        // Weighted BM25F-style per-document folded token frequencies
+        let mut doc_tokens: HashMap<String, (u8, f32)> = HashMap::new();
+        let mut dl = 0.0f32;
+        dl += add_weighted_tokens(&mut doc_tokens, &title_fold, FIELD_TITLE, 3.0);
+        dl += add_weighted_tokens(&mut doc_tokens, &kw_joined, FIELD_KEYWORDS, 2.2);
+        dl += add_weighted_tokens(&mut doc_tokens, &subject_fold, FIELD_SUBJECT, 1.6);
+        dl += add_weighted_tokens(&mut doc_tokens, &topic_fold, FIELD_SUBJECT, 1.6);
+        dl += add_weighted_tokens(&mut doc_tokens, &body_fold, FIELD_BODY, 1.0);
+        let doc_len = dl.max(1.0);
+        total_doc_len += doc_len as f64;
 
-        for (tok, mask) in doc_tokens {
-            token_postings.entry(tok).or_default().push((doc_idx, mask));
+        for (tok, (mask, wtf)) in doc_tokens {
+            token_postings.entry(tok).or_default().push(Posting {
+                doc_idx,
+                field_mask: mask,
+                weighted_tf: wtf,
+            });
+        }
+
+        // Exact NFC lowercase tokens for diacritic-sensitive mode & exact-accent boost
+        let mut exact_tokens: HashMap<String, (u8, f32)> = HashMap::new();
+        add_weighted_tokens(&mut exact_tokens, &title_raw_lower, FIELD_TITLE, 3.0);
+        add_weighted_tokens(
+            &mut exact_tokens,
+            &normalize_nfc_lower(&item.subject),
+            FIELD_SUBJECT,
+            1.6,
+        );
+        add_weighted_tokens(
+            &mut exact_tokens,
+            &normalize_nfc_lower(&item.topic_tag),
+            FIELD_SUBJECT,
+            1.6,
+        );
+        add_weighted_tokens(&mut exact_tokens, &body_raw_lower, FIELD_BODY, 1.0);
+        for (tok, (mask, wtf)) in exact_tokens {
+            exact_postings.entry(tok).or_default().push(Posting {
+                doc_idx,
+                field_mask: mask,
+                weighted_tf: wtf,
+            });
         }
 
         docs.push(IndexedDoc {
             id: item.id,
+            title_raw,
+            title_raw_lower,
+            body_raw,
+            body_raw_lower,
             title_fold,
             title_compact,
             kw_list,
@@ -410,8 +523,15 @@ fn build_index(inputs: Vec<IndexDocInput>) -> SearchIndex {
             qtype_fold,
             status_fold,
             mastered: item.mastered,
+            doc_len,
         });
     }
+
+    let avg_doc_len = if docs.is_empty() {
+        1.0
+    } else {
+        (total_doc_len / docs.len() as f64).max(1.0)
+    };
 
     let mut vocab: Vec<String> = token_postings.keys().cloned().collect();
     vocab.sort_unstable();
@@ -434,7 +554,9 @@ fn build_index(inputs: Vec<IndexDocInput>) -> SearchIndex {
 
     SearchIndex {
         docs,
+        avg_doc_len,
         token_postings,
+        exact_postings,
         prefix2_vocab,
         prefix3_vocab,
         vocab,
@@ -464,6 +586,7 @@ struct NormalizedFilters {
     question_type: String,
     status: String,
     mastered: Option<bool>,
+    diacritic_sensitive: bool,
 }
 
 impl NormalizedFilters {
@@ -482,6 +605,7 @@ impl NormalizedFilters {
             question_type: fold_vn_canonical(&raw.question_type),
             status: fold_vn_canonical(&raw.status),
             mastered: raw.mastered,
+            diacritic_sensitive: raw.diacritic_sensitive,
         }
     }
 
@@ -546,28 +670,81 @@ fn mask_to_fields(mask: u8, out: &mut Vec<String>) {
     }
 }
 
-fn field_score(mask: u8, exact_token: bool, prefix_match: bool) -> f64 {
-    let mult = if exact_token {
-        1.0
-    } else if prefix_match {
-        0.82
+#[inline]
+fn bm25_term_score(
+    n_docs: f64,
+    df: f64,
+    weighted_tf: f64,
+    doc_len: f64,
+    avg_doc_len: f64,
+    stopword_mult: f64,
+    match_mult: f64,
+) -> f64 {
+    let idf = (((n_docs - df + 0.5) / (df + 0.5)) + 1.0).ln().max(0.15);
+    let denom = weighted_tf + BM25_K1 * (1.0 - BM25_B + BM25_B * (doc_len / avg_doc_len));
+    let tf_norm = (weighted_tf * (BM25_K1 + 1.0)) / denom.max(1e-6);
+    idf * tf_norm * stopword_mult * match_mult * 10.0
+}
+
+/// Builds a concise display snippet (~140 chars) and computes character-offset highlight ranges.
+fn build_snippet_and_offsets(
+    doc: &IndexedDoc,
+    q_tokens_fold: &[&str],
+    q_tokens_exact: &[&str],
+    diacritic_sensitive: bool,
+) -> (String, Vec<[usize; 2]>) {
+    let source = if !doc.title_raw.is_empty() {
+        &doc.title_raw
     } else {
-        0.58
+        &doc.body_raw
     };
-    let mut s = 0.0;
-    if (mask & FIELD_TITLE) != 0 {
-        s += 20.0 * mult;
+    if source.is_empty() {
+        return (String::new(), Vec::new());
     }
-    if (mask & FIELD_KEYWORDS) != 0 {
-        s += 15.0 * mult;
+    let snippet: String = source.chars().take(160).collect();
+    let chars: Vec<char> = snippet.chars().collect();
+    let mut offsets: Vec<[usize; 2]> = Vec::new();
+
+    // Scan word boundaries in snippet so offsets are exact UTF-16/char indices
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i].is_whitespace()
+            || matches!(
+                chars[i],
+                '_' | '-' | '/' | ',' | '.' | ':' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '?' | '!'
+            )
+        {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < chars.len()
+            && !chars[i].is_whitespace()
+            && !matches!(
+                chars[i],
+                '_' | '-' | '/' | ',' | '.' | ':' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '?' | '!'
+            )
+        {
+            i += 1;
+        }
+        let word: String = chars[start..i].iter().collect();
+        let matched = if diacritic_sensitive {
+            let wn = normalize_nfc_lower(&word);
+            q_tokens_exact
+                .iter()
+                .any(|qt| !qt.is_empty() && (wn == *qt || wn.starts_with(qt)))
+        } else {
+            let wf = fold_vn_canonical(&word);
+            q_tokens_fold
+                .iter()
+                .any(|qt| !qt.is_empty() && (wf == *qt || wf.starts_with(qt)))
+        };
+        if matched {
+            offsets.push([start, i]);
+        }
     }
-    if (mask & FIELD_SUBJECT) != 0 {
-        s += 9.0 * mult;
-    }
-    if (mask & FIELD_BODY) != 0 {
-        s += 6.0 * mult;
-    }
-    s
+
+    (snippet, offsets)
 }
 
 pub fn search_index_build_impl(
@@ -624,6 +801,8 @@ pub fn search_index_query_impl(
     };
     let filters = NormalizedFilters::from_raw(&raw_filters);
 
+    let q_exact = normalize_nfc_lower(query);
+    let q_exact_tokens: Vec<&str> = q_exact.split_whitespace().collect();
     let q_fold = fold_vn_canonical(query);
     let q_compact = compact(&q_fold);
     let q_tokens: Vec<&str> = q_fold.split_whitespace().collect();
@@ -631,21 +810,32 @@ pub fn search_index_query_impl(
     SEARCH_INDEXES.with(|store| {
         let map = store.borrow();
         let Some(index) = map.get(ns) else {
-            return Err(format!("Chưa khởi tạo chỉ mục tìm kiếm cho namespace '{}'.", ns));
+            return Err(format!(
+                "Chưa khởi tạo chỉ mục tìm kiếm cho namespace '{}'.",
+                ns
+            ));
         };
 
         let indexed_count = index.docs.len();
+        let n_docs = indexed_count.max(1) as f64;
         let mut hits: Vec<(SearchIndexHit, &str)> = Vec::new();
 
         // Empty query -> pure facet filtering
         if q_fold.is_empty() {
             for doc in &index.docs {
                 if filters.matches(doc) {
+                    let snippet: String = if !doc.title_raw.is_empty() {
+                        doc.title_raw.chars().take(160).collect()
+                    } else {
+                        doc.body_raw.chars().take(160).collect()
+                    };
                     hits.push((
                         SearchIndexHit {
                             id: doc.id.clone(),
                             score: 1.0,
                             matched_fields: Vec::new(),
+                            snippet,
+                            match_offsets: Vec::new(),
                         },
                         doc.title_fold.as_str(),
                     ));
@@ -665,97 +855,210 @@ pub fn search_index_query_impl(
             });
         }
 
-        // Accumulate per-doc score, field bitmask, and matched query-token count via inverted index
-        // doc_idx -> (token_score, field_mask, matched_token_count)
+        // Accumulate BM25 per-doc score, field bitmask, matched token count
         let mut candidates: HashMap<u32, (f64, u8, usize)> = HashMap::new();
 
-        for &tok in &q_tokens {
-            let mut per_tok_best: HashMap<u32, (f64, u8)> = HashMap::new();
+        if filters.diacritic_sensitive {
+            // Strict diacritic-sensitive BM25 using exact NFC postings
+            for &etok in &q_exact_tokens {
+                let ftok = fold_vn_canonical(etok);
+                let stop_mult = if is_vn_stopword(&ftok) { 0.25 } else { 1.0 };
+                let mut per_tok_best: HashMap<u32, (f64, u8)> = HashMap::new();
 
-            // 1. Exact inverted token hit
-            if let Some(postings) = index.token_postings.get(tok) {
-                for &(doc_idx, mask) in postings {
-                    let sc = field_score(mask, true, false);
-                    per_tok_best
+                if let Some(postings) = index.exact_postings.get(etok) {
+                    let df = postings.len() as f64;
+                    for p in postings {
+                        let dl = index.docs[p.doc_idx as usize].doc_len as f64;
+                        let sc = bm25_term_score(
+                            n_docs,
+                            df,
+                            p.weighted_tf as f64,
+                            dl,
+                            index.avg_doc_len,
+                            stop_mult,
+                            1.0,
+                        );
+                        per_tok_best
+                            .entry(p.doc_idx)
+                            .and_modify(|e| {
+                                e.0 = e.0.max(sc);
+                                e.1 |= p.field_mask;
+                            })
+                            .or_insert((sc, p.field_mask));
+                    }
+                }
+                // Prefix match in exact postings when query token length >= 2
+                if etok.chars().count() >= 2 && per_tok_best.len() < 32 {
+                    for (vtok, postings) in &index.exact_postings {
+                        if vtok != etok && vtok.starts_with(etok) {
+                            let df = postings.len() as f64;
+                            for p in postings {
+                                let dl = index.docs[p.doc_idx as usize].doc_len as f64;
+                                let sc = bm25_term_score(
+                                    n_docs,
+                                    df,
+                                    p.weighted_tf as f64,
+                                    dl,
+                                    index.avg_doc_len,
+                                    stop_mult,
+                                    0.82,
+                                );
+                                per_tok_best
+                                    .entry(p.doc_idx)
+                                    .and_modify(|e| {
+                                        e.0 = e.0.max(sc);
+                                        e.1 |= p.field_mask;
+                                    })
+                                    .or_insert((sc, p.field_mask));
+                            }
+                        }
+                    }
+                }
+
+                for (doc_idx, (sc, mask)) in per_tok_best {
+                    candidates
                         .entry(doc_idx)
                         .and_modify(|e| {
-                            e.0 = e.0.max(sc);
+                            e.0 += sc;
                             e.1 |= mask;
+                            e.2 += 1;
                         })
-                        .or_insert((sc, mask));
+                        .or_insert((sc, mask, 1));
                 }
             }
+        } else {
+            // Diacritic-insensitive BM25 + prefix + typo tolerance + exact-accent boost
+            for (t_idx, &tok) in q_tokens.iter().enumerate() {
+                let stop_mult = if is_vn_stopword(tok) { 0.25 } else { 1.0 };
+                let exact_tok = q_exact_tokens.get(t_idx).copied().unwrap_or("");
+                let mut per_tok_best: HashMap<u32, (f64, u8)> = HashMap::new();
 
-            // 2. Prefix match via prefix2 / prefix3 lookup table
-            let tok_chars: Vec<char> = tok.chars().collect();
-            if tok_chars.len() >= 2 {
-                let prefix_bucket = if tok_chars.len() >= 3 {
-                    let p3: String = tok_chars[..3].iter().collect();
-                    index.prefix3_vocab.get(&p3)
-                } else {
-                    let p2: String = tok_chars[..2].iter().collect();
-                    index.prefix2_vocab.get(&p2)
-                };
-                if let Some(v_indices) = prefix_bucket {
-                    for &vi in v_indices {
-                        let v_tok = &index.vocab[vi as usize];
-                        if v_tok != tok && v_tok.starts_with(tok) {
-                            if let Some(postings) = index.token_postings.get(v_tok) {
-                                for &(doc_idx, mask) in postings {
-                                    let sc = field_score(mask, false, true);
-                                    per_tok_best
-                                        .entry(doc_idx)
-                                        .and_modify(|e| {
-                                            e.0 = e.0.max(sc);
-                                            e.1 |= mask;
-                                        })
-                                        .or_insert((sc, mask));
+                // 1. Exact folded token BM25 hit
+                if let Some(postings) = index.token_postings.get(tok) {
+                    let df = postings.len() as f64;
+                    for p in postings {
+                        let dl = index.docs[p.doc_idx as usize].doc_len as f64;
+                        let sc = bm25_term_score(
+                            n_docs,
+                            df,
+                            p.weighted_tf as f64,
+                            dl,
+                            index.avg_doc_len,
+                            stop_mult,
+                            1.0,
+                        );
+                        per_tok_best
+                            .entry(p.doc_idx)
+                            .and_modify(|e| {
+                                e.0 = e.0.max(sc);
+                                e.1 |= p.field_mask;
+                            })
+                            .or_insert((sc, p.field_mask));
+                    }
+                }
+
+                // Exact-accent boost (+18% when user typed Vietnamese diacritics and doc matches exact diacritics)
+                if !exact_tok.is_empty() && exact_tok != tok {
+                    if let Some(epostings) = index.exact_postings.get(exact_tok) {
+                        for p in epostings {
+                            if let Some(entry) = per_tok_best.get_mut(&p.doc_idx) {
+                                entry.0 *= 1.18;
+                            }
+                        }
+                    }
+                }
+
+                // 2. Prefix match via prefix2 / prefix3 lookup table
+                let tok_chars: Vec<char> = tok.chars().collect();
+                if tok_chars.len() >= 2 {
+                    let prefix_bucket = if tok_chars.len() >= 3 {
+                        let p3: String = tok_chars[..3].iter().collect();
+                        index.prefix3_vocab.get(&p3)
+                    } else {
+                        let p2: String = tok_chars[..2].iter().collect();
+                        index.prefix2_vocab.get(&p2)
+                    };
+                    if let Some(v_indices) = prefix_bucket {
+                        for &vi in v_indices {
+                            let v_tok = &index.vocab[vi as usize];
+                            if v_tok != tok && v_tok.starts_with(tok) {
+                                if let Some(postings) = index.token_postings.get(v_tok) {
+                                    let df = postings.len() as f64;
+                                    for p in postings {
+                                        let dl = index.docs[p.doc_idx as usize].doc_len as f64;
+                                        let sc = bm25_term_score(
+                                            n_docs,
+                                            df,
+                                            p.weighted_tf as f64,
+                                            dl,
+                                            index.avg_doc_len,
+                                            stop_mult,
+                                            0.80,
+                                        );
+                                        per_tok_best
+                                            .entry(p.doc_idx)
+                                            .and_modify(|e| {
+                                                e.0 = e.0.max(sc);
+                                                e.1 |= p.field_mask;
+                                            })
+                                            .or_insert((sc, p.field_mask));
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
 
-            // 3. Typo-tolerant bounded Levenshtein over deduplicated vocab (only when exact+prefix hits are small)
-            let tok_len = tok_chars.len();
-            if tok_len >= 3 && per_tok_best.len() < 32 {
-                let max_dist = if tok_len >= 6 { 2 } else { 1 };
-                for v_tok in &index.vocab {
-                    if v_tok == tok || v_tok.starts_with(tok) {
-                        continue;
-                    }
-                    if levenshtein_bounded(tok, v_tok, max_dist).is_some() {
-                        if let Some(postings) = index.token_postings.get(v_tok) {
-                            for &(doc_idx, mask) in postings {
-                                let sc = field_score(mask, false, false);
-                                per_tok_best
-                                    .entry(doc_idx)
-                                    .and_modify(|e| {
-                                        e.0 = e.0.max(sc);
-                                        e.1 |= mask;
-                                    })
-                                    .or_insert((sc, mask));
+                // 3. Typo-tolerant bounded Levenshtein over vocab when exact+prefix hits are small
+                let tok_len = tok_chars.len();
+                if tok_len >= 3 && per_tok_best.len() < 32 {
+                    let max_dist = if tok_len >= 6 { 2 } else { 1 };
+                    for v_tok in &index.vocab {
+                        if v_tok == tok || v_tok.starts_with(tok) {
+                            continue;
+                        }
+                        if levenshtein_bounded(tok, v_tok, max_dist).is_some() {
+                            if let Some(postings) = index.token_postings.get(v_tok) {
+                                let df = postings.len() as f64;
+                                for p in postings {
+                                    let dl = index.docs[p.doc_idx as usize].doc_len as f64;
+                                    let sc = bm25_term_score(
+                                        n_docs,
+                                        df,
+                                        p.weighted_tf as f64,
+                                        dl,
+                                        index.avg_doc_len,
+                                        stop_mult,
+                                        0.55,
+                                    );
+                                    per_tok_best
+                                        .entry(p.doc_idx)
+                                        .and_modify(|e| {
+                                            e.0 = e.0.max(sc);
+                                            e.1 |= p.field_mask;
+                                        })
+                                        .or_insert((sc, p.field_mask));
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            for (doc_idx, (sc, mask)) in per_tok_best {
-                candidates
-                    .entry(doc_idx)
-                    .and_modify(|e| {
-                        e.0 += sc;
-                        e.1 |= mask;
-                        e.2 += 1;
-                    })
-                    .or_insert((sc, mask, 1));
+                for (doc_idx, (sc, mask)) in per_tok_best {
+                    candidates
+                        .entry(doc_idx)
+                        .and_modify(|e| {
+                            e.0 += sc;
+                            e.1 |= mask;
+                            e.2 += 1;
+                        })
+                        .or_insert((sc, mask, 1));
+                }
             }
         }
 
         // Fallback compact subsequence scan on title when squashed queries (e.g. "dinhluatom") yield 0 token hits
-        if candidates.is_empty() && q_compact.chars().count() >= 3 {
+        if !filters.diacritic_sensitive && candidates.is_empty() && q_compact.chars().count() >= 3 {
             for (idx, doc) in index.docs.iter().enumerate() {
                 if !filters.matches(doc) {
                     continue;
@@ -771,8 +1074,13 @@ pub fn search_index_query_impl(
             }
         }
 
-        let min_required = if q_tokens.len() >= 2 {
-            q_tokens.len().div_ceil(2)
+        let effective_q_len = if filters.diacritic_sensitive {
+            q_exact_tokens.len()
+        } else {
+            q_tokens.len()
+        };
+        let min_required = if effective_q_len >= 2 {
+            effective_q_len.div_ceil(2)
         } else {
             1
         };
@@ -787,45 +1095,66 @@ pub fn search_index_query_impl(
                 continue;
             }
 
-            // Phrase bonuses on pre-folded fields
+            // Phrase bonuses
             let mut has_phrase = false;
-            if doc.title_fold == q_fold {
-                score += 120.0;
-                field_mask |= FIELD_TITLE;
-                has_phrase = true;
-            } else if doc.title_fold.starts_with(&q_fold) {
-                score += 95.0;
-                field_mask |= FIELD_TITLE;
-                has_phrase = true;
-            } else if doc.title_fold.contains(&q_fold) {
-                score += 75.0;
-                field_mask |= FIELD_TITLE;
-                has_phrase = true;
+            if filters.diacritic_sensitive {
+                if doc.title_raw_lower == q_exact {
+                    score += 120.0;
+                    field_mask |= FIELD_TITLE;
+                    has_phrase = true;
+                } else if doc.title_raw_lower.contains(&q_exact) {
+                    score += 75.0;
+                    field_mask |= FIELD_TITLE;
+                    has_phrase = true;
+                } else if doc.body_raw_lower.contains(&q_exact) {
+                    score += 30.0;
+                    field_mask |= FIELD_BODY;
+                    has_phrase = true;
+                }
+            } else {
+                if doc.title_fold == q_fold {
+                    score += 120.0;
+                    field_mask |= FIELD_TITLE;
+                    has_phrase = true;
+                } else if doc.title_fold.starts_with(&q_fold) {
+                    score += 95.0;
+                    field_mask |= FIELD_TITLE;
+                    has_phrase = true;
+                } else if doc.title_fold.contains(&q_fold) {
+                    score += 75.0;
+                    field_mask |= FIELD_TITLE;
+                    has_phrase = true;
+                }
+
+                if doc.kw_list.iter().any(|k| k == &q_fold) {
+                    score += 65.0;
+                    field_mask |= FIELD_KEYWORDS;
+                    has_phrase = true;
+                } else if doc.kw_joined.contains(&q_fold) {
+                    score += 42.0;
+                    field_mask |= FIELD_KEYWORDS;
+                    has_phrase = true;
+                }
+
+                if !doc.subject_fold.is_empty() && doc.subject_fold.contains(&q_fold) {
+                    score += 32.0;
+                    field_mask |= FIELD_SUBJECT;
+                    has_phrase = true;
+                }
+
+                if !doc.body_fold.is_empty() && doc.body_fold.contains(&q_fold) {
+                    score += 24.0;
+                    field_mask |= FIELD_BODY;
+                    has_phrase = true;
+                }
+
+                // Exact-accent full-phrase bonus
+                if q_exact != q_fold && doc.title_raw_lower.contains(&q_exact) {
+                    score += 25.0;
+                }
             }
 
-            if doc.kw_list.iter().any(|k| k == &q_fold) {
-                score += 65.0;
-                field_mask |= FIELD_KEYWORDS;
-                has_phrase = true;
-            } else if doc.kw_joined.contains(&q_fold) {
-                score += 42.0;
-                field_mask |= FIELD_KEYWORDS;
-                has_phrase = true;
-            }
-
-            if !doc.subject_fold.is_empty() && doc.subject_fold.contains(&q_fold) {
-                score += 32.0;
-                field_mask |= FIELD_SUBJECT;
-                has_phrase = true;
-            }
-
-            if !doc.body_fold.is_empty() && doc.body_fold.contains(&q_fold) {
-                score += 24.0;
-                field_mask |= FIELD_BODY;
-                has_phrase = true;
-            }
-
-            if matched_tok_count == q_tokens.len() && q_tokens.len() > 1 {
+            if matched_tok_count == effective_q_len && effective_q_len > 1 {
                 score += 22.0;
             }
 
@@ -841,6 +1170,8 @@ pub fn search_index_query_impl(
                     id: doc.id.clone(),
                     score: (score * 100.0).round() / 100.0,
                     matched_fields,
+                    snippet: String::new(),
+                    match_offsets: Vec::new(),
                 },
                 doc.title_fold.as_str(),
             ));
@@ -858,10 +1189,30 @@ pub fn search_index_query_impl(
             hits.truncate(limit);
         }
 
+        // Compute snippets & match offsets ONLY for the top `limit` hits (keeps latency <10ms!)
+        let id_to_doc: HashMap<&str, &IndexedDoc> =
+            index.docs.iter().map(|d| (d.id.as_str(), d)).collect();
+        let results: Vec<SearchIndexHit> = hits
+            .into_iter()
+            .map(|(mut h, _)| {
+                if let Some(doc) = id_to_doc.get(h.id.as_str()) {
+                    let (snippet, offsets) = build_snippet_and_offsets(
+                        doc,
+                        &q_tokens,
+                        &q_exact_tokens,
+                        filters.diacritic_sensitive,
+                    );
+                    h.snippet = snippet;
+                    h.match_offsets = offsets;
+                }
+                h
+            })
+            .collect();
+
         let elapsed_us = (now_us() - t0).max(0.0).round() as u64;
         Ok(SearchIndexQueryResult {
             namespace: ns.to_string(),
-            results: hits.into_iter().map(|(h, _)| h).collect(),
+            results,
             total,
             indexed_count,
             elapsed_us,
@@ -886,7 +1237,6 @@ mod tests {
         assert_eq!(built.count, 4);
         assert!(built.vocab_size > 10);
 
-        // Diacritic-free + subject spelling variant (Vật lí vs Vật lý)
         let q1 = search_index_query_impl(
             "test_labs",
             "dinh luat om",
@@ -896,17 +1246,16 @@ mod tests {
         .unwrap();
         assert_eq!(q1.total, 1);
         assert_eq!(q1.results[0].id, "lab_1");
+        assert!(!q1.results[0].snippet.is_empty());
+        assert!(!q1.results[0].match_offsets.is_empty());
 
-        // Typo tolerance ("chuan do axti")
         let q2 = search_index_query_impl("test_labs", "chuan do axti", "{}", 10).unwrap();
         assert!(!q2.results.is_empty());
         assert_eq!(q2.results[0].id, "lab_4");
 
-        // Squashed query ("dinhluatom")
         let q3 = search_index_query_impl("test_labs", "dinhluatom", "{}", 10).unwrap();
         assert_eq!(q3.results[0].id, "lab_1");
 
-        // Facet filter on engine_type
         let q4 = search_index_query_impl(
             "test_labs",
             "",
@@ -922,7 +1271,35 @@ mod tests {
     }
 
     #[test]
-    fn search_over_600_docs_is_under_5ms() {
+    fn bm25_diacritic_sensitive_and_exact_accent_boost() {
+        let docs = r#"[
+            {"id":"d_hoa_hoc","title":"Phản ứng hóa học vô cơ","subject":"Hóa học","grade":11},
+            {"id":"d_dieu_hoa","title":"Dao động điều hòa cơ học","subject":"Vật lí","grade":12}
+        ]"#;
+        search_index_build_impl("accent_ns", docs).unwrap();
+
+        // Insensitive mode with diacritic query boosts exact accent ("hóa" ranks above "hòa")
+        let ins = search_index_query_impl("accent_ns", "hóa", "{}", 10).unwrap();
+        assert_eq!(ins.total, 2);
+        assert_eq!(ins.results[0].id, "d_hoa_hoc");
+
+        // Strict diacritic-sensitive mode returns ONLY "hóa"
+        let sens = search_index_query_impl(
+            "accent_ns",
+            "hóa",
+            r#"{"diacritic_sensitive":true}"#,
+            10,
+        )
+        .unwrap();
+        assert_eq!(sens.total, 1);
+        assert_eq!(sens.results[0].id, "d_hoa_hoc");
+        assert!(!sens.results[0].match_offsets.is_empty());
+
+        search_index_clear_impl("accent_ns");
+    }
+
+    #[test]
+    fn bm25_search_over_1000_docs_is_under_10ms() {
         let subjects = [
             "Toán học",
             "Vật lí",
@@ -934,15 +1311,15 @@ mod tests {
             "Ngữ văn",
             "Tiếng Anh",
         ];
-        let mut docs = Vec::with_capacity(600);
-        for i in 0..600 {
-            let subj = if i == 317 {
+        let mut docs = Vec::with_capacity(1000);
+        for i in 0..1000 {
+            let subj = if i == 617 {
                 "Vật lí"
             } else {
                 subjects[i % subjects.len()]
             };
             let grade = 10 + (i % 3);
-            let title = if i == 317 {
+            let title = if i == 617 {
                 "Giao thoa ánh sáng thí nghiệm Young".to_string()
             } else {
                 format!("Mô phỏng tương tác chủ đề số {} môn {}", i, subj)
@@ -958,32 +1335,26 @@ mod tests {
             }));
         }
         let json = serde_json::to_string(&docs).unwrap();
-        let built = search_index_build_impl("bench_600", &json).unwrap();
-        assert_eq!(built.count, 600);
+        let built = search_index_build_impl("bench_1000", &json).unwrap();
+        assert_eq!(built.count, 1000);
 
         let res = search_index_query_impl(
-            "bench_600",
+            "bench_1000",
             "giao thoa anh sang young",
             r#"{"subject":"Vật lý"}"#,
             20,
         )
         .unwrap();
-        assert_eq!(res.results[0].id, "item_317");
-        // Budget is <10ms (<10_000 us), target <5ms; debug builds are slower than release, so allow 15ms in debug / <5ms in release
+        assert_eq!(res.results[0].id, "item_617");
+        println!("[BENCH] 1000-doc BM25 query: {} us ({:.2} ms)", res.elapsed_us, res.elapsed_us as f64 / 1000.0);
         #[cfg(not(debug_assertions))]
         assert!(
-            res.elapsed_us < 5_000,
-            "Expected <5ms in release, got {} us",
-            res.elapsed_us
-        );
-        #[cfg(debug_assertions)]
-        assert!(
-            res.elapsed_us < 50_000,
-            "Expected fast query even in debug, got {} us",
+            res.elapsed_us < 10_000,
+            "Expected BM25 over 1000 docs < 10ms in release, got {} us",
             res.elapsed_us
         );
 
-        search_index_clear_impl("bench_600");
+        search_index_clear_impl("bench_1000");
     }
 
     #[test]

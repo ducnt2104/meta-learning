@@ -8,8 +8,11 @@ import {
   CloudUpload,
   Cpu,
   Database,
+  Download,
   Gift,
+  HardDrive,
   KeyRound,
+  Loader2,
   Lock,
   Music2,
   Palette,
@@ -26,6 +29,7 @@ import {
   User as UserIcon,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import type { EffectIntensity } from '@/catalog/types';
 import { Layout } from '@/components/Layout';
@@ -52,6 +56,24 @@ import {
 import { useToast } from '@/contexts/ToastContext';
 import { AvatarRenderer, BadgeRenderer, TitleRenderer } from '@/effects/AvatarRenderer';
 import { pruneExpiredAiCache } from '@/lib/aiLocalCache';
+import {
+  getLocalAiMode,
+  probeDeviceHardware,
+  setLocalAiMode,
+  type DeviceHardwareProfile,
+  type LocalAiMode,
+} from '@/lib/localAiEngine';
+import {
+  clearAllLocalPacks,
+  downloadLocalPack,
+  formatBytesHuman,
+  getLocalStorageSummary,
+  LOCAL_PACK_CATALOG,
+  type LocalPackId,
+  type LocalStorageSummary,
+  type PackDownloadProgress,
+} from '@/lib/localAssetCache';
+import { toFriendlyErrorMessage } from '@/lib/api';
 import {
   EDUCATION_LEVEL_LABELS,
   GRADE_OPTIONS_BY_LEVEL,
@@ -180,6 +202,88 @@ export function SettingsPage() {
   const [syncing, setSyncing] = useState(false);
   const [clearingCache, setClearingCache] = useState(false);
   const [giftModalOpen, setGiftModalOpen] = useState(false);
+
+  // Transparent Local Processing Mode & Pack Manager (Tab 5)
+  const [localAiMode, setLocalAiModeState] = useState<LocalAiMode>(() => getLocalAiMode());
+  const [hardwareProfile, setHardwareProfile] = useState<DeviceHardwareProfile | null>(null);
+  const [storageSummary, setStorageSummary] = useState<LocalStorageSummary | null>(null);
+  const [downloadingPack, setDownloadingPack] = useState<PackDownloadProgress | null>(null);
+  const [clearingLocalPacks, setClearingLocalPacks] = useState(false);
+  const packAbortRef = useState<{ current: AbortController | null }>(() => ({ current: null }))[0];
+
+  useEffect(() => {
+    return () => {
+      packAbortRef.current?.abort();
+    };
+  }, [packAbortRef]);
+
+  useEffect(() => {
+    if (activeTab !== 'performance') return;
+    let alive = true;
+    void probeDeviceHardware().then((hw) => {
+      if (alive) setHardwareProfile(hw);
+    });
+    void getLocalStorageSummary().then((sum) => {
+      if (alive) setStorageSummary(sum);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [activeTab]);
+
+  const handleSelectLocalAiMode = (mode: LocalAiMode) => {
+    setLocalAiMode(mode);
+    setLocalAiModeState(mode);
+    toast.success(
+      mode === 'auto'
+        ? 'Đã chọn Chế độ Tự động (Khuyên dùng).'
+        : mode === 'local'
+        ? 'Đã chọn Ưu tiên Xử lý Cục bộ (Nhanh, hỗ trợ ngoại tuyến).'
+        : 'Đã chọn AI Đám mây (Suy luận chuyên sâu).'
+    );
+  };
+
+  const handleDownloadPack = async (packId: LocalPackId) => {
+    if (downloadingPack) return;
+    const ctrl = new AbortController();
+    packAbortRef.current = ctrl;
+    setDownloadingPack({
+      packId,
+      loadedBytes: 0,
+      totalBytes: 1,
+      percent: 0,
+      stage: 'Đang kết nối tải gói dữ liệu...',
+    });
+    try {
+      await downloadLocalPack(packId, (prog) => setDownloadingPack(prog), ctrl.signal);
+      const updated = await getLocalStorageSummary();
+      setStorageSummary(updated);
+      toast.success('Đã lưu gói dữ liệu cục bộ trên thiết bị!');
+    } catch (err) {
+      if ((err as Error)?.name === 'AbortError') {
+        toast.info('Đã hủy tải gói dữ liệu.');
+      } else {
+        toast.error(toFriendlyErrorMessage(err, 'Không thể tải gói dữ liệu lúc này.'));
+      }
+    } finally {
+      setDownloadingPack(null);
+      packAbortRef.current = null;
+    }
+  };
+
+  const handleClearLocalPacks = async () => {
+    setClearingLocalPacks(true);
+    try {
+      await clearAllLocalPacks();
+      const updated = await getLocalStorageSummary();
+      setStorageSummary(updated);
+      toast.success('Đã xóa toàn bộ bộ nhớ đệm gói dữ liệu cục bộ.');
+    } catch {
+      toast.error('Không thể xóa bộ nhớ đệm lúc này.');
+    } finally {
+      setClearingLocalPacks(false);
+    }
+  };
 
   useEffect(() => {
     if (!user) return;
@@ -332,7 +436,7 @@ export function SettingsPage() {
                 <div className="min-w-0 space-y-1">
                   <div className="flex items-center gap-1.5">
                     <p className="truncate text-base font-bold text-ink">
-                      {user?.full_name || 'Tài khoản Khách'}
+                      {user?.full_name || 'Chưa đăng nhập'}
                     </p>
                     <BadgeRenderer badgeId={wallet.equipped.badge} size={20} />
                   </div>
@@ -440,9 +544,9 @@ export function SettingsPage() {
               </section>
             ) : (
               <section className="card space-y-3 p-6 text-center">
-                <p className="text-sm font-semibold text-ink">Bạn đang sử dụng chế độ Khách</p>
+                <p className="text-sm font-semibold text-ink">Đăng nhập để cá nhân hóa hồ sơ học tập</p>
                 <p className="text-xs text-ink-muted">
-                  Đăng nhập để đồng bộ hồ sơ, lịch sử thi, kho giao diện và tiến độ học tập trên mọi thiết bị.
+                  Lưu trữ hồ sơ, lịch sử thi, kho giao diện và tiến độ học tập đồng bộ trên mọi thiết bị.
                 </p>
                 <div className="flex justify-center gap-2 pt-1">
                   <Link to="/login" className="btn-accent text-xs">
@@ -934,6 +1038,196 @@ export function SettingsPage() {
                   className="h-4 w-4 shrink-0 accent-accent-600"
                 />
               </label>
+            </section>
+
+            {/* Chế độ Xử lý Cục bộ & Quản lý Gói Dữ liệu */}
+            <section className="card space-y-4 p-5 sm:p-6">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h2 className="flex items-center gap-2 text-base font-semibold text-ink">
+                    <HardDrive className="h-4 w-4 text-accent-600" /> Chế độ Xử lý Cục bộ
+                  </h2>
+                  <p className="mt-0.5 text-xs text-ink-muted">
+                    Chọn cách xử lý tách đề, nhận diện ảnh đề thi và trợ lý học tập phù hợp với cấu hình thiết bị.
+                  </p>
+                </div>
+                {hardwareProfile && (
+                  <span
+                    className={`rounded-full px-2.5 py-1 text-[11px] font-semibold ${
+                      hardwareProfile.tier === 'high'
+                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                        : hardwareProfile.tier === 'standard'
+                        ? 'bg-accent-500/15 text-accent-700 dark:text-accent-300'
+                        : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                    }`}
+                  >
+                    {hardwareProfile.tier === 'high'
+                      ? 'Thiết bị cấu hình mạnh'
+                      : hardwareProfile.tier === 'standard'
+                      ? 'Thiết bị phổ thông'
+                      : 'Thiết bị cấu hình nhẹ'}
+                  </span>
+                )}
+              </div>
+
+              {hardwareProfile && (
+                <div className="rounded-xl border border-line bg-surface-muted/40 p-3.5 text-xs">
+                  <p className="font-medium text-ink">{hardwareProfile.summaryVi}</p>
+                  <div className="mt-2 flex flex-wrap gap-2 text-[11px] text-ink-muted">
+                    <span>CPU: {hardwareProfile.cpuCores} luồng</span>
+                    {hardwareProfile.deviceMemoryGb !== null && (
+                      <span>· RAM ước tính: {hardwareProfile.deviceMemoryGb} GB</span>
+                    )}
+                    <span>
+                      · Tăng tốc đồ họa: {hardwareProfile.hasWebGpu ? 'Có sẵn' : 'Tiêu chuẩn'}
+                    </span>
+                    {storageSummary && (
+                      <span>
+                        · Gói cục bộ đang dùng: {formatBytesHuman(storageSummary.packsBytes)}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* 3 Selectable Processing Modes */}
+              <div className="grid gap-2.5 sm:grid-cols-3">
+                {(
+                  [
+                    {
+                      id: 'auto' as LocalAiMode,
+                      title: 'Tự động (Khuyên dùng)',
+                      desc: 'Tách đề tức thì trên máy, tự chuyển AI Đám mây khi cần suy luận sâu hoặc máy yếu.',
+                    },
+                    {
+                      id: 'local' as LocalAiMode,
+                      title: 'Ưu tiên Cục bộ (Nhanh, Offline)',
+                      desc: 'Ưu tiên xử lý trực tiếp trên trình duyệt, tiết kiệm mạng và làm việc khi mất kết nối.',
+                    },
+                    {
+                      id: 'cloud' as LocalAiMode,
+                      title: 'AI Đám mây (Suy luận sâu)',
+                      desc: 'Nhẹ máy tuyệt đối, đẩy tác vụ nhận diện phức tạp và giải chi tiết lên máy chủ.',
+                    },
+                  ] as const
+                ).map((opt) => {
+                  const active = localAiMode === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => handleSelectLocalAiMode(opt.id)}
+                      className={`rounded-xl border p-3.5 text-left transition-colors ${
+                        active
+                          ? 'border-accent-600 bg-accent-50/70 dark:bg-accent-950/40'
+                          : 'border-line bg-surface hover:bg-surface-muted/50'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-xs font-semibold text-ink">{opt.title}</p>
+                        {active && <Check className="h-3.5 w-3.5 shrink-0 text-accent-600" />}
+                      </div>
+                      <p className="mt-1 text-[11px] leading-relaxed text-ink-muted">{opt.desc}</p>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Quản lý Gói Dữ liệu Cục bộ */}
+              <div className="space-y-2.5 border-t border-line pt-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-ink-muted">
+                      Quản lý Gói Dữ liệu Cục bộ
+                    </h3>
+                    <p className="text-[11px] text-ink-muted">
+                      Tải trước 1 lần để dùng lại nhiều lần không cần tải lại từ mạng.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleClearLocalPacks()}
+                    disabled={clearingLocalPacks || Boolean(downloadingPack)}
+                    className="btn-secondary text-xs"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    {clearingLocalPacks ? 'Đang xóa...' : 'Xóa bộ nhớ đệm cục bộ'}
+                  </button>
+                </div>
+
+                <div className="space-y-2">
+                  {LOCAL_PACK_CATALOG.map((pack) => {
+                    const installed = storageSummary?.installedPacks[pack.id] || null;
+                    const isDownloadingThis = downloadingPack?.packId === pack.id;
+                    return (
+                      <div
+                        key={pack.id}
+                        className="rounded-xl border border-line bg-surface p-3.5 text-xs"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <p className="font-semibold text-ink">{pack.title}</p>
+                              <span className="badge-neutral font-mono text-[10px]">
+                                {installed
+                                  ? formatBytesHuman(installed.sizeBytes)
+                                  : pack.approxSizeLabel}
+                              </span>
+                              {installed && (
+                                <span className="badge-success text-[10px]">
+                                  <CheckCircle2 className="h-3 w-3" /> Đã lưu trên máy
+                                </span>
+                              )}
+                            </div>
+                            <p className="mt-0.5 text-[11px] text-ink-muted">{pack.description}</p>
+                          </div>
+
+                          {isDownloadingThis ? (
+                            <button
+                              type="button"
+                              onClick={() => packAbortRef.current?.abort()}
+                              className="btn-secondary shrink-0 px-2.5 py-1.5 text-xs text-rose-600"
+                            >
+                              <X className="h-3.5 w-3.5" /> Hủy
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => void handleDownloadPack(pack.id)}
+                              disabled={Boolean(downloadingPack)}
+                              className="btn-secondary shrink-0 px-3 py-1.5 text-xs"
+                            >
+                              <Download className="h-3.5 w-3.5" />
+                              {installed ? 'Cập nhật lại' : 'Tải về máy'}
+                            </button>
+                          )}
+                        </div>
+
+                        {isDownloadingThis && downloadingPack && (
+                          <div className="mt-2.5 space-y-1">
+                            <div className="flex items-center justify-between text-[11px] text-ink-muted">
+                              <span className="inline-flex items-center gap-1.5">
+                                <Loader2 className="h-3 w-3 animate-spin text-accent-600" />
+                                {downloadingPack.stage}
+                              </span>
+                              <span className="font-mono font-semibold text-ink">
+                                {formatBytesHuman(downloadingPack.loadedBytes)} /{' '}
+                                {formatBytesHuman(downloadingPack.totalBytes)} ({downloadingPack.percent}%)
+                              </span>
+                            </div>
+                            <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-muted">
+                              <div
+                                className="h-full bg-accent-600 transition-all duration-200"
+                                style={{ width: `${Math.max(4, downloadingPack.percent)}%` }}
+                              />
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
             </section>
 
             <section className="card space-y-4 p-5 sm:p-6">

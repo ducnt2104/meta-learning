@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   BookMarked,
   CheckCircle2,
@@ -84,6 +85,13 @@ export function QuestionBankPage() {
   const [banks, setBanks] = useState<QuestionBank[]>([]);
   const [selectedBankId, setSelectedBankId] = useState('');
   const [questions, setQuestions] = useState<Question[]>([]);
+  const questionsScrollRef = useRef<HTMLDivElement | null>(null);
+  const questionVirtualizer = useVirtualizer({
+    count: questions.length,
+    getScrollElement: () => questionsScrollRef.current,
+    estimateSize: () => 112,
+    overscan: 6,
+  });
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [matrices, setMatrices] = useState<ExamMatrix[]>([]);
   const [generatedSubExams, setGeneratedSubExams] = useState<SubExam[]>([]);
@@ -834,41 +842,67 @@ export function QuestionBankPage() {
                       description="Dùng chức năng Nhập tệp ở trang Tạo đề và bấm 'Lưu vào Ngân hàng' để nhập nhanh hàng loạt."
                     />
                   ) : (
-                    <div className="space-y-2">
-                      {questions.map((q) => {
-                        const checked = selectedIds.has(q.id);
-                        return (
-                          <div
-                            key={q.id}
-                            onClick={() => toggleSelect(q.id)}
-                            className={`flex cursor-pointer items-start gap-3 rounded-xl border p-3 text-xs transition-colors ${
-                              checked
-                                ? 'border-accent-400 bg-accent-50/40 dark:bg-accent-950/30'
-                                : 'border-line bg-surface'
-                            }`}
-                          >
-                            {checked ? (
-                              <CheckSquare className="mt-0.5 h-4 w-4 shrink-0 text-accent-600" />
-                            ) : (
-                              <Square className="mt-0.5 h-4 w-4 shrink-0 text-ink-muted" />
-                            )}
-                            <div className="min-w-0 flex-1 space-y-1">
-                              <div className="flex flex-wrap gap-1.5">
-                                <span className="badge-neutral text-[10px]">
-                                  {q.question_type || 'MCQ_SINGLE'}
-                                </span>
-                                <span className="badge-accent text-[10px]">
-                                  {COGNITIVE_LABELS[q.cognitive_level || 'UNDERSTAND']}
-                                </span>
-                                {q.chapter && (
-                                  <span className="badge-neutral text-[10px]">{q.chapter}</span>
+                    <div
+                      ref={questionsScrollRef}
+                      className="max-h-[66vh] overflow-y-auto pr-1"
+                    >
+                      <div
+                        style={{
+                          height: `${questionVirtualizer.getTotalSize()}px`,
+                          width: '100%',
+                          position: 'relative',
+                        }}
+                      >
+                        {questionVirtualizer.getVirtualItems().map((vRow) => {
+                          const q = questions[vRow.index];
+                          if (!q) return null;
+                          const checked = selectedIds.has(q.id);
+                          return (
+                            <div
+                              key={q.id}
+                              data-index={vRow.index}
+                              ref={questionVirtualizer.measureElement}
+                              style={{
+                                position: 'absolute',
+                                top: 0,
+                                left: 0,
+                                width: '100%',
+                                transform: `translateY(${vRow.start}px)`,
+                                paddingBottom: '8px',
+                              }}
+                            >
+                              <div
+                                onClick={() => toggleSelect(q.id)}
+                                className={`flex cursor-pointer items-start gap-3 rounded-xl border p-3 text-xs transition-colors ${
+                                  checked
+                                    ? 'border-accent-400 bg-accent-50/40 dark:bg-accent-950/30'
+                                    : 'border-line bg-surface'
+                                }`}
+                              >
+                                {checked ? (
+                                  <CheckSquare className="mt-0.5 h-4 w-4 shrink-0 text-accent-600" />
+                                ) : (
+                                  <Square className="mt-0.5 h-4 w-4 shrink-0 text-ink-muted" />
                                 )}
+                                <div className="min-w-0 flex-1 space-y-1">
+                                  <div className="flex flex-wrap gap-1.5">
+                                    <span className="badge-neutral text-[10px]">
+                                      {q.question_type || 'MCQ_SINGLE'}
+                                    </span>
+                                    <span className="badge-accent text-[10px]">
+                                      {COGNITIVE_LABELS[q.cognitive_level || 'UNDERSTAND']}
+                                    </span>
+                                    {q.chapter && (
+                                      <span className="badge-neutral text-[10px]">{q.chapter}</span>
+                                    )}
+                                  </div>
+                                  <MathText text={q.content} block className="reading-prose text-ink" />
+                                </div>
                               </div>
-                              <MathText text={q.content} block className="reading-prose text-ink" />
                             </div>
-                          </div>
-                        );
-                      })}
+                          );
+                        })}
+                      </div>
                     </div>
                   )}
                 </div>

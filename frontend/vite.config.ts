@@ -63,6 +63,8 @@ export default defineConfig({
           }
           if (normalized.includes('node_modules/katex/')) return 'math';
           if (normalized.includes('node_modules/xlsx/')) return 'xlsx';
+          if (normalized.includes('node_modules/pdfjs-dist/')) return 'pdfjs';
+          if (normalized.includes('node_modules/tesseract.js/')) return 'tesseract';
           if (normalized.includes('/src/catalog/phase2Expansion.ts')) return 'shop-catalog-p2';
           if (normalized.includes('/src/catalog/')) return 'shop-catalog';
           if (normalized.includes('/src/effects/')) return 'effects-engine';

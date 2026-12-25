@@ -162,14 +162,6 @@ fn extract_bearer(parts: &Parts) -> Option<String> {
     }
 }
 
-pub fn extract_guest_header(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get("x-guest-session-id")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty() && s.len() <= 128)
-}
-
 pub fn extract_client_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
     if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
         if let Some(first) = xff.split(',').next().map(str::trim).filter(|s| !s.is_empty()) {

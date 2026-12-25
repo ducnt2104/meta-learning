@@ -1,16 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   Activity,
   ArrowLeft,
   BarChart3,
+  ClipboardList,
   Download,
   FileSpreadsheet,
+  Filter,
+  Loader2,
   PenSquare,
   Printer,
   Radio,
   RefreshCw,
   ShieldAlert,
+  Shuffle,
+  Sparkles,
   Users,
   Wifi,
   WifiOff,
@@ -32,20 +37,31 @@ import {
 import { Layout } from '@/components/Layout';
 import { MathText } from '@/components/MathText';
 import { LeaderboardPanel } from '@/components/LeaderboardPanel';
+import { PaginationBar } from '@/components/PaginationBar';
+import { ExamVariantExportModal } from '@/components/exams/ExamVariantExportModal';
 import { SkeletonDashboard } from '@/components/Skeleton';
 import { EmptyState } from '@/components/EmptyState';
 import { useAuth } from '@/contexts/AuthContext';
 import { useToast } from '@/contexts/ToastContext';
-import { api, buildProctorWsUrl, exportExamPrint } from '@/lib/api';
+import {
+  api,
+  buildProctorWsUrl,
+  createRemedialExamFromAnalytics,
+  exportExamPrint,
+  getExamProctorLogs,
+  toFriendlyErrorMessage,
+} from '@/lib/api';
+import { formatProctorEventLabel } from '@/lib/diagnosticGap';
 import { exportAnalyticsToCsv, exportAnalyticsToXlsx, triggerDownload } from '@/lib/export';
 import { formatDateTime, formatScore, optionLetter } from '@/lib/format';
-import type { ExamAnalytics, ProctorEvent, ProctorParticipant } from '@/types';
+import type { ExamAnalytics, ProctorEvent, ProctorLogsResponse, ProctorParticipant } from '@/types';
 import { formatCenti } from '@/types/v2';
 
-type AnalyticsTab = 'overview' | 'live_proctor';
+type AnalyticsTab = 'overview' | 'proctor_logs' | 'live_proctor';
 
 export function ExamAnalyticsPage() {
   const { id = '' } = useParams<{ id: string }>();
+  const navigate = useNavigate();
   const { user } = useAuth();
   const toast = useToast();
   const [activeTab, setActiveTab] = useState<AnalyticsTab>('overview');
@@ -56,6 +72,16 @@ export function ExamAnalyticsPage() {
   const [overrideComment, setOverrideComment] = useState<Record<string, string>>({});
   const [savingOverride, setSavingOverride] = useState<string | null>(null);
   const [exportingPrint, setExportingPrint] = useState(false);
+  const [variantModalOpen, setVariantModalOpen] = useState(false);
+  const [creatingRemedial, setCreatingRemedial] = useState(false);
+
+  // Proctoring Lite & Teacher Log Timeline state
+  const [proctorLogs, setProctorLogs] = useState<ProctorLogsResponse | null>(null);
+  const [loadingProctorLogs, setLoadingProctorLogs] = useState(false);
+  const [proctorLogsError, setProctorLogsError] = useState('');
+  const [proctorPage, setProctorPage] = useState(1);
+  const [proctorLimit, setProctorLimit] = useState(20);
+  const [selectedStudentId, setSelectedStudentId] = useState('');
 
   // Live Proctor WebSocket state
   const [wsStatus, setWsStatus] = useState<'disconnected' | 'connecting' | 'connected'>('disconnected');
@@ -81,6 +107,60 @@ export function ExamAnalyticsPage() {
   useEffect(() => {
     load();
   }, [load]);
+
+  const loadProctorLogs = useCallback(async () => {
+    if (!id) return;
+    setLoadingProctorLogs(true);
+    setProctorLogsError('');
+    try {
+      const res = await getExamProctorLogs(id, {
+        page: proctorPage,
+        limit: proctorLimit,
+        studentId: selectedStudentId || undefined,
+      });
+      setProctorLogs(res);
+    } catch (err) {
+      setProctorLogsError(
+        toFriendlyErrorMessage(err, 'Không tải được nhật ký giám sát phòng thi.')
+      );
+    } finally {
+      setLoadingProctorLogs(false);
+    }
+  }, [id, proctorPage, proctorLimit, selectedStudentId]);
+
+  useEffect(() => {
+    if (activeTab === 'proctor_logs') {
+      void loadProctorLogs();
+    }
+  }, [activeTab, loadProctorLogs]);
+
+  const handleCreateTeacherRemedial = async () => {
+    if (!id || creatingRemedial) return;
+    setCreatingRemedial(true);
+    try {
+      const res = await createRemedialExamFromAnalytics(id, 15);
+      toast.success(
+        `Đã tạo đề ôn tập "${res.title}" gồm ${res.question_count} câu học sinh hay sai nhất!`
+      );
+      navigate(res.edit_url || `/exams/${encodeURIComponent(res.exam_id)}/edit`);
+    } catch (err) {
+      toast.error(
+        toFriendlyErrorMessage(err, 'Không thể tạo đề ôn lại câu hay sai lúc này.')
+      );
+    } finally {
+      setCreatingRemedial(false);
+    }
+  };
+
+  const handleExportExcel = async () => {
+    if (!data) return;
+    try {
+      await exportAnalyticsToXlsx(data, `bao-cao-${data.share_code || id}`);
+      toast.success('Đã xuất báo cáo Excel 3 bảng thống kê và phổ điểm!');
+    } catch (err) {
+      toast.error(toFriendlyErrorMessage(err, 'Không thể xuất tệp Excel lúc này.'));
+    }
+  };
 
   // Connect to Live Proctor WebSocket when Live Proctor tab is open
   const connectProctorWs = useCallback(() => {
@@ -387,6 +467,13 @@ export function ExamAnalyticsPage() {
           <div className="flex flex-wrap gap-2">
             <button
               type="button"
+              onClick={() => setVariantModalOpen(true)}
+              className="btn-accent text-xs"
+            >
+              <Shuffle className="h-3.5 w-3.5" /> Trộn mã & In đề
+            </button>
+            <button
+              type="button"
               onClick={() => handleExportPrint('docx')}
               disabled={exportingPrint}
               className="btn-secondary text-xs"
@@ -398,7 +485,7 @@ export function ExamAnalyticsPage() {
             </button>
             <button
               type="button"
-              onClick={() => exportAnalyticsToXlsx(data, `bao-cao-${data.share_code || id}`)}
+              onClick={() => void handleExportExcel()}
               className="btn-primary text-xs"
             >
               <FileSpreadsheet className="h-3.5 w-3.5" /> Xuất Excel (.xlsx)
@@ -421,6 +508,17 @@ export function ExamAnalyticsPage() {
           </button>
           <button
             type="button"
+            onClick={() => setActiveTab('proctor_logs')}
+            className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-sm font-medium transition-colors ${
+              activeTab === 'proctor_logs'
+                ? 'border-accent-600 text-accent-600 dark:border-accent-400 dark:text-accent-400'
+                : 'border-transparent text-ink-muted hover:text-ink'
+            }`}
+          >
+            <ClipboardList className="h-4 w-4 text-amber-500" /> Giám sát & Nhật ký thi
+          </button>
+          <button
+            type="button"
             onClick={() => setActiveTab('live_proctor')}
             className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-sm font-medium transition-colors ${
               activeTab === 'live_proctor'
@@ -432,7 +530,209 @@ export function ExamAnalyticsPage() {
           </button>
         </div>
 
-        {activeTab === 'live_proctor' ? (
+        {activeTab === 'proctor_logs' ? (
+          <div className="space-y-5">
+            {/* Per-Student Proctoring Summary Table */}
+            <div className="card space-y-4 p-5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="flex items-center gap-2 text-base font-semibold text-ink">
+                    <ShieldAlert className="h-4 w-4 text-amber-500" />
+                    Tổng hợp cảnh báo theo thí sinh
+                  </h2>
+                  <p className="text-xs text-ink-muted">
+                    Nhấn vào tên thí sinh để lọc riêng dòng thời gian sự kiện giám sát của thí sinh đó.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="inline-flex items-center gap-1.5">
+                    <Filter className="h-3.5 w-3.5 text-ink-muted" />
+                    <select
+                      aria-label="Lọc theo thí sinh"
+                      className="input min-h-[34px] py-1 text-xs"
+                      value={selectedStudentId}
+                      onChange={(e) => {
+                        setSelectedStudentId(e.target.value);
+                        setProctorPage(1);
+                      }}
+                    >
+                      <option value="">Tất cả thí sinh</option>
+                      {(proctorLogs?.student_summaries || []).map((st) => (
+                        <option key={st.student_id} value={st.student_id}>
+                          {st.student_name} ({st.total_violations} cảnh báo)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={loadingProctorLogs}
+                    onClick={() => void loadProctorLogs()}
+                    className="btn-secondary min-h-[34px] px-3 py-1 text-xs"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${loadingProctorLogs ? 'animate-spin' : ''}`} />
+                    Làm mới
+                  </button>
+                </div>
+              </div>
+
+              {loadingProctorLogs && !proctorLogs ? (
+                <div className="flex items-center justify-center py-10 text-xs text-ink-muted">
+                  <Loader2 className="mr-2 h-4 w-4 animate-spin text-accent-600" />
+                  Đang tải dữ liệu giám sát...
+                </div>
+              ) : proctorLogsError ? (
+                <p className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-4 text-xs text-rose-700 dark:text-rose-300">
+                  {proctorLogsError}
+                </p>
+              ) : !proctorLogs || proctorLogs.student_summaries.length === 0 ? (
+                <EmptyState
+                  icon={ShieldAlert}
+                  title="Chưa ghi nhận cảnh báo giám sát nào"
+                  description="Mọi thí sinh đều hoàn thành bài thi nghiêm túc hoặc đề thi chưa bật chế độ giám sát."
+                />
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-line text-ink-muted">
+                        <th className="pb-2.5 pr-3 font-medium">Thí sinh</th>
+                        <th className="pb-2.5 px-2 text-center font-medium">Tổng cảnh báo</th>
+                        <th className="pb-2.5 px-2 text-center font-medium">Chuyển tab</th>
+                        <th className="pb-2.5 px-2 text-center font-medium">Rời cửa sổ</th>
+                        <th className="pb-2.5 px-2 text-center font-medium">Sao chép</th>
+                        <th className="pb-2.5 px-2 text-center font-medium">Thoát toàn màn hình</th>
+                        <th className="pb-2.5 pl-2 text-right font-medium">Lần gần nhất</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-line">
+                      {proctorLogs.student_summaries.map((st) => {
+                        const isSelected = selectedStudentId === st.student_id;
+                        return (
+                          <tr
+                            key={st.student_id}
+                            className={`cursor-pointer transition-colors hover:bg-surface-muted/40 ${
+                              isSelected ? 'bg-accent-500/10' : ''
+                            }`}
+                            onClick={() => {
+                              setSelectedStudentId(isSelected ? '' : st.student_id);
+                              setProctorPage(1);
+                            }}
+                          >
+                            <td className="py-2.5 pr-3 font-semibold text-ink">
+                              {st.student_name}
+                            </td>
+                            <td className="px-2 py-2.5 text-center">
+                              <span
+                                className={
+                                  st.total_violations >= 3
+                                    ? 'badge-danger font-mono'
+                                    : st.total_violations > 0
+                                    ? 'badge-warning font-mono'
+                                    : 'badge-success font-mono'
+                                }
+                              >
+                                {st.total_violations}
+                              </span>
+                            </td>
+                            <td className="px-2 py-2.5 text-center font-mono text-ink-secondary">
+                              {st.tab_switches}
+                            </td>
+                            <td className="px-2 py-2.5 text-center font-mono text-ink-secondary">
+                              {st.blur_events}
+                            </td>
+                            <td className="px-2 py-2.5 text-center font-mono text-ink-secondary">
+                              {st.copy_attempts}
+                            </td>
+                            <td className="px-2 py-2.5 text-center font-mono text-ink-secondary">
+                              {st.fullscreen_exits}
+                            </td>
+                            <td className="py-2.5 pl-2 text-right font-mono text-ink-muted">
+                              {st.last_event_at ? formatDateTime(st.last_event_at) : '—'}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+
+            {/* Paginated Chronological Violation Timeline */}
+            {proctorLogs && proctorLogs.total > 0 && (
+              <div className="card space-y-4 p-5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="text-base font-semibold text-ink">
+                    Nhật ký sự kiện theo thời gian ({proctorLogs.total} sự kiện)
+                  </h2>
+                  {selectedStudentId && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedStudentId('');
+                        setProctorPage(1);
+                      }}
+                      className="btn-ghost text-xs text-accent-600"
+                    >
+                      Xóa bộ lọc thí sinh
+                    </button>
+                  )}
+                </div>
+
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-line text-ink-muted">
+                        <th className="pb-2 pr-3 font-medium">Thí sinh</th>
+                        <th className="pb-2 pr-3 font-medium">Loại cảnh báo</th>
+                        <th className="pb-2 pr-3 font-medium">Chi tiết</th>
+                        <th className="pb-2 text-right font-medium">Thời điểm</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-line">
+                      {proctorLogs.items.map((log) => (
+                        <tr key={log.id} className="hover:bg-surface-muted/30">
+                          <td className="py-2.5 pr-3 font-semibold text-ink">
+                            {log.student_name}
+                            {log.class_name ? (
+                              <span className="ml-1 font-normal text-ink-muted">
+                                ({log.class_name})
+                              </span>
+                            ) : null}
+                          </td>
+                          <td className="py-2.5 pr-3">
+                            <span className="badge-warning text-[11px]">
+                              {formatProctorEventLabel(log.event_type)}
+                            </span>
+                          </td>
+                          <td className="py-2.5 pr-3 text-ink-secondary">{log.detail}</td>
+                          <td className="whitespace-nowrap py-2.5 text-right font-mono text-ink-muted">
+                            {formatDateTime(log.timestamp_iso)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+
+                <PaginationBar
+                  page={proctorLogs.page}
+                  totalPages={proctorLogs.totalPages}
+                  totalItems={proctorLogs.total}
+                  limit={proctorLogs.limit}
+                  onPageChange={setProctorPage}
+                  onLimitChange={(nextLim) => {
+                    setProctorLimit(nextLim);
+                    setProctorPage(1);
+                  }}
+                  pageSizeOptions={[10, 20, 30, 50]}
+                  itemLabel="sự kiện giám sát"
+                />
+              </div>
+            )}
+          </div>
+        ) : activeTab === 'live_proctor' ? (
           <div className="space-y-5">
             {/* Live Status Bar */}
             <div className="card flex flex-wrap items-center justify-between gap-3 p-4">
@@ -833,6 +1133,21 @@ export function ExamAnalyticsPage() {
                       Xếp hạng theo tỉ lệ sai cao nhất để giáo viên tập trung chữa bài trên lớp.
                     </p>
                   </div>
+                  <button
+                    type="button"
+                    disabled={creatingRemedial}
+                    onClick={() => void handleCreateTeacherRemedial()}
+                    className="btn-accent min-h-[36px] px-3.5 py-1.5 text-xs font-semibold"
+                  >
+                    {creatingRemedial ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Sparkles className="h-3.5 w-3.5" />
+                    )}
+                    {creatingRemedial
+                      ? 'Đang tạo đề ôn...'
+                      : 'Tạo Đề Ôn Lại Top Câu Hay Sai'}
+                  </button>
                 </div>
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-xs">
@@ -899,9 +1214,24 @@ export function ExamAnalyticsPage() {
               </div>
             ) : hardest.length > 0 ? (
               <div className="card p-5">
-                <h2 className="mb-4 text-base font-semibold text-ink">
-                  Top câu hỏi thí sinh sai nhiều nhất
-                </h2>
+                <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="text-base font-semibold text-ink">
+                    Top câu hỏi thí sinh sai nhiều nhất
+                  </h2>
+                  <button
+                    type="button"
+                    disabled={creatingRemedial}
+                    onClick={() => void handleCreateTeacherRemedial()}
+                    className="btn-accent min-h-[34px] px-3 py-1.5 text-xs font-semibold"
+                  >
+                    {creatingRemedial ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Sparkles className="h-3.5 w-3.5" />
+                    )}
+                    Tạo Đề Ôn Lại Top Câu Hay Sai
+                  </button>
+                </div>
                 <div className="space-y-3">
                   {hardest.map((item) => (
                     <div
@@ -938,6 +1268,13 @@ export function ExamAnalyticsPage() {
           </div>
         )}
       </div>
+
+      <ExamVariantExportModal
+        open={variantModalOpen}
+        onClose={() => setVariantModalOpen(false)}
+        examId={id}
+        examTitle={data.title || data.exam_title || 'Đề thi'}
+      />
     </Layout>
   );
 }

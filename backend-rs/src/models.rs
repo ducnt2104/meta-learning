@@ -217,6 +217,29 @@ pub struct Classroom {
 // QUESTIONS & EXAMS
 // =========================================================================
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct ReadingPassage {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub media_urls: Vec<String>,
+    #[serde(default)]
+    pub question_indices: Vec<usize>,
+}
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Question {
     #[serde(default)]
@@ -225,7 +248,7 @@ pub struct Question {
     pub content: String,
     #[serde(default)]
     pub options: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub correct_index: usize,
     #[serde(default)]
     pub explanation: String,
@@ -235,6 +258,10 @@ pub struct Question {
     pub difficulty: String,
     #[serde(default)]
     pub image_url: Option<String>,
+    #[serde(default)]
+    pub media_urls: Vec<String>,
+    #[serde(default)]
+    pub passage_id: Option<String>,
     // Exam Engine v2 (all defaulted for 100% backward compatibility)
     #[serde(default)]
     pub question_type: QuestionType,
@@ -313,6 +340,8 @@ impl Question {
             topic_tag,
             difficulty,
             image_url,
+            media_urls: Vec::new(),
+            passage_id: None,
             question_type: QuestionType::McqSingle,
             section: ExamSection::PartI,
             points_centi: None,
@@ -348,6 +377,10 @@ pub struct PublicQuestion {
     pub difficulty: String,
     #[serde(default)]
     pub image_url: Option<String>,
+    #[serde(default)]
+    pub media_urls: Vec<String>,
+    #[serde(default)]
+    pub passage_id: Option<String>,
     #[serde(default)]
     pub question_type: QuestionType,
     #[serde(default)]
@@ -401,6 +434,10 @@ pub struct QuestionBankItem {
     pub cognitive_level: CognitiveLevel,
     #[serde(default)]
     pub image_url: Option<String>,
+    #[serde(default)]
+    pub media_urls: Vec<String>,
+    #[serde(default)]
+    pub passage_id: Option<String>,
     #[serde(default)]
     pub question_type: QuestionType,
     #[serde(default)]
@@ -500,6 +537,16 @@ pub struct Exam {
     pub is_published: bool,
     #[serde(default)]
     pub questions: Vec<Question>,
+    #[serde(default)]
+    pub passages: Vec<ReadingPassage>,
+    #[serde(default)]
+    pub organization: String,
+    #[serde(default)]
+    pub school_year: String,
+    #[serde(default)]
+    pub original_code: String,
+    #[serde(default)]
+    pub section_scores: std::collections::BTreeMap<String, f64>,
     // Exam Engine v2 fields
     #[serde(default = "default_schema_v1")]
     pub schema_version: u32,
@@ -1376,5 +1423,58 @@ mod tests {
         })
         .expect("manifest bson legacy string");
         assert_eq!(manifest_str.normalized_keywords, vec!["parabol", "bac", "2"]);
+    }
+
+    #[test]
+    fn reading_passage_and_legacy_exam_without_new_fields_deserialize_cleanly() {
+        // Legacy exam JSON missing passages, organization, school_year, original_code, passage_id, media_urls
+        let legacy_exam_json = serde_json::json!({
+            "id": "ex-legacy-1",
+            "title": "Đề cũ",
+            "creator_id": "u1",
+            "share_code": "LEGACY01",
+            "questions": [{
+                "id": "q1",
+                "content": "1 + 1 = ?",
+                "options": ["1", "2", "3", "4"],
+                "correct_index": 1
+            }],
+            "created_at": "2025-01-01T00:00:00Z",
+            "updated_at": "2025-01-01T00:00:00Z"
+        });
+        let legacy_exam: Exam =
+            serde_json::from_value(legacy_exam_json).expect("legacy exam must deserialize");
+        assert!(legacy_exam.passages.is_empty());
+        assert!(legacy_exam.organization.is_empty());
+        assert!(legacy_exam.school_year.is_empty());
+        assert!(legacy_exam.original_code.is_empty());
+        assert_eq!(legacy_exam.questions[0].passage_id, None);
+        assert!(legacy_exam.questions[0].media_urls.is_empty());
+
+        // Rich exam with ReadingPassage round-trips cleanly
+        let passage = ReadingPassage {
+            id: "p1".to_string(),
+            title: "Đọc đoạn văn và trả lời từ câu 1 đến câu 3".to_string(),
+            content: "Nội dung đoạn văn đọc hiểu...".to_string(),
+            media_urls: vec!["/api/media/img-1".to_string()],
+            question_indices: vec![0, 1, 2],
+        };
+        let encoded = serde_json::to_value(&passage).expect("serialize passage");
+        let decoded: ReadingPassage =
+            serde_json::from_value(encoded).expect("deserialize passage");
+        assert_eq!(decoded, passage);
+
+        // Explicit JSON null for `correct_index` (e.g., Part II/III/IV or unresolved AST draft) defaults to 0 instead of HTTP 422
+        let null_idx_q: Question = serde_json::from_value(serde_json::json!({
+            "id": "q-short-1",
+            "section": "PART_III",
+            "question_type": "SHORT_ANSWER",
+            "content": "Kết quả 2 + 3 = ?",
+            "correct_index": null,
+            "accepted_answers": ["5"]
+        }))
+        .expect("question with null correct_index should deserialize cleanly");
+        assert_eq!(null_idx_q.correct_index, 0);
+        assert_eq!(null_idx_q.accepted_answers, vec!["5"]);
     }
 }

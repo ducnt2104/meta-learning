@@ -99,8 +99,8 @@ impl AppCache {
                 .time_to_live(Duration::from_secs(60))
                 .build(),
             ai_cache: Cache::builder()
-                .max_capacity(100)
-                .time_to_live(Duration::from_secs(900))
+                .max_capacity(500)
+                .time_to_live(Duration::from_secs(1800))
                 .build(),
             ai_diagnostic_cache: Cache::builder()
                 .max_capacity(150)

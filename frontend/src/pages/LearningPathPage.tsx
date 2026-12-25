@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Link, useLocation, useParams } from 'react-router-dom';
+import { Link, useLocation, useNavigate, useParams } from 'react-router-dom';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -28,11 +28,12 @@ import { useToast } from '@/contexts/ToastContext';
 import { awardMetaLearnCoin } from '@/contexts/EconomyContext';
 import {
   api,
+  ApiError,
   generateModuleMindmap,
   generateModulesStream,
   getSocraticHint,
 } from '@/lib/api';
-import { getGuestSessionId, getLocalLearningPath, saveLocalLearningPath } from '@/lib/indexedDb';
+import { getLocalLearningPath, saveLocalLearningPath } from '@/lib/indexedDb';
 import { formatScore, optionLetter } from '@/lib/format';
 import type {
   DiagnosticLayerItem,
@@ -124,12 +125,14 @@ function LayerCard({
 export function LearningPathPage() {
   const { pathId } = useParams<{ pathId: string }>();
   const location = useLocation();
-  const { user } = useAuth();
+  const navigate = useNavigate();
+  const { user, isAuthenticated } = useAuth();
   const toast = useToast();
   const navState = (location.state || {}) as { autoStream?: boolean; anonymousAuthor?: boolean };
 
   const [path, setPath] = useState<LearningPath | null>(null);
   const [loading, setLoading] = useState(true);
+  const [authRequired, setAuthRequired] = useState(false);
   const [activeModId, setActiveModId] = useState<string | null>(null);
   const [generatingLabId, setGeneratingLabId] = useState<string | null>(null);
   const [regeneratingLessonId, setRegeneratingLessonId] = useState<string | null>(null);
@@ -163,8 +166,18 @@ export function LearningPathPage() {
 
   useEffect(() => () => streamAbortRef.current?.abort(), []);
 
+  const requireSignedIn = useCallback(
+    (actionLabel: string): boolean => {
+      if (isAuthenticated) return true;
+      toast.info(`Vui lòng đăng nhập tài khoản để ${actionLabel}.`);
+      navigate('/login', { state: { from: location.pathname } });
+      return false;
+    },
+    [isAuthenticated, toast, navigate, location.pathname]
+  );
+
   useEffect(() => {
-    if (!path?.id || !activeModId || !path.modules?.length) return;
+    if (!isAuthenticated || !path?.id || !activeModId || !path.modules?.length) return;
     const idx = path.modules.findIndex((m) => m.id === activeModId);
     if (idx >= 0 && idx + 1 < path.modules.length) {
       api
@@ -173,7 +186,7 @@ export function LearningPathPage() {
           console.warn('Background module prefetch skipped:', err);
         });
     }
-  }, [path?.id, activeModId, path?.modules]);
+  }, [isAuthenticated, path?.id, activeModId, path?.modules]);
 
   useEffect(() => {
     if (!previewAsset) return;
@@ -194,6 +207,7 @@ export function LearningPathPage() {
 
   const handleStreamEnrichModules = useCallback(
     async (targetPathId: string) => {
+      if (!requireSignedIn('biên soạn và cập nhật bài học AI')) return;
       streamAbortRef.current?.abort();
       const ctrl = new AbortController();
       streamAbortRef.current = ctrl;
@@ -210,7 +224,6 @@ export function LearningPathPage() {
         await generateModulesStream(
           targetPathId,
           {
-            guest_session_id: getGuestSessionId(),
             anonymous_author: anonymousShare,
           },
           (ev) => {
@@ -309,7 +322,7 @@ export function LearningPathPage() {
         setStreamingModules(false);
       }
     },
-    [anonymousShare, toast, activeModId]
+    [anonymousShare, toast, activeModId, requireSignedIn]
   );
 
   useEffect(() => {
@@ -317,18 +330,29 @@ export function LearningPathPage() {
     let active = true;
     (async () => {
       setLoading(true);
+      setAuthRequired(false);
       const local = await getLocalLearningPath(pathId);
       let loaded: LearningPath | null = local;
-      try {
-        const remote = await api.get<LearningPath>(`/api/learning/paths/${pathId}`);
-        if (remote && remote.id) {
-          loaded = remote;
-          await saveLocalLearningPath(remote);
+      let needsLogin = false;
+
+      if (!isAuthenticated) {
+        needsLogin = !loaded;
+      } else {
+        try {
+          const remote = await api.get<LearningPath>(`/api/learning/paths/${pathId}`);
+          if (remote && remote.id) {
+            loaded = remote;
+            await saveLocalLearningPath(remote);
+          }
+        } catch (err) {
+          if (err instanceof ApiError && err.status === 401) {
+            needsLogin = !loaded;
+          }
         }
-      } catch {
-        // local fallback cleanly
       }
+
       if (active) {
+        setAuthRequired(needsLogin);
         setPath(loaded);
         setRelatedMatches((loaded?.related_library_assets || []).filter((m) => m.score >= 50));
         const isModDone = (m: LearningModule) => Boolean(m.completed || m.status === 'completed');
@@ -337,7 +361,7 @@ export function LearningPathPage() {
         setActiveModId(firstUnlocked?.id || null);
         setLoading(false);
 
-        if (loaded && (!loaded.modules || loaded.modules.length === 0)) {
+        if (isAuthenticated && loaded && (!loaded.modules || loaded.modules.length === 0)) {
           handleStreamEnrichModules(loaded.id);
         }
       }
@@ -346,10 +370,10 @@ export function LearningPathPage() {
       active = false;
       labMatchReqRef.current += 1;
     };
-  }, [pathId, handleStreamEnrichModules]);
+  }, [pathId, isAuthenticated, handleStreamEnrichModules]);
 
   const handleGenerateMindmap = async (mod: LearningModule) => {
-    if (!path) return;
+    if (!path || !requireSignedIn('tạo sơ đồ tư duy AI')) return;
     setRegeneratingMindmapId(mod.id);
     try {
       const res = await generateModuleMindmap(path.id, mod.id);
@@ -399,7 +423,7 @@ export function LearningPathPage() {
   };
 
   const handleGenerateLab = async (mod: LearningModule, forceRegenerate = false) => {
-    if (!path) return;
+    if (!path || !requireSignedIn('tạo mô phỏng tương tác')) return;
     const reqToken = ++labMatchReqRef.current;
     setGeneratingLabId(mod.id);
     setRelatedMatches([]);
@@ -431,7 +455,6 @@ export function LearningPathPage() {
         related_library_assets?: LibraryMatchItem[];
         path?: LearningPath;
       }>(`/api/learning/paths/${path.id}/modules/${mod.id}/generate-lab`, {
-        guest_session_id: getGuestSessionId(),
         force_regenerate: forceRegenerate,
       });
 
@@ -482,12 +505,12 @@ export function LearningPathPage() {
   };
 
   const handleRegenerateLesson = async (mod: LearningModule) => {
-    if (!path) return;
+    if (!path || !requireSignedIn('tạo lại bài giảng AI')) return;
     setRegeneratingLessonId(mod.id);
     try {
       const updatedPath = await api.post<LearningPath>(
         `/api/learning/paths/${path.id}/modules/${mod.id}/regenerate-lesson`,
-        { guest_session_id: getGuestSessionId(), force_regenerate: true, anonymous_author: anonymousShare }
+        { force_regenerate: true, anonymous_author: anonymousShare }
       );
       setPath(updatedPath);
       await saveLocalLearningPath(updatedPath);
@@ -524,7 +547,7 @@ export function LearningPathPage() {
   };
 
   const handleCompleteModule = async (mod: LearningModule) => {
-    if (!path) return;
+    if (!path || !requireSignedIn('lưu tiến độ hoàn thành bài học')) return;
     const modAns = miniAnswers[mod.id] || {};
     const questions = mod.mini_check || [];
     if (questions.length > 0 && Object.keys(modAns).length < questions.length) {
@@ -539,7 +562,6 @@ export function LearningPathPage() {
       const res = await api.post<LearningPath & { path?: LearningPath; score?: number }>(
         `/api/learning/paths/${path.id}/modules/${mod.id}/complete`,
         {
-          guest_session_id: getGuestSessionId(),
           anonymous_author: anonymousShare,
           mini_check_answers: questions.map((q) => ({
             question_id: q.id,
@@ -594,12 +616,37 @@ export function LearningPathPage() {
   }
 
   if (!path) {
+    if (authRequired || !isAuthenticated) {
+      return (
+        <Layout>
+          <EmptyState
+            icon={Lock}
+            title="Đăng nhập để xem lộ trình học"
+            description="Lộ trình học cá nhân hóa được bảo vệ theo tài khoản của bạn. Vui lòng đăng nhập để tiếp tục."
+            action={
+              <div className="flex flex-wrap justify-center gap-2">
+                <Link
+                  to="/login"
+                  state={{ from: location.pathname }}
+                  className="btn-accent"
+                >
+                  Đăng nhập để tiếp tục
+                </Link>
+                <Link to="/learn" className="btn-secondary">
+                  <ArrowLeft className="h-4 w-4" /> Quay lại Học thích ứng
+                </Link>
+              </div>
+            }
+          />
+        </Layout>
+      );
+    }
     return (
       <Layout>
         <EmptyState
           icon={Brain}
           title="Không tìm thấy lộ trình học"
-          description="Lộ trình có thể đã bị xóa hoặc nằm trên thiết bị khác."
+          description="Lộ trình có thể đã bị xóa hoặc thuộc tài khoản khác."
           action={
             <Link to="/learn" className="btn-primary">
               <ArrowLeft className="h-4 w-4" /> Tạo lộ trình mới

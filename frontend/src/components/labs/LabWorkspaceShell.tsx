@@ -352,7 +352,7 @@ export const LabWorkspaceShell: React.FC<LabWorkspaceShellProps> = ({
         await saveLabOffline(item);
         onOfflineChanged?.(item.id, true);
         audio?.playSfx('click');
-        toast.success('Đã lưu mô phỏng vào IndexedDB để dùng ngoại tuyến!');
+        toast.success('Đã lưu mô phỏng trên thiết bị để dùng khi không có mạng!');
       }
     } finally {
       setSavingOffline(false);

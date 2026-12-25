@@ -4,11 +4,11 @@ use crate::access::{
     ReviewAccessLevel,
 };
 use crate::auth::{
-    extract_guest_header, generate_share_code_8_12, generate_short_code, normalize_custom_code,
-    AuthUser, OptionalAuthUser,
+    generate_share_code_8_12, generate_short_code, normalize_custom_code, AuthUser,
+    OptionalAuthUser,
 };
 use crate::docx_parser::{
-    compute_missing_fields, convert_doc_to_docx_if_available, inspect_zip_kind, is_legacy_doc,
+    convert_doc_to_docx_if_available, finalize_preview_metrics, inspect_zip_kind, is_legacy_doc,
     parse_docx_smart, parse_image_with_vision, parse_json_exam_smart, parse_plain_text_smart,
     parse_with_ai_chunked, parse_xlsx_smart, parse_zip_bundle_smart, ImportPreviewResult,
     ParsedExamMetadata,
@@ -19,7 +19,9 @@ use crate::gemini::{strip_json_fences, wrap_untrusted_input};
 use crate::http_cache::{json_response_with_etag, CachePolicy};
 use crate::leaderboard::{build_azota_leaderboard_v2, AzotaLeaderboardResponse};
 use crate::matrix::{generate_static_sub_exams, sample_questions_by_matrix};
-use crate::media::{load_media, save_media};
+use crate::media::{
+    decode_exam_media_data_url, load_media, save_media, validate_exam_image_bytes,
+};
 use crate::models::{
     compute_sm2_next, now_iso, AnswerEntry, AttemptSnapshot, CheatLogEntry, CognitiveLevel, Exam,
     ExamAttempt, ExamMatrix, ExamMode, ExamSection, GradedBy, GradingStatus, LeaderboardMode,
@@ -27,11 +29,11 @@ use crate::models::{
     QuestionType, ReviewPolicy, Role, RubricCriterion, ScoringRule, SharedMistakeDeck,
     SharedMistakeQuestion, SubExam, Submission, TrueFalseSubItem, Visibility,
 };
-use crate::pagination::compute_total_pages;
+use crate::pagination::{compute_total_pages, PageQuery, PageResponse};
 use crate::routes::exams::{
-    bank_item_to_question, exam_to_public_meta, find_owned_exam, load_exam_by_code_cached,
-    sanitize_questions, serialize_rich_submission_detail, snapshot_q_to_started, start_exam_inner,
-    unique_share_code, StartExamRequest,
+    bank_item_to_question, build_remedial_practice_exam, exam_to_public_meta, find_owned_exam,
+    load_exam_by_code_cached, sanitize_questions, serialize_rich_submission_detail,
+    snapshot_q_to_started, start_exam_inner, unique_share_code, StartExamRequest,
 };
 use crate::scoring::{
     centi_to_points, is_short_answer_match, points_to_centi, recompute_submission_totals,
@@ -123,7 +125,7 @@ pub async fn get_exam_take(
 
 pub async fn start_exam_by_id(
     State(state): State<AppState>,
-    opt_auth: OptionalAuthUser,
+    auth: AuthUser,
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<StartExamRequest>,
@@ -147,7 +149,7 @@ pub async fn start_exam_by_id(
     if exam.deleted_at.is_some() {
         return Err(AppError::gone("EXAM_DELETED", "Đề thi này đã bị xóa."));
     }
-    start_exam_inner(&state, &db, exam, opt_auth, headers, req).await
+    start_exam_inner(&state, &db, exam, auth, headers, req).await
 }
 
 #[derive(Deserialize)]
@@ -162,7 +164,7 @@ pub struct AutosaveRequest {
 
 pub async fn autosave_attempt(
     State(state): State<AppState>,
-    opt_auth: OptionalAuthUser,
+    auth: AuthUser,
     Path(attempt_id): Path<String>,
     Json(req): Json<AutosaveRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
@@ -172,7 +174,7 @@ pub async fn autosave_attempt(
         .find_one(doc! { "attempt_id": attempt_id.trim() })
         .await?
         .ok_or_else(|| AppError::not_found("Không tìm thấy phiên làm bài."))?;
-    ensure_attempt_owner(&attempt, opt_auth.0.as_ref())?;
+    ensure_attempt_owner(&attempt, &auth.user)?;
     if attempt.submitted {
         return Err(AppError::conflict("Phiên làm bài đã được nộp."));
     }
@@ -203,24 +205,22 @@ pub async fn autosave_attempt(
     Ok(Json(json!({ "ok": true, "saved_at_ms": now_ms })))
 }
 
-fn ensure_attempt_owner(attempt: &ExamAttempt, user: Option<&crate::models::User>) -> AppResult<()> {
-    if let Some(ref sid) = attempt.student_id {
-        let allowed = user
-            .map(|u| u.id == *sid || u.role == Role::Admin)
-            .unwrap_or(false);
-        if !allowed {
-            return Err(AppError::forbidden(
-                "ATTEMPT_FORBIDDEN",
-                "Bạn không có quyền truy cập phiên làm bài của người khác.",
-            ));
-        }
+fn ensure_attempt_owner(attempt: &ExamAttempt, user: &crate::models::User) -> AppResult<()> {
+    if user.role == Role::Admin {
+        return Ok(());
     }
-    Ok(())
+    if attempt.student_id.as_deref() == Some(user.id.as_str()) {
+        return Ok(());
+    }
+    Err(AppError::forbidden(
+        "ATTEMPT_FORBIDDEN",
+        "Bạn không có quyền truy cập phiên làm bài của người khác.",
+    ))
 }
 
 pub async fn resume_attempt(
     State(state): State<AppState>,
-    opt_auth: OptionalAuthUser,
+    auth: AuthUser,
     Path(attempt_id): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
     let db = state.db.get().await?;
@@ -229,7 +229,7 @@ pub async fn resume_attempt(
         .find_one(doc! { "attempt_id": attempt_id.trim() })
         .await?
         .ok_or_else(|| AppError::not_found("Không tìm thấy phiên làm bài."))?;
-    ensure_attempt_owner(&attempt, opt_auth.0.as_ref())?;
+    ensure_attempt_owner(&attempt, &auth.user)?;
     if attempt.submitted {
         return Err(AppError::conflict("Phiên làm bài đã được nộp trước đó."));
     }
@@ -278,6 +278,7 @@ pub async fn resume_attempt(
         "restart_numbering_per_part": snap.restart_numbering_per_part,
         "total_score_centi": total_score_centi,
         "anti_cheat_config": exam.anti_cheat_config,
+        "passages": snap.passages,
         "questions": started_questions,
         "draft_answers": attempt.draft_answers,
         "draft_timings": attempt.draft_timings,
@@ -295,7 +296,7 @@ pub struct CheatLogRequest {
 
 pub async fn log_cheat_event(
     State(state): State<AppState>,
-    opt_auth: OptionalAuthUser,
+    auth: AuthUser,
     Path(attempt_id): Path<String>,
     Json(req): Json<CheatLogRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
@@ -305,21 +306,23 @@ pub async fn log_cheat_event(
         .find_one(doc! { "attempt_id": attempt_id.trim() })
         .await?
         .ok_or_else(|| AppError::not_found("Không tìm thấy phiên làm bài."))?;
-    ensure_attempt_owner(&attempt, opt_auth.0.as_ref())?;
+    ensure_attempt_owner(&attempt, &auth.user)?;
     let exam = db
         .collection::<Exam>("exams")
         .find_one(doc! { "id": &attempt.exam_id })
         .await?;
 
     let now_ms = chrono::Utc::now().timestamp_millis();
+    let clean_event_type: String = req.event_type.trim().chars().take(60).collect();
+    let clean_detail: String = req.detail.trim().chars().take(240).collect();
     let entry = CheatLogEntry {
         id: Uuid::new_v4().to_string(),
         attempt_id: attempt.attempt_id.clone(),
         exam_id: attempt.exam_id.clone(),
         student_id: attempt.student_id.clone(),
         student_name: attempt.student_name.clone(),
-        event_type: req.event_type.trim().chars().take(60).collect(),
-        detail: req.detail.trim().chars().take(240).collect(),
+        event_type: clean_event_type.clone(),
+        detail: clean_detail.clone(),
         timestamp_ms: now_ms,
         timestamp_iso: now_iso(),
     };
@@ -334,6 +337,20 @@ pub async fn log_cheat_event(
             doc! { "$set": { "cheat_violation_count": next_count as i64 } },
         )
         .await?;
+
+    // Broadcast into live ProctorHub so teachers watching in real time receive
+    // offline-flushed or WS-dropped REST violations immediately!
+    state.proctor_hub.record_rest_violation(
+        &attempt.exam_id,
+        &attempt.attempt_id,
+        attempt.student_id.clone(),
+        attempt.student_name.clone(),
+        attempt.class_name.clone(),
+        next_count,
+        &clean_event_type,
+        &clean_detail,
+        now_ms,
+    );
 
     let should_auto_submit = exam
         .as_ref()
@@ -367,10 +384,17 @@ pub struct CheckPracticeRequest {
 
 pub async fn check_practice_question(
     State(state): State<AppState>,
+    auth: AuthUser,
     Path(attempt_id): Path<String>,
     Json(req): Json<CheckPracticeRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
     let db = state.db.get().await?;
+    let attempt = db
+        .collection::<ExamAttempt>("exam_attempts")
+        .find_one(doc! { "attempt_id": attempt_id.trim() })
+        .await?
+        .ok_or_else(|| AppError::not_found("Không tìm thấy phiên làm bài."))?;
+    ensure_attempt_owner(&attempt, &auth.user)?;
     let snap = db
         .collection::<AttemptSnapshot>("attempt_snapshots")
         .find_one(doc! { "attempt_id": attempt_id.trim() })
@@ -436,8 +460,7 @@ pub async fn check_practice_question(
 
 pub async fn get_submission_review(
     State(state): State<AppState>,
-    opt_auth: OptionalAuthUser,
-    headers: axum::http::HeaderMap,
+    auth: AuthUser,
     Path(submission_id): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
     let db = state.db.get().await?;
@@ -462,71 +485,43 @@ pub async fn get_submission_review(
         None
     };
 
-    let is_owner_or_admin = opt_auth
-        .0
-        .as_ref()
-        .map(|u| {
-            u.role == Role::Admin
-                || exam_opt
-                    .as_ref()
-                    .map(|e| can_manage_exam(e, u))
-                    .unwrap_or(false)
-        })
-        .unwrap_or(false);
+    let is_owner_or_admin = auth.user.role == Role::Admin
+        || exam_opt
+            .as_ref()
+            .map(|e| can_manage_exam(e, &auth.user))
+            .unwrap_or(false);
 
     // Strict RBAC: Submission student owner OR Exam owner OR Admin ONLY
-    // (For legacy guest submissions with `student_id == None`, allow matching `x-guest-session-id` or Exam owner/Admin).
-    if !is_owner_or_admin {
-        if let Some(ref sub_sid) = sub.student_id {
-            let caller = opt_auth.0.as_ref().ok_or_else(|| {
-                AppError::unauthorized("Vui lòng đăng nhập để xem lại bài làm này.")
-            })?;
-            if &caller.id != sub_sid {
-                return Err(AppError::forbidden(
-                    "FORBIDDEN",
-                    "Bạn chỉ có quyền xem lại bài làm của chính mình.",
-                ));
-            }
-        } else {
-            let caller_guest = extract_guest_header(&headers);
-            let guest_matches = sub
-                .guest_session_id
-                .as_deref()
-                .zip(caller_guest.as_deref())
-                .is_some_and(|(a, b)| !a.is_empty() && a == b);
-            if !guest_matches {
-                return Err(AppError::forbidden(
-                    "FORBIDDEN",
-                    "Bạn không có quyền xem lại bài nộp này.",
-                ));
-            }
-        }
+    // (Historical legacy submissions without student_id remain accessible to Exam owner/Admin).
+    if !is_owner_or_admin && sub.student_id.as_deref() != Some(auth.user.id.as_str()) {
+        return Err(AppError::forbidden(
+            "FORBIDDEN",
+            "Bạn chỉ có quyền xem lại bài làm của chính mình.",
+        ));
     }
 
     // Batch-check which questions in this submission are already in the viewer's Mistake Notebook (1 query!)
     let mut in_mistake_qids: std::collections::HashSet<String> = std::collections::HashSet::new();
-    if let Some(ref viewer) = opt_auth.0 {
-        let qids: Vec<String> = sub
-            .question_results
-            .iter()
-            .map(|r| r.question_id.clone())
-            .filter(|s| !s.is_empty())
-            .collect();
-        if !qids.is_empty() {
-            if let Ok(cur) = db
-                .collection::<Document>("mistake_notebook")
-                .find(doc! {
-                    "user_id": &viewer.id,
-                    "question_id": { "$in": &qids },
-                })
-                .projection(doc! { "question_id": 1, "_id": 0 })
-                .await
-            {
-                if let Ok(docs) = cur.try_collect::<Vec<Document>>().await {
-                    for d in docs {
-                        if let Ok(qid) = d.get_str("question_id") {
-                            in_mistake_qids.insert(qid.to_string());
-                        }
+    let qids: Vec<String> = sub
+        .question_results
+        .iter()
+        .map(|r| r.question_id.clone())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !qids.is_empty() {
+        if let Ok(cur) = db
+            .collection::<Document>("mistake_notebook")
+            .find(doc! {
+                "user_id": &auth.user.id,
+                "question_id": { "$in": &qids },
+            })
+            .projection(doc! { "question_id": 1, "_id": 0 })
+            .await
+        {
+            if let Ok(docs) = cur.try_collect::<Vec<Document>>().await {
+                for d in docs {
+                    if let Ok(qid) = d.get_str("question_id") {
+                        in_mistake_qids.insert(qid.to_string());
                     }
                 }
             }
@@ -543,29 +538,39 @@ pub async fn get_submission_review(
         .map(|s| s.questions.iter().map(|q| (q.id.as_str(), q)).collect())
         .unwrap_or_default();
 
+    let mut hydrated_details: Vec<crate::models::SubmissionDetail> =
+        Vec::with_capacity(sub.question_results.len());
     let rich_details: Vec<serde_json::Value> = sub
         .question_results
         .iter()
         .enumerate()
         .map(|(idx, d)| {
             let mut hydrated = d.clone();
-            if hydrated.content.trim().is_empty() {
-                if let Some(sq) = snap_q_map.get(d.question_id.as_str()) {
+            if let Some(sq) = snap_q_map.get(d.question_id.as_str()) {
+                if hydrated.content.trim().is_empty() {
                     hydrated.content = sq.content.clone();
-                    if hydrated.options.is_empty() {
-                        hydrated.options = sq.options.clone();
-                    }
-                    if hydrated.explanation.trim().is_empty() {
-                        hydrated.explanation = sq.explanation.clone();
-                    }
-                } else if let Some(eq) = exam_q_map.get(d.question_id.as_str()) {
+                }
+                if hydrated.options.is_empty() {
+                    hydrated.options = sq.options.clone();
+                }
+                if hydrated.explanation.trim().is_empty() {
+                    hydrated.explanation = sq.explanation.clone();
+                }
+                if hydrated.topic_tag.trim().is_empty() && !sq.topic_tag.trim().is_empty() {
+                    hydrated.topic_tag = sq.topic_tag.clone();
+                }
+            } else if let Some(eq) = exam_q_map.get(d.question_id.as_str()) {
+                if hydrated.content.trim().is_empty() {
                     hydrated.content = eq.content.clone();
-                    if hydrated.options.is_empty() {
-                        hydrated.options = eq.options.clone();
-                    }
-                    if hydrated.explanation.trim().is_empty() {
-                        hydrated.explanation = eq.explanation.clone();
-                    }
+                }
+                if hydrated.options.is_empty() {
+                    hydrated.options = eq.options.clone();
+                }
+                if hydrated.explanation.trim().is_empty() {
+                    hydrated.explanation = eq.explanation.clone();
+                }
+                if hydrated.topic_tag.trim().is_empty() && !eq.topic_tag.trim().is_empty() {
+                    hydrated.topic_tag = eq.topic_tag.clone();
                 }
             }
             let (user_ans_str, correct_ans_str) =
@@ -580,9 +585,16 @@ pub async fn get_submission_review(
                     json!(in_mistake_qids.contains(&hydrated.question_id)),
                 );
             }
+            hydrated_details.push(hydrated);
             obj
         })
         .collect();
+
+    let diagnostic_report = crate::analytics::compute_diagnostic_gap_report(
+        &hydrated_details,
+        &sub.question_timings,
+        sub.duration_ms,
+    );
 
     let exam_code = if !sub.share_code.trim().is_empty() {
         sub.share_code.clone()
@@ -617,6 +629,7 @@ pub async fn get_submission_review(
             "submitted_at": sub.submitted_at,
             "question_results": rich_details,
             "details": rich_details,
+            "diagnostic_report": diagnostic_report,
             "submission": sub_val,
         })));
     }
@@ -657,6 +670,7 @@ pub async fn get_submission_review(
                 "submitted_at": sub.submitted_at,
                 "question_results": rich_details,
                 "details": rich_details,
+                "diagnostic_report": diagnostic_report,
                 "submission": sub_val,
             })))
         }
@@ -699,6 +713,226 @@ pub async fn get_submission_review(
             "Giáo viên đã tắt chế độ xem lại bài làm cho đề thi này.",
         )),
     }
+}
+
+/// Pure RBAC guard for `POST /api/submissions/{id}/create-remedial-exam`:
+/// strictly allows ONLY the submission's student owner.
+pub fn ensure_submission_remedial_owner(
+    sub: &Submission,
+    user: &crate::models::User,
+) -> AppResult<()> {
+    if sub.student_id.as_deref() == Some(user.id.as_str()) {
+        Ok(())
+    } else {
+        Err(AppError::forbidden(
+            "FORBIDDEN",
+            "Bạn chỉ có thể tạo đề luyện riêng từ chính bài làm của mình.",
+        ))
+    }
+}
+
+fn snapshot_question_to_question(sq: &crate::models::QuestionSnapshot) -> Question {
+    Question {
+        id: sq.id.clone(),
+        content: sq.content.clone(),
+        options: sq.options.clone(),
+        correct_index: sq.correct_index,
+        explanation: sq.explanation.clone(),
+        topic_tag: sq.topic_tag.clone(),
+        difficulty: sq.difficulty.clone(),
+        image_url: sq.image_url.clone(),
+        media_urls: sq.media_urls.clone(),
+        passage_id: sq.passage_id.clone(),
+        question_type: sq.question_type,
+        section: sq.section,
+        points_centi: Some(sq.points_centi),
+        scoring_rule: Some(sq.scoring_rule.clone()),
+        pinned_option_indices: sq.pinned_option_indices.clone(),
+        true_false_items: sq.true_false_items.clone(),
+        accepted_answers: sq.accepted_answers.clone(),
+        numeric_tolerance: sq.numeric_tolerance,
+        unit: sq.unit.clone(),
+        sample_answer: sq.sample_answer.clone(),
+        rubric_criteria: sq.rubric_criteria.clone(),
+        rounding_step_centi: sq.rounding_step_centi,
+        allow_essay_images: sq.allow_essay_images,
+        cognitive_level: sq.cognitive_level,
+        chapter: sq.chapter.clone(),
+        tags: Vec::new(),
+        hint: sq.hint.clone(),
+        mermaid_diagram: sq.mermaid_diagram.clone(),
+        interactive_graph: sq.interactive_graph.clone(),
+    }
+}
+
+/// 1-click student remedial practice exam (`POST /api/submissions/{id}/create-remedial-exam`):
+/// creates a `PRIVATE` practice exam containing the student's wrong questions (and their linked `passages`).
+/// Submission student owner ONLY + respects `review_policy` so answers cannot leak while locked.
+pub async fn create_remedial_exam_from_submission(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(submission_id): Path<String>,
+) -> AppResult<Json<serde_json::Value>> {
+    let db = state.db.get().await?;
+    let sub = db
+        .collection::<Submission>("submissions")
+        .find_one(doc! { "id": submission_id.trim() })
+        .await?
+        .ok_or_else(|| AppError::not_found("Không tìm thấy bài nộp."))?;
+
+    ensure_submission_remedial_owner(&sub, &auth.user)?;
+
+    let exam_opt = db
+        .collection::<Exam>("exams")
+        .find_one(doc! { "id": &sub.exam_id })
+        .await?;
+    let snap_opt = if let Some(ref sid) = sub.snapshot_id.as_ref().or(sub.attempt_id.as_ref()) {
+        db.collection::<AttemptSnapshot>("attempt_snapshots")
+            .find_one(doc! { "attempt_id": sid })
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+
+    // Enforce review policy unless viewer also manages the parent exam
+    let can_bypass_policy = auth.user.role == Role::Admin
+        || exam_opt
+            .as_ref()
+            .map(|e| can_manage_exam(e, &auth.user))
+            .unwrap_or(false);
+    if !can_bypass_policy {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let (policy, avail_to_ms) = if let Some(ref exam) = exam_opt {
+            (
+                exam.review_policy,
+                crate::access::parse_iso_ms(exam.available_to.as_deref()),
+            )
+        } else if let Some(ref snap) = snap_opt {
+            (snap.review_policy, snap.available_to_ms)
+        } else {
+            (ReviewPolicy::ImmediateFull, None)
+        };
+        if evaluate_review_access(policy, avail_to_ms, now_ms) != ReviewAccessLevel::Full {
+            return Err(AppError::forbidden(
+                "REVIEW_LOCKED",
+                "Đề thi chưa mở xem lại chi tiết nên chưa thể tạo đề luyện câu sai.",
+            ));
+        }
+    }
+
+    // Collect wrong question IDs in submission order (deduplicated)
+    let mut wrong_ids: Vec<String> = Vec::new();
+    for r in &sub.question_results {
+        if !r.is_correct && !r.question_id.trim().is_empty() && !wrong_ids.contains(&r.question_id) {
+            wrong_ids.push(r.question_id.clone());
+        }
+    }
+    if wrong_ids.is_empty() {
+        return Err(AppError::validation(
+            "NO_WRONG_QUESTIONS",
+            "Tuyệt vời! Bạn không có câu sai nào trong bài làm này để tạo đề luyện lại.",
+        ));
+    }
+
+    let exam_q_map: HashMap<&str, &Question> = exam_opt
+        .as_ref()
+        .map(|e| e.questions.iter().map(|q| (q.id.as_str(), q)).collect())
+        .unwrap_or_default();
+    let snap_q_map: HashMap<&str, &crate::models::QuestionSnapshot> = snap_opt
+        .as_ref()
+        .map(|s| s.questions.iter().map(|q| (q.id.as_str(), q)).collect())
+        .unwrap_or_default();
+
+    let mut wrong_questions: Vec<Question> = Vec::with_capacity(wrong_ids.len());
+    for qid in &wrong_ids {
+        if let Some(sq) = snap_q_map.get(qid.as_str()) {
+            wrong_questions.push(snapshot_question_to_question(sq));
+        } else if let Some(eq) = exam_q_map.get(qid.as_str()) {
+            wrong_questions.push((*eq).clone());
+        }
+    }
+    if wrong_questions.is_empty() {
+        return Err(AppError::validation(
+            "NO_WRONG_QUESTIONS",
+            "Không thể khôi phục dữ liệu câu hỏi sai cho bài làm này.",
+        ));
+    }
+
+    let source_passages: &[crate::models::ReadingPassage] = snap_opt
+        .as_ref()
+        .filter(|s| !s.passages.is_empty())
+        .map(|s| s.passages.as_slice())
+        .or_else(|| exam_opt.as_ref().map(|e| e.passages.as_slice()))
+        .unwrap_or(&[]);
+
+    let exams_col = db.collection::<Exam>("exams");
+    let code = unique_share_code(&exams_col).await?;
+    let base_title = if sub.exam_title.trim().is_empty() {
+        exam_opt
+            .as_ref()
+            .map(|e| e.title.clone())
+            .unwrap_or_else(|| "Đề thi".to_string())
+    } else {
+        sub.exam_title.clone()
+    };
+    let title = format!("Luyện lại {} câu sai — {base_title}", wrong_questions.len());
+    let description = format!(
+        "Đề luyện tập cá nhân được tạo tự động từ {} câu trả lời sai trong bài làm \"{}\".",
+        wrong_questions.len(),
+        base_title
+    );
+    let subject = if !sub.subject.trim().is_empty() {
+        sub.subject.clone()
+    } else {
+        exam_opt
+            .as_ref()
+            .map(|e| e.subject.clone())
+            .unwrap_or_default()
+    };
+    let grade = exam_opt.as_ref().map(|e| e.grade.clone()).unwrap_or_default();
+    let grade_level = exam_opt
+        .as_ref()
+        .map(|e| e.grade_level.clone())
+        .unwrap_or_else(|| grade.clone());
+    let org = exam_opt
+        .as_ref()
+        .map(|e| e.organization.clone())
+        .unwrap_or_default();
+    let school_year = exam_opt
+        .as_ref()
+        .map(|e| e.school_year.clone())
+        .unwrap_or_default();
+
+    let remedial = build_remedial_practice_exam(
+        &auth.user,
+        title.clone(),
+        description,
+        subject,
+        grade,
+        grade_level,
+        org,
+        school_year,
+        code.clone(),
+        wrong_questions,
+        source_passages,
+        Some(sub.exam_id.clone()),
+    );
+    let exam_id = remedial.id.clone();
+    let q_count = remedial.questions.len();
+
+    exams_col.insert_one(&remedial).await?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "exam_id": exam_id,
+        "share_code": code,
+        "code": code,
+        "title": title,
+        "question_count": q_count,
+        "take_url": format!("/exam/{code}"),
+    })))
 }
 
 #[derive(Deserialize)]
@@ -908,6 +1142,101 @@ pub async fn upload_media(
         })));
     }
     Err(AppError::bad_request("Không tìm thấy trường tệp `file` trong yêu cầu."))
+}
+
+#[derive(Deserialize)]
+struct ExamMediaDataUrlRequest {
+    #[serde(alias = "dataUrl")]
+    data_url: String,
+    #[serde(default, alias = "file_name")]
+    filename: Option<String>,
+}
+
+/// Hardened authenticated exam figure upload (`POST /api/exams/media/upload`).
+/// Accepts EITHER `multipart/form-data` (`file`) OR JSON `{ data_url, filename? }`.
+/// Strictly whitelists `image/webp | image/png | image/jpeg` up to 5 MB decoded.
+pub async fn upload_exam_media(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    req: Request,
+) -> AppResult<Json<serde_json::Value>> {
+    let content_type = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let (file_name, canonical_mime, bytes) = if content_type.starts_with("multipart/form-data") {
+        let mut mp: Multipart = req
+            .extract()
+            .await
+            .map_err(|_| AppError::bad_request("Dữ liệu multipart tải ảnh không hợp lệ."))?;
+        let mut found: Option<(String, &'static str, Vec<u8>)> = None;
+        while let Some(field) = mp
+            .next_field()
+            .await
+            .map_err(|_| AppError::bad_request("Lỗi đọc trường tệp ảnh."))?
+        {
+            if field.name().unwrap_or("") != "file" {
+                continue;
+            }
+            let fname = field.file_name().unwrap_or("figure.webp").to_string();
+            let claimed_mime = field
+                .content_type()
+                .unwrap_or("application/octet-stream")
+                .to_string();
+            let data = field
+                .bytes()
+                .await
+                .map_err(|_| AppError::bad_request("Lỗi đọc nội dung tệp ảnh."))?;
+            let (mime, ext) = validate_exam_image_bytes(&claimed_mime, &data)?;
+            let safe_name = if fname.trim().is_empty() {
+                format!("figure.{ext}")
+            } else {
+                fname
+            };
+            found = Some((safe_name, mime, data.to_vec()));
+            break;
+        }
+        found.ok_or_else(|| {
+            AppError::bad_request("Không tìm thấy trường tệp `file` trong yêu cầu tải ảnh.")
+        })?
+    } else {
+        // Max ~7.5MB raw JSON body for a 5MB base64 data_url
+        let body = to_bytes(req.into_body(), 8 * 1024 * 1024)
+            .await
+            .map_err(|_| AppError::validation("MEDIA_TOO_LARGE", "Ảnh vượt quá dung lượng tối đa 5MB."))?;
+        let payload: ExamMediaDataUrlRequest = serde_json::from_slice(&body)
+            .map_err(|_| AppError::bad_request("JSON không hợp lệ (cần { data_url, filename? })."))?;
+        let (mime, ext, decoded) = decode_exam_media_data_url(&payload.data_url)?;
+        let fname = payload
+            .filename
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("figure.{ext}"));
+        (fname, mime, decoded)
+    };
+
+    let db = state.db.get().await?;
+    let saved = save_media(
+        &db,
+        &state.config,
+        Some(auth.user.id.clone()),
+        &file_name,
+        canonical_mime,
+        &bytes,
+    )
+    .await?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "id": saved.id,
+        "url": saved.url,
+        "mime": saved.mime_type,
+        "mime_type": saved.mime_type,
+        "size_bytes": saved.size_bytes,
+        "storage_backend": saved.storage_backend,
+    })))
 }
 
 pub async fn get_media(
@@ -1121,6 +1450,18 @@ pub async fn parse_exam_file_v2(
                             q.image_url = Some(real_url.clone());
                         }
                     }
+                    for u in &mut q.media_urls {
+                        if let Some(real_url) = url_remap.get(u) {
+                            *u = real_url.clone();
+                        }
+                    }
+                }
+                for p in &mut preview.passages {
+                    for u in &mut p.media_urls {
+                        if let Some(real_url) = url_remap.get(u) {
+                            *u = real_url.clone();
+                        }
+                    }
                 }
                 preview.media_assets = saved_assets;
                 preview.extracted_media_count = preview.media_assets.len();
@@ -1134,9 +1475,10 @@ pub async fn parse_exam_file_v2(
         match parse_with_ai_chunked(&state.gemini, &fallback_text).await {
             Ok(mut ai_res) => {
                 ai_res.metadata = preview.metadata.clone();
+                ai_res.passages = preview.passages;
                 ai_res.extracted_media_count = preview.extracted_media_count;
                 ai_res.media_assets = preview.media_assets;
-                ai_res.missing_fields = compute_missing_fields(&ai_res.metadata, &ai_res.questions);
+                finalize_preview_metrics(&mut ai_res);
                 preview = ai_res;
             }
             Err(msg) => {
@@ -1154,7 +1496,7 @@ pub async fn parse_exam_file_v2(
         }
     }
 
-    preview.missing_fields = compute_missing_fields(&preview.metadata, &preview.questions);
+    finalize_preview_metrics(&mut preview);
     Ok(Json(preview))
 }
 
@@ -1374,21 +1716,36 @@ pub struct UpdateBankRequest {
 pub async fn list_banks(
     State(state): State<AppState>,
     auth: AuthUser,
-) -> AppResult<Json<Vec<QuestionBank>>> {
+    Query(pq): Query<PageQuery>,
+) -> AppResult<Response> {
     let db = state.db.get().await?;
     let filter = if auth.user.role == Role::Admin {
         doc! {}
     } else {
         doc! { "$or": [{ "owner_id": &auth.user.id }, { "visibility": "PUBLIC_COMMUNITY" }] }
     };
-    let banks = db
-        .collection::<QuestionBank>("question_banks")
+    let col = db.collection::<QuestionBank>("question_banks");
+    if pq.is_explicit() {
+        let (page, limit, skip) = pq.resolve(24, 100);
+        let total = col.count_documents(filter.clone()).await?;
+        let banks = col
+            .find(filter)
+            .sort(doc! { "updated_at": -1 })
+            .skip(skip)
+            .limit(limit as i64)
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        return Ok(Json(PageResponse::new(banks, page, limit, total)).into_response());
+    }
+    let banks = col
         .find(filter)
         .sort(doc! { "updated_at": -1 })
+        .limit(200)
         .await?
         .try_collect::<Vec<_>>()
         .await?;
-    Ok(Json(banks))
+    Ok(Json(banks).into_response())
 }
 
 pub async fn create_bank(
@@ -1590,6 +1947,8 @@ pub struct BankQuestionFilter {
     pub cognitive_level: Option<String>,
     pub chapter: Option<String>,
     pub q: Option<String>,
+    pub page: Option<u64>,
+    pub limit: Option<u64>,
 }
 
 pub async fn list_bank_questions(
@@ -1597,7 +1956,7 @@ pub async fn list_bank_questions(
     auth: AuthUser,
     Path(bank_id): Path<String>,
     Query(filter_q): Query<BankQuestionFilter>,
-) -> AppResult<Json<Vec<QuestionBankItem>>> {
+) -> AppResult<Response> {
     let db = state.db.get().await?;
     let bank = db
         .collection::<QuestionBank>("question_banks")
@@ -1620,15 +1979,30 @@ pub async fn list_bank_questions(
     if let Some(search) = filter_q.q.as_deref().filter(|s| !s.trim().is_empty()) {
         filter.insert("content", doc! { "$regex": regex::escape(search.trim()), "$options": "i" });
     }
-    let items = db
-        .collection::<QuestionBankItem>("question_bank")
+    let col = db.collection::<QuestionBankItem>("question_bank");
+    if filter_q.page.is_some() || filter_q.limit.is_some() {
+        let page = filter_q.page.unwrap_or(1).max(1);
+        let limit = filter_q.limit.unwrap_or(50).clamp(1, 200);
+        let skip = page.saturating_sub(1).saturating_mul(limit);
+        let total = col.count_documents(filter.clone()).await?;
+        let items = col
+            .find(filter)
+            .sort(doc! { "created_at": -1, "id": -1 })
+            .skip(skip)
+            .limit(limit as i64)
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        return Ok(Json(PageResponse::new(items, page, limit, total)).into_response());
+    }
+    let items = col
         .find(filter)
-        .sort(doc! { "created_at": -1 })
+        .sort(doc! { "created_at": -1, "id": -1 })
         .limit(500)
         .await?
         .try_collect::<Vec<_>>()
         .await?;
-    Ok(Json(items))
+    Ok(Json(items).into_response())
 }
 
 #[derive(Deserialize)]
@@ -1675,6 +2049,8 @@ pub async fn import_questions_to_bank(
             difficulty: q.difficulty,
             cognitive_level: q.cognitive_level,
             image_url: q.image_url,
+            media_urls: q.media_urls,
+            passage_id: q.passage_id,
             question_type: q.question_type,
             section: q.section,
             points_centi: q.points_centi,
@@ -2160,21 +2536,36 @@ async fn resolve_optional_matrix_slug(
 pub async fn list_matrices(
     State(state): State<AppState>,
     auth: AuthUser,
-) -> AppResult<Json<Vec<ExamMatrix>>> {
+    Query(pq): Query<PageQuery>,
+) -> AppResult<Response> {
     let db = state.db.get().await?;
     let filter = if auth.user.role == Role::Admin {
         doc! {}
     } else {
         doc! { "$or": [{ "owner_id": &auth.user.id }, { "visibility": "PUBLIC_COMMUNITY" }] }
     };
-    let list = db
-        .collection::<ExamMatrix>("exam_matrices")
+    let col = db.collection::<ExamMatrix>("exam_matrices");
+    if pq.is_explicit() {
+        let (page, limit, skip) = pq.resolve(24, 100);
+        let total = col.count_documents(filter.clone()).await?;
+        let list = col
+            .find(filter)
+            .sort(doc! { "created_at": -1 })
+            .skip(skip)
+            .limit(limit as i64)
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        return Ok(Json(PageResponse::new(list, page, limit, total)).into_response());
+    }
+    let list = col
         .find(filter)
         .sort(doc! { "created_at": -1 })
+        .limit(200)
         .await?
         .try_collect::<Vec<_>>()
         .await?;
-    Ok(Json(list))
+    Ok(Json(list).into_response())
 }
 
 pub async fn get_matrix_by_id(
@@ -2732,6 +3123,11 @@ pub async fn create_exam_from_public_matrix(
         max_attempts: 0,
         is_published: true,
         questions: sanitized,
+        passages: Vec::new(),
+        organization: String::new(),
+        school_year: String::new(),
+        original_code: String::new(),
+        section_scores: Default::default(),
         schema_version: 2,
         visibility: Visibility::LinkOnly,
         exam_mode: ExamMode::Exam,
@@ -3286,6 +3682,11 @@ pub async fn create_mistake_review_exam(
         max_attempts: 0, // Unlimited for spaced repetition!
         is_published: true,
         questions,
+        passages: Vec::new(),
+        organization: String::new(),
+        school_year: String::new(),
+        original_code: String::new(),
+        section_scores: Default::default(),
         schema_version: 2,
         visibility: Visibility::Private,
         exam_mode: ExamMode::Practice,
@@ -3905,5 +4306,68 @@ mod tests {
         assert_eq!(int_fail, 1);
         assert_eq!(rep_fail, 0);
         assert!(ef_fail >= 1.3);
+    }
+
+    #[test]
+    fn submission_remedial_rbac_allows_only_submission_student_owner() {
+        let make_user = |id: &str, role: Role| crate::models::User {
+            id: id.into(),
+            username: id.into(),
+            email: format!("{id}@example.com"),
+            full_name: id.into(),
+            role,
+            password_hash: String::new(),
+            is_active: true,
+            email_verified: true,
+            education_level: "THPT".into(),
+            grade_level: "12".into(),
+            school_name: None,
+            muted_until_ms: None,
+            dashboard_layout: vec![],
+            token_version: 0,
+            created_at: now_iso(),
+            updated_at: now_iso(),
+        };
+        let sub = Submission {
+            id: "sub-1".into(),
+            exam_id: "ex-1".into(),
+            attempt_id: Some("att-1".into()),
+            exam_title: "Đề Toán".into(),
+            subject: "Toán".into(),
+            share_code: "TOAN1201".into(),
+            student_id: Some("stu-owner".into()),
+            guest_session_id: None,
+            student_name: "An".into(),
+            class_name: "12A1".into(),
+            answers: vec![],
+            question_timings: vec![],
+            score: 5.0,
+            correct_count: 1,
+            total_questions: 2,
+            time_spent_seconds: 60,
+            tab_switch_count: 0,
+            is_late: false,
+            client_id: None,
+            submitted_at: now_iso(),
+            schema_version: 2,
+            total_score_centi: Some(500),
+            max_score_centi: Some(1000),
+            duration_ms: 60_000,
+            submitted_at_ms: 1_000,
+            status: GradingStatus::Graded,
+            graded_by: GradedBy::Auto,
+            exam_mode: ExamMode::Exam,
+            sub_exam_code: None,
+            snapshot_id: Some("att-1".into()),
+            question_ids: vec![],
+            total_score_snapshot: Some(10.0),
+            section_scores: vec![],
+            question_results: vec![],
+            cheat_logs: vec![],
+        };
+
+        assert!(ensure_submission_remedial_owner(&sub, &make_user("stu-owner", Role::Student)).is_ok());
+        assert!(ensure_submission_remedial_owner(&sub, &make_user("stu-other", Role::Student)).is_err());
+        assert!(ensure_submission_remedial_owner(&sub, &make_user("teacher-1", Role::Teacher)).is_err());
     }
 }

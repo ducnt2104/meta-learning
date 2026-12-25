@@ -173,7 +173,7 @@ export function HistorySpacedRepTab({
               <p className="text-xs text-ink-secondary">
                 {isAuthenticated
                   ? `Bạn đang có ${dueCount} câu sai đến hạn ôn lại trên tổng số ${totalMistakes} câu trong Sổ tay câu sai.`
-                  : 'Đăng nhập để đồng bộ câu sai từ mọi bài thi và ôn tập thông minh theo thuật toán SM-2.'}
+                  : 'Đăng nhập để đồng bộ câu sai từ mọi bài thi và ôn tập lặp lại ngắt quãng thông minh.'}
               </p>
             </div>
           </div>

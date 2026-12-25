@@ -639,6 +639,8 @@ pub fn build_mistake_entry(
         topic_tag: q_snap.topic_tag.clone(),
         difficulty: q_snap.difficulty.clone(),
         image_url: q_snap.image_url.clone(),
+        media_urls: q_snap.media_urls.clone(),
+        passage_id: q_snap.passage_id.clone(),
         question_type: q_snap.question_type,
         section: q_snap.section,
         points_centi: Some(q_snap.points_centi),
@@ -1110,6 +1112,8 @@ mod tests {
             cognitive_level: CognitiveLevel::Apply,
             difficulty: "medium".to_string(),
             image_url: Some("/api/media/img-1".to_string()),
+            media_urls: vec![],
+            passage_id: None,
             mermaid_diagram: None,
             interactive_graph: None,
         };
@@ -1250,6 +1254,8 @@ mod tests {
             cognitive_level: CognitiveLevel::Understand,
             difficulty: "medium".into(),
             image_url: None,
+            media_urls: vec![],
+            passage_id: None,
             mermaid_diagram: None,
             interactive_graph: None,
         };

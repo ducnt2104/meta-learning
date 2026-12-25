@@ -632,6 +632,10 @@ pub struct QuestionSnapshot {
     #[serde(default)]
     pub image_url: Option<String>,
     #[serde(default)]
+    pub media_urls: Vec<String>,
+    #[serde(default)]
+    pub passage_id: Option<String>,
+    #[serde(default)]
     pub mermaid_diagram: Option<String>,
     #[serde(default)]
     pub interactive_graph: Option<InteractiveGraphSpec>,
@@ -663,6 +667,8 @@ pub struct AttemptSnapshot {
     pub restart_numbering_per_part: bool,
     #[serde(default)]
     pub total_score_centi: Option<i64>,
+    #[serde(default)]
+    pub passages: Vec<crate::models::ReadingPassage>,
     pub questions: Vec<QuestionSnapshot>,
     pub created_at_ms: i64,
 }

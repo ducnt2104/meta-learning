@@ -242,6 +242,8 @@ mod tests {
             cognitive_level: CognitiveLevel::HighApply,
             difficulty: "hard".into(),
             image_url: None,
+            media_urls: vec![],
+            passage_id: None,
             mermaid_diagram: None,
             interactive_graph: None,
         }

@@ -3,6 +3,7 @@ export * from './community';
 export * from './exams';
 import type {
   AntiCheatConfig,
+  AttemptAnswerState,
   BreakdownEntry,
   CheatLogEntry,
   CognitiveLevel,
@@ -129,6 +130,14 @@ export interface ClassItem {
   created_at?: string;
 }
 
+export interface ReadingPassage {
+  id: string;
+  title?: string;
+  content: string;
+  media_urls?: string[];
+  question_indices?: number[];
+}
+
 export interface Question {
   id: string;
   content: string;
@@ -139,6 +148,11 @@ export interface Question {
   topic_tag?: string;
   difficulty?: Difficulty;
   image_url?: string | null;
+  media_urls?: string[];
+  passage_id?: string | null;
+  confidence?: 'green' | 'yellow';
+  confidence_score?: number;
+  review_reasons?: string[];
   distractor_misconceptions?: Record<string, string>;
   subject?: string;
   question_type?: QuestionType;
@@ -209,6 +223,10 @@ export interface Exam {
   max_attempts?: number;
   settings?: ExamSettings;
   questions: Question[];
+  passages?: ReadingPassage[];
+  organization?: string;
+  school_year?: string;
+  original_code?: string;
   question_count?: number;
   submission_count?: number;
   is_published?: boolean;
@@ -254,6 +272,10 @@ export interface PublicExamResponse {
   settings?: ExamSettings;
   question_count: number;
   questions?: Question[];
+  passages?: ReadingPassage[];
+  organization?: string;
+  school_year?: string;
+  original_code?: string;
   schema_version?: number;
   visibility?: Visibility;
   exam_mode?: ExamMode;
@@ -294,6 +316,7 @@ export interface ExamStartResponse {
   total_score_centi?: number | null;
   anti_cheat_config?: AntiCheatConfig;
   questions: Question[];
+  passages?: ReadingPassage[];
   question_order?: string[];
   option_orders?: Record<string, number[]>;
 }
@@ -339,6 +362,7 @@ export interface SubmissionDetail {
   image_url?: string | null;
   mermaid_diagram?: string | null;
   interactive_graph?: InteractiveGraphSpec | null;
+  time_spent_ms?: number;
 }
 
 export interface SubmissionResult {
@@ -368,6 +392,7 @@ export interface SubmissionResult {
   section_scores?: SectionScoreSummary[];
   question_results?: SubmissionDetail[];
   details?: SubmissionDetail[];
+  diagnostic_report?: import('./exams').DiagnosticGapReport | null;
   cheat_logs?: CheatLogEntry[];
   submitted_at?: string;
   created_at?: string;
@@ -511,7 +536,6 @@ export interface LearningPath {
   education_level?: EducationLevel | string;
   source_filename?: string | null;
   user_id?: string | null;
-  guest_session_id?: string | null;
   self_level?: string;
   goal?: string;
   current_level?: string;
@@ -594,6 +618,46 @@ export interface ExamDraft {
   question_timings?: Record<string, number>;
   tab_switch_count: number;
   updated_at: number;
+}
+
+export interface PendingCheatLogEvent {
+  id: string;
+  event_type: string;
+  detail: string;
+  timestamp_ms: number;
+  retry_count?: number;
+}
+
+/**
+ * Full offline-resilient active exam session snapshot stored in IndexedDB v4 (`exam_sessions`).
+ * Enables seamless mid-exam F5 reload & network-drop continuation with exact timer, answers, flags & passages.
+ */
+export interface ExamSessionSnapshot {
+  share_code: string;
+  attempt_id: string;
+  exam_meta: PublicExamResponse;
+  questions: Question[];
+  passages: ReadingPassage[];
+  student_name: string;
+  class_name: string;
+  sub_exam_code?: string | null;
+  section_order: ExamSection[];
+  hide_group_titles: boolean;
+  restart_numbering_per_part: boolean;
+  total_score_centi?: number | null;
+  exam_mode: 'EXAM' | 'PRACTICE';
+  is_unlimited_time: boolean;
+  started_at_ms: number;
+  ends_at_ms: number | null;
+  remaining_sec: number;
+  elapsed_sec: number;
+  answers: AttemptAnswerState;
+  question_flags: Record<string, boolean>;
+  timings_ms: Record<string, number>;
+  tab_switch_count: number;
+  pending_cheat_logs: PendingCheatLogEvent[];
+  dirty_sync: boolean;
+  updated_at_ms: number;
 }
 
 export interface LocalSubmissionRecord {

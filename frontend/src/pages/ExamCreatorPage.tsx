@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   ArrowDown,
   ArrowLeft,
@@ -20,6 +21,7 @@ import {
   RefreshCw,
   Save,
   ShieldAlert,
+  Shuffle,
   Sparkles,
   Trophy,
   Upload,
@@ -30,6 +32,12 @@ import { Layout } from '@/components/Layout';
 import { ExamQuestionEditor } from '@/components/ExamQuestionEditor';
 import { SectionScoringPanel } from '@/components/SectionScoringPanel';
 import { ImportPreviewModal, type UnifiedImportPreview } from '@/components/ImportPreviewModal';
+import {
+  ExamSplitViewInspector,
+  type SplitViewPublishPayload,
+} from '@/components/exams/ExamSplitViewInspector';
+import { ExamPublishSuccessModal } from '@/components/exams/ExamPublishSuccessModal';
+import { ExamVariantExportModal } from '@/components/exams/ExamVariantExportModal';
 import { LoadingSpinner } from '@/components/EmptyState';
 import { useAuth } from '@/contexts/AuthContext';
 import { useToast } from '@/contexts/ToastContext';
@@ -40,10 +48,17 @@ import {
   downloadExamTemplate,
   exportExamPrint,
   parseExamFileV2,
+  toFriendlyErrorMessage,
 } from '@/lib/api';
+import {
+  ingestExamFiles,
+  ingestRawExamText,
+  sanitizeQuestionsForPublish,
+  type AutoBuiltExamDraft,
+  type IngestProgress,
+} from '@/lib/examFileIngest';
 import { triggerDownload } from '@/lib/export';
 import { createId } from '@/lib/id';
-import { parseExamText } from '@/lib/wasm';
 import type {
   CodeAvailabilityResponse,
   Difficulty,
@@ -51,6 +66,7 @@ import type {
   ExamParseV2Metadata,
   Question,
   QuestionType,
+  ReadingPassage,
 } from '@/types';
 import type {
   AntiCheatConfig,
@@ -106,6 +122,7 @@ function generateAutoExamCode(len = 10): string {
 
 export function ExamCreatorPage() {
   const { id } = useParams<{ id: string }>();
+  const [searchParams] = useSearchParams();
   const isEditing = Boolean(id);
   const navigate = useNavigate();
   const { user } = useAuth();
@@ -114,13 +131,23 @@ export function ExamCreatorPage() {
   const [loading, setLoading] = useState(isEditing);
   const [saving, setSaving] = useState(false);
   const [exportingPrint, setExportingPrint] = useState<'docx' | 'html' | null>(null);
+  const [variantModalOpen, setVariantModalOpen] = useState(false);
   const [downloadingTemplate, setDownloadingTemplate] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<CreatorTab>(isEditing ? 'manual' : 'upload');
+  const [activeTab, setActiveTab] = useState<CreatorTab>(() => {
+    if (searchParams.get('mode') === 'upload') return 'upload';
+    return isEditing ? 'manual' : 'upload';
+  });
+  const [uploadHighlight, setUploadHighlight] = useState(false);
+  const dropZoneRef = useRef<HTMLDivElement | null>(null);
+  const questionsListScrollRef = useRef<HTMLDivElement | null>(null);
 
   // Core metadata & config
   const [title, setTitle] = useState('');
   const [subject, setSubject] = useState('');
   const [grade, setGrade] = useState('');
+  const [organization, setOrganization] = useState('');
+  const [schoolYear, setSchoolYear] = useState('');
+  const [originalCode, setOriginalCode] = useState('');
   const [description, setDescription] = useState('');
   const [customSlug, setCustomSlug] = useState('');
   const [codeCheck, setCodeCheck] = useState<CodeAvailabilityResponse | null>(null);
@@ -150,6 +177,7 @@ export function ExamCreatorPage() {
     DEFAULT_SECTION_SCORING_CONFIG
   );
   const [questions, setQuestions] = useState<Question[]>([]);
+  const [passages, setPassages] = useState<ReadingPassage[]>([]);
   const [banks, setBanks] = useState<QuestionBank[]>([]);
 
   // Batch point setter per Part
@@ -160,19 +188,51 @@ export function ExamCreatorPage() {
     PART_IV: '2',
   });
 
-  // Import state
+  // Multi-file local ingest & Split-View Auto-Builder state
   const [rawPaste, setRawPaste] = useState('');
   const [autoEnrichOnImport, setAutoEnrichOnImport] = useState(false);
   const [parsing, setParsing] = useState(false);
+  const [ingestProgress, setIngestProgress] = useState<IngestProgress | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [importPreview, setImportPreview] = useState<UnifiedImportPreview | null>(null);
+  const [autoBuiltDraft, setAutoBuiltDraft] = useState<AutoBuiltExamDraft | null>(null);
+  const [publishedModal, setPublishedModal] = useState<{
+    title: string;
+    shareCode: string;
+    questionCount: number;
+  } | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
+  const ingestAbortRef = useRef<AbortController | null>(null);
 
   // AI tab
   const [aiTopic, setAiTopic] = useState('');
   const [aiCount, setAiCount] = useState(10);
   const [aiDifficulty, setAiDifficulty] = useState<Difficulty>('medium');
   const [generatingAi, setGeneratingAi] = useState(false);
+
+  const shouldVirtualizeQuestions = questions.length > 20;
+  const questionVirtualizer = useVirtualizer({
+    count: shouldVirtualizeQuestions ? questions.length : 0,
+    getScrollElement: () => questionsListScrollRef.current,
+    estimateSize: () => 340,
+    overscan: 4,
+  });
+
+  // Honor ?mode=upload deep link (e.g. from Ctrl+K "Tạo đề từ File (Kéo-thả)")
+  useEffect(() => {
+    if (searchParams.get('mode') !== 'upload') return;
+    setActiveTab('upload');
+    setUploadHighlight(true);
+    const scrollTimer = window.setTimeout(() => {
+      dropZoneRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      dropZoneRef.current?.focus();
+    }, 80);
+    const clearTimer = window.setTimeout(() => setUploadHighlight(false), 2600);
+    return () => {
+      window.clearTimeout(scrollTimer);
+      window.clearTimeout(clearTimer);
+    };
+  }, [searchParams]);
 
   useEffect(() => {
     api
@@ -191,8 +251,12 @@ export function ExamCreatorPage() {
         setTitle(res.title || '');
         setSubject(res.subject || '');
         setGrade(res.grade_level || res.grade || '');
+        setOrganization(res.organization || '');
+        setSchoolYear(res.school_year || '');
+        setOriginalCode(res.original_code || '');
         setDescription(res.description || '');
         setCustomSlug(res.custom_slug || res.share_code || '');
+        setPassages(Array.isArray(res.passages) ? res.passages : []);
         setDurationMinutes(res.duration_minutes ?? 45);
         setShuffleQuestions(res.shuffle_questions ?? true);
         setShuffleOptions(res.shuffle_options ?? true);
@@ -316,40 +380,101 @@ export function ExamCreatorPage() {
     }
   };
 
-  const processImportedFile = async (file: File) => {
+  const processImportedFiles = async (filesInput: File[] | FileList) => {
+    const files = Array.from(filesInput || []);
+    if (files.length === 0) return;
+
+    ingestAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    ingestAbortRef.current = ctrl;
+
     setParsing(true);
+    setIngestProgress({
+      stage: 'reading',
+      percent: 5,
+      message: `Đang chuẩn bị đọc ${files.length} tệp đề thi...`,
+    });
+
     try {
-      if (!title.trim()) {
-        setTitle(file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' '));
+      const hasZip = files.some((f) => f.name.toLowerCase().endsWith('.zip'));
+      if (hasZip && files.length === 1) {
+        const res = await parseExamFileV2(files[0], autoEnrichOnImport);
+        setImportPreview({
+          metadata: res.metadata,
+          questions: Array.isArray(res.questions) ? res.questions : [],
+          warnings: Array.isArray(res.warnings) ? res.warnings : [],
+          extracted_media_count: res.extracted_media_count || 0,
+          missing_fields: res.missing_fields || [],
+          source: files[0].name,
+        });
+        toast.success(`Đã bóc tách ${res.questions?.length || 0} câu hỏi từ "${files[0].name}"!`);
+        return;
       }
-      const res = await parseExamFileV2(file, autoEnrichOnImport);
-      setImportPreview({
-        metadata: res.metadata,
-        questions: Array.isArray(res.questions) ? res.questions : [],
-        warnings: Array.isArray(res.warnings) ? res.warnings : [],
-        extracted_media_count: res.extracted_media_count || 0,
-        missing_fields: res.missing_fields || [],
-        source: file.name,
+
+      const draft = await ingestExamFiles(files, {
+        onProgress: setIngestProgress,
+        signal: ctrl.signal,
+        subjectHint: subject,
       });
-      toast.success(`Đã bóc tách ${res.questions?.length || 0} câu hỏi từ "${file.name}"!`);
+
+      // Fallback cleanly to server parser if a single non-text file yielded 0 local questions
+      if (draft.questions.length === 0 && files.length === 1 && navigator.onLine) {
+        try {
+          setIngestProgress({
+            stage: 'ast_parse',
+            percent: 90,
+            message: 'Đang dùng máy chủ phân tích sâu định dạng tệp...',
+          });
+          const res = await parseExamFileV2(files[0], autoEnrichOnImport);
+          if (Array.isArray(res.questions) && res.questions.length > 0) {
+            setImportPreview({
+              metadata: res.metadata,
+              questions: res.questions,
+              warnings: Array.isArray(res.warnings) ? res.warnings : [],
+              extracted_media_count: res.extracted_media_count || 0,
+              missing_fields: res.missing_fields || [],
+              source: files[0].name,
+            });
+            toast.success(`Đã bóc tách ${res.questions.length} câu hỏi từ "${files[0].name}"!`);
+            return;
+          }
+        } catch {
+          // keep local draft with warnings
+        }
+      }
+
+      setAutoBuiltDraft(draft);
+      toast.success(
+        `Đã tự động dựng ${draft.questions.length} câu hỏi (${draft.greenCount} chuẩn${
+          draft.yellowCount > 0 ? `, ${draft.yellowCount} cần kiểm tra` : ''
+        })!`
+      );
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Lỗi đọc tệp đề thi.');
+      if ((err as Error)?.name === 'AbortError') {
+        toast.info('Đã hủy quá trình phân tích tệp.');
+      } else {
+        toast.error(toFriendlyErrorMessage(err, 'Không thể đọc tệp đề thi lúc này.'));
+      }
     } finally {
       setParsing(false);
+      setIngestProgress(null);
+      ingestAbortRef.current = null;
       if (fileRef.current) fileRef.current.value = '';
     }
   };
 
   const handleUploadFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) await processImportedFile(file);
+    if (e.target.files && e.target.files.length > 0) {
+      await processImportedFiles(e.target.files);
+    }
   };
 
   const handleDropFile = async (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setIsDragging(false);
-    const file = e.dataTransfer.files?.[0];
-    if (file) await processImportedFile(file);
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      await processImportedFiles(e.dataTransfer.files);
+    }
   };
 
   const handleParsePasted = async () => {
@@ -359,52 +484,91 @@ export function ExamCreatorPage() {
     }
     setParsing(true);
     try {
-      try {
-        const res = await api.post<{
-          metadata?: ExamParseV2Metadata;
-          questions?: Question[];
-          warnings?: string[];
-          extracted_media_count?: number;
-          missing_fields?: string[];
-          confidence?: number;
-        }>('/api/exams/parse-file-v2', {
-          text: rawPaste,
-          use_ai: autoEnrichOnImport,
-          auto_enrich: autoEnrichOnImport,
-        });
-        setImportPreview({
-          metadata: res.metadata,
-          questions: Array.isArray(res.questions) ? res.questions : [],
-          warnings: Array.isArray(res.warnings) ? res.warnings : [],
-          extracted_media_count: res.extracted_media_count || 0,
-          missing_fields: res.missing_fields || [],
-          confidence: res.confidence,
-          source: 'Văn bản dán trực tiếp',
-        });
-      } catch {
-        const local = await parseExamText(rawPaste);
-        setImportPreview({
-          questions: local.questions.map((q) => ({
-            id: q.id || createId('q'),
-            content: q.content,
-            options: q.options.length >= 2 ? q.options : ['', '', '', ''],
-            correct_index: q.correct_index ?? 0,
-            explanation: q.explanation || '',
-            topic_tag: q.topic_tag || subject,
-            difficulty: q.difficulty || 'medium',
-            question_type: 'MCQ_SINGLE',
-            section: 'PART_I',
-            points_centi: 25,
-          })),
-          confidence: local.confidence,
-          warnings: local.warnings || [],
-          extracted_media_count: 0,
-          source: 'Trình phân tích nhanh',
-        });
-      }
+      const draft = await ingestRawExamText(rawPaste, 'Văn bản dán trực tiếp');
+      setAutoBuiltDraft(draft);
+      toast.success(`Đã dựng cấu trúc ${draft.questions.length} câu hỏi trong trình duyệt!`);
+    } catch (err) {
+      toast.error(toFriendlyErrorMessage(err, 'Không thể phân tích nội dung đề thi.'));
     } finally {
       setParsing(false);
     }
+  };
+
+  const applySplitViewPayload = (p: SplitViewPublishPayload) => {
+    if (p.metadata.title) setTitle(p.metadata.title);
+    if (p.metadata.subject) setSubject(p.metadata.subject);
+    if (p.metadata.grade) setGrade(p.metadata.grade);
+    if (p.metadata.organization) setOrganization(p.metadata.organization);
+    if (p.metadata.school_year) setSchoolYear(p.metadata.school_year);
+    if (p.metadata.original_code) setOriginalCode(p.metadata.original_code);
+    if (typeof p.metadata.duration_minutes === 'number') {
+      setDurationMinutes(Math.max(0, p.metadata.duration_minutes));
+    }
+    if (p.metadata.custom_slug) setCustomSlug(p.metadata.custom_slug);
+    setShuffleQuestions(p.metadata.shuffle_questions);
+    setShuffleOptions(p.metadata.shuffle_options);
+    setPassages(p.passages || []);
+    setQuestions(p.questions || []);
+    setAutoBuiltDraft(null);
+    setActiveTab('manual');
+    toast.success(`Đã đưa ${p.questions.length} câu hỏi và siêu dữ liệu vào trình biên tập!`);
+  };
+
+  const handleSplitViewPublishNow = async (p: SplitViewPublishPayload) => {
+    const normalizedLb: LeaderboardConfig = {
+      ...leaderboardConfig,
+      priority_order: normalizePriorityOrder(leaderboardConfig.priority_order),
+    };
+    const payload: Record<string, unknown> = {
+      title: (p.metadata.title || title || 'Đề thi mới').trim(),
+      subject: (p.metadata.subject || subject || '').trim(),
+      grade: (p.metadata.grade || grade || '').trim(),
+      grade_level: (p.metadata.grade || grade || '').trim(),
+      organization: (p.metadata.organization || organization || '').trim(),
+      school_year: (p.metadata.school_year || schoolYear || '').trim(),
+      original_code: (p.metadata.original_code || originalCode || '').trim(),
+      description: description.trim(),
+      duration_minutes: Math.max(0, Number(p.metadata.duration_minutes ?? durationMinutes) || 0),
+      shuffle_questions: p.metadata.shuffle_questions,
+      shuffle_options: p.metadata.shuffle_options,
+      shuffle_true_false_items: shuffleTfItems,
+      show_result_immediately: reviewPolicy === 'IMMEDIATE_FULL',
+      require_login: requireLogin,
+      ask_class_name: askClassName,
+      max_attempts: maxAttempts,
+      visibility,
+      exam_mode: examMode,
+      review_policy: reviewPolicy,
+      leaderboard_mode: criterionToLegacyMode(normalizedLb.priority_order[0]),
+      leaderboard_public: normalizedLb.enabled,
+      leaderboard_config: normalizedLb,
+      sub_exam_config: subExamConfig,
+      anti_cheat_config: antiCheat,
+      scoring_rule: scoringRule,
+      section_scoring: sectionScoring,
+      passages: p.passages || [],
+      questions: sanitizeQuestionsForPublish(p.questions),
+      is_published: true,
+    };
+    if (p.metadata.custom_slug) {
+      payload.custom_slug = p.metadata.custom_slug;
+      payload.share_code = p.metadata.custom_slug;
+    }
+
+    const created = await api.post<Exam & { code?: string }>('/api/exams', payload);
+    const resolvedCode = created?.share_code || created?.code || p.metadata.custom_slug || '';
+    awardMetaLearnCoin({
+      reason: 'create_content',
+      idempotencyKey: `create_exam_${created?.id || Date.now()}`,
+      label: 'Tạo đề thi mới (+35 MLC)',
+    });
+    setAutoBuiltDraft(null);
+    setPublishedModal({
+      title: String(payload.title),
+      shareCode: resolvedCode,
+      questionCount: p.questions.length,
+    });
+    toast.success('Đã xuất bản đề thi & tạo phòng thi thành công!');
   };
 
   const applyImportMetadata = (meta?: ExamParseV2Metadata) => {
@@ -695,6 +859,9 @@ export function ExamCreatorPage() {
         subject: subject.trim(),
         grade: grade.trim(),
         grade_level: grade.trim(),
+        organization: organization.trim(),
+        school_year: schoolYear.trim(),
+        original_code: originalCode.trim(),
         description: description.trim(),
         duration_minutes: Math.max(0, Number(durationMinutes) || 0),
         shuffle_questions: shuffleQuestions,
@@ -716,7 +883,8 @@ export function ExamCreatorPage() {
         anti_cheat_config: antiCheat,
         scoring_rule: scoringRule,
         section_scoring: sectionScoring,
-        questions,
+        passages,
+        questions: sanitizeQuestionsForPublish(questions),
         is_published: true,
       };
 
@@ -731,16 +899,26 @@ export function ExamCreatorPage() {
       if (isEditing && id) {
         await api.patch(`/api/exams/${id}`, payload);
         toast.success('Đã cập nhật đề thi thành công!');
+        navigate(user?.role === 'STUDENT' ? '/dashboard' : '/teacher');
       } else {
-        const created = await api.post<Exam>('/api/exams', payload);
+        const created = await api.post<Exam & { code?: string }>('/api/exams', payload);
         awardMetaLearnCoin({
           reason: 'create_content',
           idempotencyKey: `create_exam_${created?.id || Date.now()}`,
           label: 'Tạo đề thi mới (+35 MLC)',
         });
+        const resolvedCode = created?.share_code || created?.code || customSlug.trim() || '';
         toast.success('Đã xuất bản đề thi mới thành công!');
+        if (resolvedCode) {
+          setPublishedModal({
+            title: title.trim(),
+            shareCode: resolvedCode,
+            questionCount: questions.length,
+          });
+        } else {
+          navigate(user?.role === 'STUDENT' ? '/dashboard' : '/teacher');
+        }
       }
-      navigate(user?.role === 'STUDENT' ? '/dashboard' : '/teacher');
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Không thể lưu đề thi.');
     } finally {
@@ -774,6 +952,15 @@ export function ExamCreatorPage() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {questions.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setVariantModalOpen(true)}
+                className="btn-secondary text-xs"
+              >
+                <Shuffle className="h-3.5 w-3.5" /> Trộn mã & In đề
+              </button>
+            )}
             {isEditing && id && (
               <>
                 <button
@@ -848,7 +1035,7 @@ export function ExamCreatorPage() {
                 className="btn-secondary px-3 py-1.5 text-xs"
               >
                 <FileCode2 className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
-                {downloadingTemplate === 'json' ? 'Đang tải...' : 'JSON siêu tốc'}
+                {downloadingTemplate === 'json' ? 'Đang tải...' : 'Tệp dữ liệu (.json)'}
                 <Download className="h-3 w-3 opacity-60" />
               </button>
             </div>
@@ -894,6 +1081,36 @@ export function ExamCreatorPage() {
                   Không giới hạn thời gian làm bài
                 </p>
               )}
+            </div>
+          </div>
+
+          <div className="grid gap-3 md:grid-cols-4">
+            <div className="md:col-span-2">
+              <label className="label text-xs">Đơn vị / Trường / Sở GD (tùy chọn)</label>
+              <input
+                className="input text-xs"
+                value={organization}
+                onChange={(e) => setOrganization(e.target.value)}
+                placeholder="VD: Sở GD&ĐT Đồng Nai — Trường THPT Nam Cát Tiên"
+              />
+            </div>
+            <div>
+              <label className="label text-xs">Năm học / Kỳ thi</label>
+              <input
+                className="input text-xs"
+                value={schoolYear}
+                onChange={(e) => setSchoolYear(e.target.value)}
+                placeholder="VD: 2025-2026"
+              />
+            </div>
+            <div>
+              <label className="label text-xs">Mã đề gốc</label>
+              <input
+                className="input font-mono text-xs"
+                value={originalCode}
+                onChange={(e) => setOriginalCode(e.target.value)}
+                placeholder="VD: 101"
+              />
             </div>
           </div>
 
@@ -1502,6 +1719,8 @@ export function ExamCreatorPage() {
           <div className="card space-y-4 p-5">
             {/* Drag & Drop Zone */}
             <div
+              ref={dropZoneRef}
+              tabIndex={-1}
               onDragOver={(e) => {
                 e.preventDefault();
                 setIsDragging(true);
@@ -1509,15 +1728,16 @@ export function ExamCreatorPage() {
               onDragLeave={() => setIsDragging(false)}
               onDrop={handleDropFile}
               onClick={() => fileRef.current?.click()}
-              className={`flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed px-6 py-8 text-center transition-colors ${
-                isDragging
-                  ? 'border-accent-500 bg-accent-50/70 dark:bg-accent-950/35'
+              className={`flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed px-6 py-8 text-center transition-all outline-none ${
+                isDragging || uploadHighlight
+                  ? 'border-accent-500 bg-accent-50/70 ring-4 ring-accent-500/20 dark:bg-accent-950/35'
                   : 'border-line-strong bg-surface-muted/40 hover:border-accent-400'
               }`}
             >
               <input
                 ref={fileRef}
                 type="file"
+                multiple
                 accept={ACCEPTED_IMPORT_EXTENSIONS}
                 onChange={handleUploadFile}
                 className="hidden"
@@ -1526,11 +1746,36 @@ export function ExamCreatorPage() {
                 {parsing ? <Loader2 className="h-6 w-6 animate-spin" /> : <Upload className="h-6 w-6" />}
               </div>
               <p className="text-sm font-semibold text-ink">
-                {parsing ? 'Đang đọc và bóc tách nội dung đề thi...' : 'Kéo thả tệp vào đây hoặc nhấn để chọn'}
+                {parsing
+                  ? ingestProgress?.message || 'Đang đọc và dựng cấu trúc đề thi...'
+                  : 'Kéo thả 1 hoặc nhiều tệp vào đây (hoặc nhấn để chọn)'}
               </p>
               <p className="mt-1 text-xs text-ink-muted">
-                Hỗ trợ Word (.docx), Excel (.xlsx), PDF, Text/Markdown, JSON, Ảnh đề chụp (.png/.jpg/.webp) và gói .zip kèm ảnh.
+                Hỗ trợ Word (.docx), PDF (văn bản & ảnh scan), Excel/CSV, Văn bản/Markdown, Ảnh chụp đề (.png/.jpg/.webp) và gói .zip kèm ảnh.
               </p>
+              {parsing && ingestProgress && (
+                <div
+                  className="mt-4 w-full max-w-md space-y-1.5"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <div className="h-2 w-full overflow-hidden rounded-full bg-surface">
+                    <div
+                      className="h-full bg-accent-600 transition-all duration-200"
+                      style={{ width: `${Math.max(6, ingestProgress.percent)}%` }}
+                    />
+                  </div>
+                  <div className="flex items-center justify-between text-[11px] text-ink-muted">
+                    <span>{ingestProgress.percent}%</span>
+                    <button
+                      type="button"
+                      onClick={() => ingestAbortRef.current?.abort()}
+                      className="font-semibold text-rose-600 hover:underline"
+                    >
+                      Hủy phân tích
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
 
             <textarea
@@ -1685,6 +1930,75 @@ export function ExamCreatorPage() {
             <div className="card-muted p-8 text-center text-sm text-ink-muted">
               Chưa có câu hỏi nào. Hãy nhập tệp Word/Excel/PDF, sinh đề AI hoặc thêm câu hỏi theo từng Phần ở trên.
             </div>
+          ) : shouldVirtualizeQuestions ? (
+            <div className="space-y-3">
+              {/* Quick-jump question navigator pills for large exams (>20 questions) */}
+              <div className="card-muted flex items-center gap-1.5 overflow-x-auto px-3 py-2">
+                <span className="shrink-0 text-[11px] font-semibold text-ink-muted">
+                  Nhảy nhanh:
+                </span>
+                {questions.map((q, idx) => (
+                  <button
+                    key={q.id}
+                    type="button"
+                    onClick={() =>
+                      questionVirtualizer.scrollToIndex(idx, {
+                        align: 'start',
+                        behavior: 'smooth',
+                      })
+                    }
+                    className="inline-flex h-7 min-w-[32px] shrink-0 items-center justify-center rounded-md border border-line bg-surface px-2 font-mono text-[11px] font-semibold text-ink-secondary transition-colors hover:border-accent-500 hover:text-accent-600"
+                  >
+                    {idx + 1}
+                  </button>
+                ))}
+              </div>
+              <div
+                ref={questionsListScrollRef}
+                className="max-h-[75vh] overflow-y-auto pr-1"
+              >
+                <div
+                  style={{
+                    height: `${questionVirtualizer.getTotalSize()}px`,
+                    width: '100%',
+                    position: 'relative',
+                  }}
+                >
+                  {questionVirtualizer.getVirtualItems().map((vRow) => {
+                    const q = questions[vRow.index];
+                    if (!q) return null;
+                    return (
+                      <div
+                        key={q.id}
+                        data-index={vRow.index}
+                        ref={questionVirtualizer.measureElement}
+                        style={{
+                          position: 'absolute',
+                          top: 0,
+                          left: 0,
+                          width: '100%',
+                          transform: `translateY(${vRow.start}px)`,
+                          paddingBottom: '16px',
+                        }}
+                      >
+                        <ExamQuestionEditor
+                          question={q}
+                          index={vRow.index}
+                          onChange={(updated) =>
+                            setQuestions((prev) =>
+                              prev.map((item, i) => (i === vRow.index ? updated : item))
+                            )
+                          }
+                          onDelete={() =>
+                            setQuestions((prev) => prev.filter((_, i) => i !== vRow.index))
+                          }
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
           ) : (
             <div className="space-y-4">
               {questions.map((q, idx) => (
@@ -1703,6 +2017,31 @@ export function ExamCreatorPage() {
         </section>
       </div>
 
+      {autoBuiltDraft && (
+        <ExamSplitViewInspector
+          draft={autoBuiltDraft}
+          banks={banks}
+          onClose={() => setAutoBuiltDraft(null)}
+          onApplyToEditor={applySplitViewPayload}
+          onPublishNow={handleSplitViewPublishNow}
+          onSaveToBank={handleSaveToBank}
+        />
+      )}
+
+      {publishedModal && (
+        <ExamPublishSuccessModal
+          open={Boolean(publishedModal)}
+          examTitle={publishedModal.title}
+          shareCode={publishedModal.shareCode}
+          questionCount={publishedModal.questionCount}
+          dashboardPath={user?.role === 'STUDENT' ? '/dashboard' : '/teacher'}
+          onClose={() => {
+            setPublishedModal(null);
+            navigate(user?.role === 'STUDENT' ? '/dashboard' : '/teacher');
+          }}
+        />
+      )}
+
       {importPreview && (
         <ImportPreviewModal
           preview={importPreview}
@@ -1717,6 +2056,28 @@ export function ExamCreatorPage() {
           onSaveToBank={handleSaveToBank}
         />
       )}
+
+      <ExamVariantExportModal
+        open={variantModalOpen}
+        onClose={() => setVariantModalOpen(false)}
+        examId={isEditing ? id : undefined}
+        examTitle={title || 'Đề thi mới'}
+        organization={organization}
+        schoolYear={schoolYear}
+        subject={subject}
+        durationMinutes={durationMinutes}
+        passages={passages}
+        localExam={
+          questions.length > 0
+            ? {
+                id: id || 'draft-exam',
+                title: title || 'Đề thi mới',
+                questions,
+                passages,
+              }
+            : null
+        }
+      />
     </Layout>
   );
 }

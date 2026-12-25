@@ -114,9 +114,9 @@ export const QUICK_NAV_DESTINATIONS: readonly PaletteNavDestination[] = [
   },
   {
     id: 'nav-mistakes',
-    label: 'Sổ tay Câu sai & Thẻ ghi nhớ FSRS',
+    label: 'Sổ tay Câu sai & Thẻ ghi nhớ',
     to: '/mistakes',
-    keywords: 'so tay cau sai on tap fsrs flashcard',
+    keywords: 'so tay cau sai on tap thong minh flashcard',
     authOnly: true,
     iconKey: 'mistakes',
   },
@@ -164,6 +164,14 @@ export const QUICK_NAV_DESTINATIONS: readonly PaletteNavDestination[] = [
     to: '/exams?tab=history',
     keywords: 'lich su bai thi ket qua on tap ngat quang',
     iconKey: 'exams_history',
+  },
+  {
+    id: 'nav-exams-upload',
+    label: 'Tạo đề từ File (Kéo-thả)',
+    to: '/exams/new?mode=upload',
+    keywords: 'tao de tu file keo tha pdf word docx anh ocr import auto builder',
+    authOnly: true,
+    iconKey: 'exams_new',
   },
   {
     id: 'nav-exams-new',

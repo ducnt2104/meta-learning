@@ -49,6 +49,7 @@ import {
   type PaletteNavDestination,
 } from '@/lib/commandPaletteHelpers';
 import { getCachedLibraryManifest } from '@/lib/indexedDb';
+import { searchIndexBuild, searchIndexQuery } from '@/lib/wasm';
 import { launchOnboardingTour } from './OnboardingTour';
 import { openHandbook } from './HandbookCornerWidget';
 import type { LibraryManifestItem } from '@/types';
@@ -124,6 +125,9 @@ export function CommandPalette({ open, onClose, onOpenSettings }: CommandPalette
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [cachedManifest, setCachedManifest] = useState<LibraryManifestItem[]>([]);
   const [serverSearch, setServerSearch] = useState<GlobalSearchResponse | null>(null);
+  const [localBm25Hits, setLocalBm25Hits] = useState<
+    Array<{ id: string; label: string; meta?: string; url: string }>
+  >([]);
   const [searching, setSearching] = useState(false);
 
   const go = useCallback(
@@ -196,15 +200,98 @@ export function CommandPalette({ open, onClose, onOpenSettings }: CommandPalette
 
   const localLabs = useMemo(() => (open ? getLoadedManifestEntries() : []), [open]);
 
+  // Build <10ms local BM25 index over loaded labs + cached community library whenever palette opens
+  const localDocLookup = useMemo(() => {
+    const map = new Map<string, { label: string; meta?: string; url: string }>();
+    for (const lab of localLabs) {
+      const id = `lab:${lab.id}`;
+      map.set(id, {
+        label: lab.title,
+        meta: [lab.subject, lab.grade ? `Lớp ${lab.grade}` : ''].filter(Boolean).join(' · '),
+        url: normalizeLabUrl(`/library?lab=${encodeURIComponent(lab.id)}`),
+      });
+    }
+    for (const item of cachedManifest) {
+      const id = `lib:${item.id}`;
+      map.set(id, {
+        label: item.title,
+        meta: [item.subject, item.grade || item.grade_level].filter(Boolean).join(' · '),
+        url: normalizeLabUrl(`/library?lab=${encodeURIComponent(item.slug || item.id)}`),
+      });
+    }
+    return map;
+  }, [localLabs, cachedManifest]);
+
+  useEffect(() => {
+    if (!open) return;
+    const docs = [
+      ...localLabs.map((lab) => ({
+        id: `lab:${lab.id}`,
+        title: lab.title,
+        subject: lab.subject,
+        grade: lab.grade ? String(lab.grade) : '',
+        description: lab.chapter || '',
+        keywords: lab.tags || [],
+      })),
+      ...cachedManifest.map((item) => ({
+        id: `lib:${item.id}`,
+        title: item.title,
+        subject: item.subject,
+        grade: item.grade || item.grade_level || '',
+        description: item.description || '',
+        keywords: item.keywords || [],
+      })),
+    ];
+    if (docs.length > 0) {
+      void searchIndexBuild('palette_local', docs);
+    }
+  }, [open, localLabs, cachedManifest]);
+
+  // Instant (<10ms) local BM25 query on every keystroke (works seamlessly offline & before server returns)
+  useEffect(() => {
+    if (!open) return;
+    const trimmed = query.trim();
+    if (!trimmed) {
+      setLocalBm25Hits([]);
+      return;
+    }
+    let alive = true;
+    void searchIndexQuery('palette_local', trimmed, { diacritic_sensitive: false }, 6)
+      .then((res) => {
+        if (!alive) return;
+        const hits: Array<{ id: string; label: string; meta?: string; url: string }> = [];
+        for (const r of res.results || []) {
+          const entry = localDocLookup.get(r.id);
+          if (entry) {
+            hits.push({
+              id: `bm25-${r.id}`,
+              label: entry.label,
+              meta: entry.meta || r.snippet,
+              url: entry.url,
+            });
+          }
+        }
+        setLocalBm25Hits(hits);
+      })
+      .catch(() => {
+        if (alive) setLocalBm25Hits([]);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [open, query, localDocLookup]);
+
   const results = useMemo<PaletteResult[]>(() => {
     const out: PaletteResult[] = [];
     const trimmed = query.trim();
     const lower = trimmed.toLowerCase();
 
-    // 1. Live 6-group search results (Server + local loaded labs + instant exam code shortcut)
+    // 1. Live 6-group search results (Server + local BM25 instant hits + exam code shortcut)
     if (trimmed) {
       const grouped = buildGlobalSearchGroups(serverSearch, localLabs, trimmed);
+      const seenUrls = new Set<string>();
       for (const hit of grouped) {
+        seenUrls.add(hit.url);
         out.push({
           id: hit.id,
           groupId: hit.groupId,
@@ -213,6 +300,21 @@ export function CommandPalette({ open, onClose, onOpenSettings }: CommandPalette
           meta: hit.meta,
           badge: hit.badge,
           icon: GROUP_ICON[hit.groupId],
+          action: () => go(hit.url),
+        });
+      }
+
+      // Merge instant local BM25 results not already present from server
+      for (const hit of localBm25Hits) {
+        if (seenUrls.has(hit.url)) continue;
+        seenUrls.add(hit.url);
+        out.push({
+          id: hit.id,
+          groupId: 'lessons',
+          groupLabel: GROUP_LABELS.lessons,
+          label: hit.label,
+          meta: hit.meta,
+          icon: FlaskConical,
           action: () => go(hit.url),
         });
       }
@@ -269,11 +371,25 @@ export function CommandPalette({ open, onClose, onOpenSettings }: CommandPalette
       });
     }
 
-    // 3. Quick Utility Commands
+  // 3. Quick Utility Commands
     const cmds = [
+      ...(isAuthenticated
+        ? [
+            {
+              id: 'cmd-exam-auto-builder',
+              label: 'Tạo đề từ File (Kéo-thả PDF, Word, Ảnh)',
+              meta: '/exams/new?mode=upload',
+              badge: 'Nhanh',
+              keywords: 'tao de tu file keo tha pdf word docx anh ocr import upload',
+              icon: FilePlus2,
+              action: () => go('/exams/new?mode=upload'),
+            },
+          ]
+        : []),
       {
         id: 'cmd-pomo-25',
         label: 'Bắt đầu đồng hồ tập trung 25 phút',
+        keywords: 'pomodoro dong ho tap trung 25 phut',
         icon: Timer,
         action: () => {
           window.dispatchEvent(
@@ -285,6 +401,7 @@ export function CommandPalette({ open, onClose, onOpenSettings }: CommandPalette
       {
         id: 'cmd-zen',
         label: 'Bật / tắt Chế độ Tập trung sâu (Zen Mode)',
+        keywords: 'zen mode tap trung sau',
         icon: Maximize2,
         action: () => {
           window.dispatchEvent(new CustomEvent('metalearn:toggle-zen'));
@@ -294,6 +411,7 @@ export function CommandPalette({ open, onClose, onOpenSettings }: CommandPalette
       {
         id: 'cmd-handbook',
         label: 'Mở Cuốn Sổ Hướng Dẫn',
+        keywords: 'so tay huong dan handbook',
         icon: BookMarked,
         action: () => {
           onClose();
@@ -303,6 +421,7 @@ export function CommandPalette({ open, onClose, onOpenSettings }: CommandPalette
       {
         id: 'cmd-tour',
         label: 'Chạy lại Hướng dẫn Spotlight',
+        keywords: 'huong dan spotlight tour',
         icon: HelpCircle,
         action: () => {
           onClose();
@@ -311,12 +430,18 @@ export function CommandPalette({ open, onClose, onOpenSettings }: CommandPalette
       },
     ];
     for (const cmd of cmds) {
-      if (!lower || cmd.label.toLowerCase().includes(lower)) {
+      if (
+        !lower ||
+        cmd.label.toLowerCase().includes(lower) ||
+        cmd.keywords.toLowerCase().includes(lower)
+      ) {
         out.push({
           id: cmd.id,
           groupId: 'utilities',
           groupLabel: GROUP_LABELS.utilities,
           label: cmd.label,
+          meta: 'meta' in cmd ? cmd.meta : undefined,
+          badge: 'badge' in cmd ? cmd.badge : undefined,
           icon: cmd.icon,
           action: cmd.action,
         });
@@ -324,7 +449,7 @@ export function CommandPalette({ open, onClose, onOpenSettings }: CommandPalette
     }
 
     return out;
-  }, [query, serverSearch, localLabs, cachedManifest, isAuthenticated, user?.role, go, onClose]);
+  }, [query, serverSearch, localLabs, localBm25Hits, cachedManifest, isAuthenticated, user?.role, go, onClose]);
 
   useEffect(() => {
     setSelectedIndex(0);

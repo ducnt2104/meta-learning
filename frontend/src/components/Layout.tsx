@@ -3,7 +3,6 @@ import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom';
 import {
   BookOpen,
   ClipboardCheck,
-  CloudUpload,
   Flame,
   LayoutDashboard,
   LogIn,
@@ -28,9 +27,6 @@ import { StudyFocusBar } from './StudyFocusBar';
 import { NotificationBell } from './NotificationBell';
 import { CoinWalletBadge } from './CoinWalletBadge';
 
-const LazySyncGuestModal = lazy(() =>
-  import('./SyncGuestModal').then((m) => ({ default: m.SyncGuestModal }))
-);
 const LazyCommandPalette = lazy(() =>
   import('./CommandPalette').then((m) => ({ default: m.CommandPalette }))
 );
@@ -43,8 +39,8 @@ import { useNotifications } from '@/contexts/NotificationContext';
 import { useTheme } from '@/contexts/ThemeContext';
 import { useToast } from '@/contexts/ToastContext';
 import { AvatarRenderer, BadgeRenderer, TitleRenderer } from '@/effects/AvatarRenderer';
-import { getGuestItemCount } from '@/lib/indexedDb';
 import { flushSubmissionQueue, subscribeQueueCount } from '@/lib/offlineQueue';
+import { prefetchRoute } from '@/lib/routePrefetch';
 import { roleLabel } from '@/lib/format';
 
 interface SubLink {
@@ -74,11 +70,9 @@ export function Layout({ children }: { children: React.ReactNode }) {
   const navigate = useNavigate();
   const location = useLocation();
 
-  const [syncOpen, setSyncOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [zenMode, setZenMode] = useState(false);
-  const [localCounts, setLocalCounts] = useState({ paths: 0, submissions: 0 });
   const [isOnline, setIsOnline] = useState(() => (typeof navigator !== 'undefined' ? navigator.onLine : true));
   const [queuedCount, setQueuedCount] = useState(0);
 
@@ -89,22 +83,6 @@ export function Layout({ children }: { children: React.ReactNode }) {
   }, []);
 
   const isExamRoom = location.pathname.startsWith('/exam/');
-
-  const refreshGuestCounts = () => {
-    getGuestItemCount()
-      .then(setLocalCounts)
-      .catch((err) => {
-        console.warn('Could not read guest local counts:', err);
-      });
-  };
-
-  useEffect(() => {
-    if (!isAuthenticated) {
-      refreshGuestCounts();
-      const t = setInterval(refreshGuestCounts, 8000);
-      return () => clearInterval(t);
-    }
-  }, [isAuthenticated]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -351,6 +329,8 @@ export function Layout({ children }: { children: React.ReactNode }) {
                   <NavLink
                     to={group.to}
                     data-tour-id={group.tourId}
+                    onMouseEnter={() => prefetchRoute(group.to)}
+                    onFocus={() => prefetchRoute(group.to)}
                     className={`flex items-center justify-between gap-2 rounded-lg px-3 py-2.5 text-sm font-medium transition-colors ${
                       active
                         ? 'bg-accent-600 text-white'
@@ -380,6 +360,8 @@ export function Layout({ children }: { children: React.ReactNode }) {
                           <Link
                             key={sub.to}
                             to={sub.to}
+                            onMouseEnter={() => prefetchRoute(sub.to)}
+                            onFocus={() => prefetchRoute(sub.to)}
                             className={`flex items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
                               subActive
                                 ? 'bg-accent-50 text-accent-700 dark:bg-accent-950/60 dark:text-accent-300'
@@ -484,32 +466,12 @@ export function Layout({ children }: { children: React.ReactNode }) {
                 </div>
               </div>
             ) : (
-              <div className="space-y-2">
-                <Link
-                  to="/shop"
-                  className="flex items-center gap-2 rounded-xl border border-line bg-surface-muted/60 p-2 transition-colors hover:border-accent-500"
-                  title="Tùy chỉnh hồ sơ & Cửa hàng"
-                >
-                  <AvatarRenderer
-                    size={34}
-                    avatarId={wallet.equipped.avatar}
-                    frameId={wallet.equipped.avatar_frame}
-                    customAvatarUrl={wallet.equipped.custom_avatar_url}
-                    showFrame={effectToggles.avatarFrames}
-                    alt="Khách MetaLearn"
-                  />
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1">
-                      <span className="truncate text-[11px] font-semibold text-ink">Hồ sơ Khách</span>
-                      <BadgeRenderer badgeId={wallet.equipped.badge} size={16} />
-                    </div>
-                    <div className="mt-0.5 truncate">
-                      <TitleRenderer titleId={wallet.equipped.title} size="xs" />
-                    </div>
-                  </div>
-                  <ShoppingBag className="h-3.5 w-3.5 shrink-0 text-accent-600" />
-                </Link>
-                <div className="grid grid-cols-2 gap-1.5">
+              <div className="space-y-2 rounded-xl border border-line bg-surface-muted/50 p-2.5">
+                <p className="text-[11px] font-semibold text-ink">Tài khoản MetaLearn AI</p>
+                <p className="text-[10px] leading-relaxed text-ink-muted">
+                  Đăng nhập để làm bài thi, lưu lộ trình học và đồng bộ tiến độ.
+                </p>
+                <div className="grid grid-cols-2 gap-1.5 pt-0.5">
                   <Link to="/login" className="btn-secondary min-h-[36px] px-2 py-1.5 text-xs">
                     <LogIn className="h-3.5 w-3.5" />
                     Đăng nhập
@@ -627,6 +589,8 @@ export function Layout({ children }: { children: React.ReactNode }) {
                   <Link
                     key={sub.to}
                     to={sub.to}
+                    onMouseEnter={() => prefetchRoute(sub.to)}
+                    onFocus={() => prefetchRoute(sub.to)}
                     className={`inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
                       subActive
                         ? 'border-accent-600 bg-accent-600 text-white shadow-sm'
@@ -672,32 +636,6 @@ export function Layout({ children }: { children: React.ReactNode }) {
           </div>
         )}
 
-        {/* Guest Mode Banner */}
-        {!isAuthenticated && (
-          <div className="no-print border-b border-status-warning/25 bg-status-warning/10 px-4 py-2">
-            <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2">
-              <p className="text-xs text-ink-secondary">
-                <strong className="font-semibold text-ink">Đang học chế độ Khách:</strong> Tiến độ được lưu tạm trên
-                thiết bị này
-                {localCounts.paths + localCounts.submissions > 0
-                  ? ` (${localCounts.paths} lộ trình, ${localCounts.submissions} bài làm).`
-                  : '.'}
-              </p>
-              <button
-                type="button"
-                onClick={() => {
-                  refreshGuestCounts();
-                  setSyncOpen(true);
-                }}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-accent-600 px-3 py-1 text-xs font-medium text-white hover:bg-accent-700"
-              >
-                <CloudUpload className="h-3.5 w-3.5" />
-                Đăng nhập để đồng bộ
-              </button>
-            </div>
-          </div>
-        )}
-
         <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-6 pb-24 sm:px-6 lg:px-8 lg:pb-8">
           {children}
         </main>
@@ -720,6 +658,8 @@ export function Layout({ children }: { children: React.ReactNode }) {
                   key={group.id}
                   to={group.to}
                   data-tour-id={group.tourId}
+                  onMouseEnter={() => prefetchRoute(group.to)}
+                  onFocus={() => prefetchRoute(group.to)}
                   className={`relative flex min-h-[44px] min-w-[44px] flex-col items-center justify-center gap-1 px-1 text-[11px] font-medium transition-colors ${
                     active ? 'font-semibold text-accent-600' : 'text-ink-muted hover:text-ink'
                   }`}
@@ -761,16 +701,6 @@ export function Layout({ children }: { children: React.ReactNode }) {
       )}
 
       <FeedbackWidget />
-      {syncOpen && (
-        <Suspense fallback={null}>
-          <LazySyncGuestModal
-            open={syncOpen}
-            localCounts={localCounts}
-            onClose={() => setSyncOpen(false)}
-            onSynced={refreshGuestCounts}
-          />
-        </Suspense>
-      )}
       {paletteOpen && (
         <Suspense fallback={null}>
           <LazyCommandPalette

@@ -1,5 +1,6 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   AlertTriangle,
   BellRing,
@@ -57,6 +58,7 @@ import {
   unbanClassStudent,
 } from '@/lib/api';
 import { joinModeLabel, matchesExactDisbandName } from '@/lib/communityHelpers';
+import { exportGradebookToXlsx } from '@/lib/export';
 import { realtimeWs } from '@/lib/ws';
 import { formatDateTime } from '@/lib/format';
 import type {
@@ -273,6 +275,7 @@ export function ClassroomPage({ embedded = false }: { embedded?: boolean }) {
   // Members, Progress & 3-Method Student Addition
   const [gradeRows, setGradeRows] = useState<GradebookRow[]>([]);
   const [gbAssignments, setGbAssignments] = useState<ClassAssignment[]>([]);
+  const gradebookScrollRef = useRef<HTMLDivElement | null>(null);
   const [members, setMembers] = useState<{
     teacher?: User;
     co_teachers: User[];
@@ -284,6 +287,18 @@ export function ClassroomPage({ embedded = false }: { embedded?: boolean }) {
     students: [],
     pending_students: [],
     banned_students: [],
+  });
+  const gradeRowByStudentId = useMemo(() => {
+    const m = new Map<string, GradebookRow>();
+    for (const r of gradeRows) m.set(r.student.id, r);
+    return m;
+  }, [gradeRows]);
+  const shouldVirtualizeGradebook = members.students.length > 20;
+  const gradebookVirtualizer = useVirtualizer({
+    count: shouldVirtualizeGradebook ? members.students.length : 0,
+    getScrollElement: () => gradebookScrollRef.current,
+    estimateSize: () => 56,
+    overscan: 8,
   });
   const [studentQuery, setStudentQuery] = useState('');
   const [searchHits, setSearchHits] = useState<StudentSearchHit[]>([]);
@@ -781,24 +796,44 @@ export function ClassroomPage({ embedded = false }: { embedded?: boolean }) {
   const exportGradebookExcel = async () => {
     if (!activeClass) return;
     try {
-      const XLSX = await import('xlsx');
+      const studentAverageScores: number[] = [];
       const rows = gradeRows.map((r) => {
         const obj: Record<string, string | number> = {
           'Họ và tên': r.student.full_name,
           'Tài khoản': r.student.username,
         };
+        const numericScores: number[] = [];
         gbAssignments.forEach((a) => {
           const cell = r.cells.find((c) => c.assignment_id === a.id);
-          obj[a.title] =
-            cell?.score !== null && cell?.score !== undefined
-              ? cell.score
-              : CELL_BADGE[cell?.status || 'NOT_SUBMITTED']?.label || 'Chưa làm';
+          if (cell?.score !== null && cell?.score !== undefined && Number.isFinite(cell.score)) {
+            obj[a.title] = cell.score;
+            numericScores.push(cell.score);
+          } else {
+            obj[a.title] = CELL_BADGE[cell?.status || 'NOT_SUBMITTED']?.label || 'Chưa làm';
+          }
         });
+        if (numericScores.length > 0) {
+          const avg =
+            Math.round(
+              (numericScores.reduce((sum, v) => sum + v, 0) / numericScores.length) * 100
+            ) / 100;
+          obj['Điểm trung bình'] = avg;
+          studentAverageScores.push(avg);
+        } else {
+          obj['Điểm trung bình'] = '—';
+        }
         return obj;
       });
-      const wb = XLSX.utils.book_new();
-      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), 'TienDoLop');
-      XLSX.writeFile(wb, `tien-do-${activeClass.join_code}.xlsx`);
+      const XLSX = await import('xlsx');
+      await exportGradebookToXlsx({
+        detailRows: rows,
+        studentAverageScores,
+        totalStudents: Math.max(members.students.length, gradeRows.length),
+        className: activeClass.name,
+        filenameBase: `tien-do-${activeClass.join_code}`,
+        xlsxMod: XLSX,
+      });
+      toast.success('Đã xuất bảng điểm Excel gồm 3 bảng: Chi tiết, Tổng quan & Phổ điểm!');
     } catch {
       toast.error('Không thể xuất tệp Excel lúc này. Vui lòng thử lại.');
     }
@@ -1860,9 +1895,12 @@ export function ClassroomPage({ embedded = false }: { embedded?: boolean }) {
                     {members.students.length === 0 ? (
                       <EmptyState icon={Users} title="Lớp chưa có học sinh nào" description="Dùng 1 trong 3 cách phía trên để thêm học sinh vào lớp." />
                     ) : (
-                      <div className="overflow-x-auto">
+                      <div
+                        ref={gradebookScrollRef}
+                        className={shouldVirtualizeGradebook ? 'max-h-[62vh] overflow-auto' : 'overflow-x-auto'}
+                      >
                         <table className="w-full text-left text-xs">
-                          <thead>
+                          <thead className={shouldVirtualizeGradebook ? 'sticky top-0 z-10 bg-surface' : ''}>
                             <tr className="border-b border-line text-ink-muted">
                               <th className="py-2 pr-3 font-medium">Học sinh</th>
                               {gbAssignments.map((a) => (
@@ -1874,8 +1912,72 @@ export function ClassroomPage({ embedded = false }: { embedded?: boolean }) {
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-line">
-                            {members.students.map((st) => {
-                              const row = gradeRows.find((r) => r.student.id === st.id);
+                            {shouldVirtualizeGradebook ? (() => {
+                              const vItems = gradebookVirtualizer.getVirtualItems();
+                              const paddingTop = vItems.length > 0 ? vItems[0].start : 0;
+                              const paddingBottom =
+                                vItems.length > 0
+                                  ? Math.max(0, gradebookVirtualizer.getTotalSize() - vItems[vItems.length - 1].end)
+                                  : 0;
+                              const colSpan = 1 + gbAssignments.length + (isManager ? 1 : 0);
+                              return (
+                                <>
+                                  {paddingTop > 0 && (
+                                    <tr aria-hidden="true">
+                                      <td colSpan={colSpan} style={{ height: `${paddingTop}px`, padding: 0, border: 0 }} />
+                                    </tr>
+                                  )}
+                                  {vItems.map((vRow) => {
+                                    const st = members.students[vRow.index];
+                                    if (!st) return null;
+                                    const row = gradeRowByStudentId.get(st.id);
+                                    return (
+                                      <tr key={st.id} data-index={vRow.index} ref={gradebookVirtualizer.measureElement}>
+                                        <td className="py-2.5 pr-3">
+                                          <p className="font-semibold text-ink">{st.full_name}</p>
+                                          <p className="text-[11px] text-ink-muted">@{st.username}</p>
+                                        </td>
+                                        {gbAssignments.map((a) => {
+                                          const cell = row?.cells.find((c) => c.assignment_id === a.id);
+                                          const stBadge = CELL_BADGE[cell?.status || 'NOT_SUBMITTED'] || CELL_BADGE.NOT_SUBMITTED;
+                                          return (
+                                            <td key={a.id} className="px-2 py-2 text-center">
+                                              <span className={`inline-block rounded-md px-2 py-0.5 text-[10px] font-semibold ${stBadge.cls}`}>
+                                                {cell?.score !== null && cell?.score !== undefined
+                                                  ? `${cell.score.toFixed(2)}đ`
+                                                  : stBadge.label}
+                                              </span>
+                                            </td>
+                                          );
+                                        })}
+                                        {isManager && (
+                                          <td className="py-2.5 pl-2 text-right">
+                                            <button
+                                              type="button"
+                                              onClick={async () => {
+                                                await api.post(`/api/classes/${activeClass.id}/students/${st.id}/ban`);
+                                                toast.info(`Đã tạm khóa học sinh ${st.full_name}`);
+                                                loadActiveDetails(activeClass.id, isManager);
+                                                loadClasses();
+                                              }}
+                                              className="inline-flex items-center gap-1 text-status-danger hover:underline"
+                                            >
+                                              <ShieldBan className="h-3.5 w-3.5" /> Khóa
+                                            </button>
+                                          </td>
+                                        )}
+                                      </tr>
+                                    );
+                                  })}
+                                  {paddingBottom > 0 && (
+                                    <tr aria-hidden="true">
+                                      <td colSpan={colSpan} style={{ height: `${paddingBottom}px`, padding: 0, border: 0 }} />
+                                    </tr>
+                                  )}
+                                </>
+                              );
+                            })() : members.students.map((st) => {
+                              const row = gradeRowByStudentId.get(st.id);
                               return (
                                 <tr key={st.id}>
                                   <td className="py-2.5 pr-3">
