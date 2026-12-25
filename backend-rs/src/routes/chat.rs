@@ -665,7 +665,7 @@ pub fn can_mute_in_channel(
     classroom: Option<&Classroom>,
 ) -> bool {
     match user.role {
-        Role::Admin => true,
+        Role::SuperAdmin | Role::Admin | Role::Moderator => true,
         Role::Teacher => {
             let Some(_cid) = channel_id.map(str::trim).filter(|s| s.starts_with("class:")) else {
                 return false;
@@ -1442,6 +1442,8 @@ pub async fn post_lucky_mlc_announcement(
         attachments: Vec::new(),
         reactions: HashMap::new(),
         deleted: false,
+        deleted_reason: None,
+        deleted_by: None,
         created_at: now_iso(),
         created_at_ms: now_ms,
     };
@@ -1709,7 +1711,28 @@ async fn dispatch_chat_message(
         .try_collect::<Vec<_>>()
         .await?;
 
-    let (filtered_content, _hits) = filter_chat_content(&req.content);
+    let (mut filtered_content, _hits) = filter_chat_content(&req.content);
+    let runtime_cfg = crate::routes::admin_v3::load_runtime_config(&state, &db).await;
+    if !runtime_cfg.custom_banned_words.is_empty() && !filtered_content.is_empty() {
+        let mut lower_buf = filtered_content.to_lowercase();
+        for bad in &runtime_cfg.custom_banned_words {
+            if !bad.is_empty() && lower_buf.contains(bad.as_str()) {
+                filtered_content = filtered_content.replace(bad.as_str(), "***");
+                lower_buf = filtered_content.to_lowercase();
+            }
+        }
+    }
+    if runtime_cfg.block_spam_links && !user.role.is_moderator() {
+        let low = filtered_content.to_lowercase();
+        if (low.contains("http://") || low.contains("https://") || low.contains("t.me/") || low.contains("bit.ly/"))
+            && !low.contains("metalearn")
+        {
+            return Err(AppError::validation(
+                "SPAM_LINK_BLOCKED",
+                "Liên kết ngoài hiện đang bị hạn chế để chống spam trong phòng trò chuyện.",
+            ));
+        }
+    }
     let attachments: Vec<ChatAttachment> = req.attachments.into_iter().take(4).collect();
     let clean_sticker = req
         .sticker_id
@@ -1809,6 +1832,8 @@ async fn dispatch_chat_message(
         attachments,
         reactions: HashMap::new(),
         deleted: false,
+        deleted_reason: None,
+        deleted_by: None,
         created_at: now_iso(),
         created_at_ms: now_ms,
     };
@@ -2121,7 +2146,16 @@ pub async fn report_message(
         reporter_id: auth.user.id,
         reporter_name: auth.user.full_name,
         reason: reason.chars().take(400).collect(),
+        status: "open".to_string(),
+        message_preview: Some(msg.content.chars().take(180).collect()),
+        sender_id: Some(msg.sender_id),
+        sender_name: Some(msg.sender_name),
+        resolved_by: None,
+        resolution_action: None,
+        resolution_note: None,
+        resolved_at: None,
         created_at: now_iso(),
+        created_at_ms: chrono::Utc::now().timestamp_millis(),
     };
     db.collection::<ChatReportDoc>("chat_reports")
         .insert_one(report)
@@ -3758,6 +3792,8 @@ mod tests {
             attachments: Vec::new(),
             reactions: HashMap::new(),
             deleted: false,
+            deleted_reason: None,
+            deleted_by: None,
             created_at: String::new(),
             created_at_ms: 1,
         }

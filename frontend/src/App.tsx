@@ -96,6 +96,9 @@ const ChatPage = lazy(() =>
 const CommunityHubPage = lazy(() =>
   import('@/pages/CommunityHubPage').then((m) => ({ default: m.CommunityHubPage }))
 );
+const PrivateGroupsPage = lazy(() =>
+  import('@/pages/PrivateGroupsPage').then((m) => ({ default: m.PrivateGroupsPage }))
+);
 const QuestsPage = lazy(() =>
   import('@/pages/QuestsPage').then((m) => ({ default: m.QuestsPage }))
 );
@@ -276,6 +279,14 @@ export function App() {
                           }
                         />
                         <Route
+                          path="/groups"
+                          element={
+                            <ProtectedRoute>
+                              <PrivateGroupsPage />
+                            </ProtectedRoute>
+                          }
+                        />
+                        <Route
                           path="/lessons/studio"
                           element={
                             <ProtectedRoute>
@@ -335,7 +346,7 @@ export function App() {
                         <Route
                           path="/teacher"
                           element={
-                            <ProtectedRoute roles={['TEACHER', 'ADMIN']}>
+                            <ProtectedRoute roles={['TEACHER', 'MODERATOR', 'ADMIN', 'SUPER_ADMIN']}>
                               <TeacherDashboardPage />
                             </ProtectedRoute>
                           }
@@ -373,11 +384,11 @@ export function App() {
                           }
                         />
 
-                        {/* Admin Only */}
+                        {/* Admin & Moderation Center */}
                         <Route
                           path="/admin"
                           element={
-                            <ProtectedRoute roles={['ADMIN']}>
+                            <ProtectedRoute roles={['MODERATOR', 'ADMIN', 'SUPER_ADMIN']}>
                               <AdminDashboardPage />
                             </ProtectedRoute>
                           }

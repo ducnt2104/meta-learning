@@ -135,9 +135,12 @@ export function ChatPage({ embedded = false }: { embedded?: boolean }) {
   const [restrictTarget, setRestrictTarget] = useState<{ id: string; name: string } | null>(null);
   const [reactPickerMsgId, setReactPickerMsgId] = useState<string | null>(null);
 
-  // Slow-mode live countdown
+  // Slow-mode & Admin Mute live countdown
   const [slowModeUntilMs, setSlowModeUntilMs] = useState<number | null>(null);
   const [slowModeRemaining, setSlowModeRemaining] = useState(0);
+  const [mutedUntilMs, setMutedUntilMs] = useState<number | null>(null);
+  const [muteReason, setMuteReason] = useState<string>('');
+  const [muteRemainingSec, setMuteRemainingSec] = useState(0);
 
   // Presence & Typing
   const [onlineUserIds, setOnlineUserIds] = useState<Set<string>>(new Set());
@@ -152,7 +155,11 @@ export function ChatPage({ embedded = false }: { embedded?: boolean }) {
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const lastTypingEmitRef = useRef<number>(0);
 
-  const isGlobalMod = user?.role === 'ADMIN' || user?.role === 'TEACHER';
+  const isGlobalMod =
+    user?.role === 'SUPER_ADMIN' ||
+    user?.role === 'ADMIN' ||
+    user?.role === 'MODERATOR' ||
+    user?.role === 'TEACHER';
 
   const requestedChannelParam = searchParams.get('channel') || '';
 
@@ -274,6 +281,25 @@ export function ChatPage({ embedded = false }: { embedded?: boolean }) {
     return () => window.clearInterval(timer);
   }, [slowModeUntilMs]);
 
+  // Live mute countdown tick
+  useEffect(() => {
+    if (!mutedUntilMs) {
+      setMuteRemainingSec(0);
+      return;
+    }
+    const tick = () => {
+      const rem = Math.max(0, Math.ceil((mutedUntilMs - Date.now()) / 1000));
+      setMuteRemainingSec(rem);
+      if (rem <= 0) {
+        setMutedUntilMs(null);
+        setMuteReason('');
+      }
+    };
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => window.clearInterval(timer);
+  }, [mutedUntilMs]);
+
   // Load initial cursor page when activeChannelId changes + join WS room
   useEffect(() => {
     if (!activeChannelId) return;
@@ -335,19 +361,90 @@ export function ChatPage({ embedded = false }: { embedded?: boolean }) {
       }
     });
 
-    const handleDeletedEvent = (payload: { message_id?: string; id?: string }) => {
+    const handleDeletedEvent = (payload: {
+      message_id?: string;
+      id?: string;
+      tombstone?: string;
+      reason?: string;
+    }) => {
       const mid = payload?.message_id || payload?.id;
       if (!mid) return;
-      setMessages((prev) => prev.filter((m) => m.id !== mid));
+      if (payload?.tombstone) {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === mid
+              ? {
+                  ...m,
+                  content: payload.tombstone!,
+                  sticker_id: null,
+                  share_card: null,
+                  lucky_mlc: null,
+                  deleted_by_mod: true,
+                }
+              : m
+          )
+        );
+      } else {
+        setMessages((prev) => prev.filter((m) => m.id !== mid));
+      }
     };
-    const unsubDeleted = realtimeWs.on<{ message_id?: string; id?: string }>(
-      'chat:deleted',
-      handleDeletedEvent
-    );
-    const unsubMessageDeleted = realtimeWs.on<{ message_id?: string; id?: string }>(
-      'chat:message_deleted',
-      handleDeletedEvent
-    );
+    const unsubDeleted = realtimeWs.on<{
+      message_id?: string;
+      id?: string;
+      tombstone?: string;
+      reason?: string;
+    }>('chat:deleted', handleDeletedEvent);
+    const unsubMessageDeleted = realtimeWs.on<{
+      message_id?: string;
+      id?: string;
+      tombstone?: string;
+      reason?: string;
+    }>('chat:message_deleted', handleDeletedEvent);
+
+    const unsubBulkDeleted = realtimeWs.on<{
+      channel_id?: string;
+      user_id?: string;
+      message_ids?: string[];
+      tombstone?: string;
+    }>('chat:bulk_deleted', (payload) => {
+      const ids = Array.isArray(payload?.message_ids) ? new Set(payload.message_ids) : null;
+      const targetUid = payload?.user_id;
+      setMessages((prev) =>
+        prev.map((m) => {
+          const hit = (ids && ids.has(m.id)) || (targetUid && m.sender_id === targetUid);
+          if (!hit) return m;
+          return {
+            ...m,
+            content: payload?.tombstone || 'Tin nhắn đã bị quản trị viên gỡ bỏ.',
+            sticker_id: null,
+            share_card: null,
+            lucky_mlc: null,
+            deleted_by_mod: true,
+          };
+        })
+      );
+    });
+
+    const unsubMuted = realtimeWs.on<{
+      user_id?: string;
+      channel_id?: string | null;
+      muted_until_ms?: number | null;
+      unmuted?: boolean;
+      reason?: string;
+    }>('chat:muted', (payload) => {
+      if (!payload?.user_id || payload.user_id !== user?.id) return;
+      if (payload.unmuted || !payload.muted_until_ms) {
+        setMutedUntilMs(null);
+        setMuteReason('');
+        toast.success('Tài khoản của bạn đã được gỡ cấm chat.');
+      } else {
+        setMutedUntilMs(payload.muted_until_ms);
+        setMuteReason(payload.reason || 'Vi phạm nội quy cộng đồng');
+        toast.warning(
+          `Bạn đang bị tạm cấm trò chuyện${payload.reason ? `: ${payload.reason}` : '.'}`
+        );
+      }
+    });
 
     const unsubReact = realtimeWs.on<{
       message_id?: string;
@@ -502,6 +599,8 @@ export function ChatPage({ embedded = false }: { embedded?: boolean }) {
       unsubMsg();
       unsubDeleted();
       unsubMessageDeleted();
+      unsubBulkDeleted();
+      unsubMuted();
       unsubReact();
       unsubTyping();
       unsubPresence();
@@ -559,16 +658,21 @@ export function ChatPage({ embedded = false }: { embedded?: boolean }) {
   const canManageActiveRoom = useMemo(() => {
     if (!activeChannel || !user || activeChannel.is_disbanded) return false;
     if (!isCustomManagedKind) return false;
-    if (user.role === 'ADMIN') return true;
+    if (user.role === 'SUPER_ADMIN' || user.role === 'ADMIN' || user.role === 'MODERATOR') return true;
     if (activeChannel.owner_id === user.id) return true;
     if (activeChannel.moderator_ids?.includes(user.id)) return true;
     if (activeChannel.my_role === 'OWNER' || activeChannel.my_role === 'MODERATOR') return true;
     return false;
   }, [activeChannel, user, isCustomManagedKind]);
 
-  const canBypassLockAndSlowMode = canManageActiveRoom || user?.role === 'ADMIN';
+  const canBypassLockAndSlowMode =
+    canManageActiveRoom ||
+    user?.role === 'SUPER_ADMIN' ||
+    user?.role === 'ADMIN' ||
+    user?.role === 'MODERATOR';
   const composerBlockedByDisband = Boolean(activeChannel?.is_disbanded);
   const composerBlockedByLock = Boolean(activeChannel?.is_locked && !canBypassLockAndSlowMode);
+  const composerBlockedByMute = muteRemainingSec > 0;
   const composerBlockedBySlowMode = slowModeRemaining > 0 && !canBypassLockAndSlowMode;
 
   const groupedChannels = useMemo(() => {
@@ -739,7 +843,13 @@ export function ChatPage({ embedded = false }: { embedded?: boolean }) {
 
   const handleSend = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeChannelId || composerBlockedByDisband || composerBlockedByLock || composerBlockedBySlowMode) {
+    if (
+      !activeChannelId ||
+      composerBlockedByDisband ||
+      composerBlockedByLock ||
+      composerBlockedByMute ||
+      composerBlockedBySlowMode
+    ) {
       return;
     }
     const text = draft.trim();
@@ -759,7 +869,13 @@ export function ChatPage({ embedded = false }: { embedded?: boolean }) {
   };
 
   const handleSendSticker = (sticker: ResolvedSticker) => {
-    if (!activeChannelId || composerBlockedByDisband || composerBlockedByLock || composerBlockedBySlowMode) {
+    if (
+      !activeChannelId ||
+      composerBlockedByDisband ||
+      composerBlockedByLock ||
+      composerBlockedByMute ||
+      composerBlockedBySlowMode
+    ) {
       return;
     }
     void dispatchOptimisticMessage({
@@ -1525,6 +1641,17 @@ export function ChatPage({ embedded = false }: { embedded?: boolean }) {
             </div>
           )}
 
+          {/* Live Admin Mute Strip */}
+          {composerBlockedByMute && (
+            <div className="flex items-center gap-2 border-t border-rose-500/30 bg-rose-500/10 px-4 py-2 text-xs font-medium text-rose-700 dark:text-rose-300">
+              <ShieldBan className="h-4 w-4 shrink-0" />
+              <span>
+                Bạn đang bị tạm cấm trò chuyện (còn <strong>{Math.ceil(muteRemainingSec / 60)} phút</strong>)
+                {muteReason ? ` — Lý do: ${muteReason}` : '.'}
+              </span>
+            </div>
+          )}
+
           {/* Live Slow-Mode Countdown Strip */}
           {composerBlockedBySlowMode && (
             <div className="flex items-center gap-2 border-t border-sky-500/30 bg-sky-500/10 px-4 py-1.5 text-xs font-medium text-sky-700 dark:text-sky-300">
@@ -1572,15 +1699,17 @@ export function ChatPage({ embedded = false }: { embedded?: boolean }) {
 
             <input
               type="text"
-              disabled={composerBlockedByDisband || composerBlockedByLock}
+              disabled={composerBlockedByDisband || composerBlockedByLock || composerBlockedByMute}
               value={draft}
               onChange={(e) => handleDraftChange(e.target.value)}
               placeholder={
                 composerBlockedByDisband
                   ? 'Phòng đã giải tán'
+                  : composerBlockedByMute
+                  ? 'Bạn đang bị tạm cấm trò chuyện'
                   : composerBlockedByLock
                   ? 'Phòng đang khóa (Chỉ đọc)'
-                  : 'Nhắn tin hoặc gõ công thức LaTeX ($\\int_0^1 x^2 dx$)...'
+                  : 'Nhắn tin hoặc gõ công thức Toán ($\\int_0^1 x^2 dx$)...'
               }
               className="input min-h-[40px] min-w-0 flex-1 text-sm disabled:opacity-60"
             />
@@ -1590,6 +1719,7 @@ export function ChatPage({ embedded = false }: { embedded?: boolean }) {
               disabled={
                 composerBlockedByDisband ||
                 composerBlockedByLock ||
+                composerBlockedByMute ||
                 composerBlockedBySlowMode ||
                 (!draft.trim() && !pendingCard)
               }

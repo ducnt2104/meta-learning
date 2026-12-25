@@ -17,9 +17,12 @@ const LazyClassroomPage = lazy(() =>
 const LazyChatPage = lazy(() =>
   import('@/pages/ChatPage').then((m) => ({ default: m.ChatPage }))
 );
+const LazyPrivateGroupsPage = lazy(() =>
+  import('@/pages/PrivateGroupsPage').then((m) => ({ default: m.PrivateGroupsPage }))
+);
 
 function parseCommunityTab(raw: string | null): CommunityTabId {
-  if (raw === 'classes' || raw === 'chat' || raw === 'requests' || raw === 'discover') {
+  if (raw === 'groups' || raw === 'classes' || raw === 'chat' || raw === 'requests' || raw === 'discover') {
     return raw;
   }
   return 'discover';
@@ -76,6 +79,18 @@ export function CommunityHubPage() {
         {activeTab === 'discover' && (
           <CommunityDiscoverPanel onJumpToRequests={() => handleSelectTab('requests')} />
         )}
+
+        {activeTab === 'groups' &&
+          (isAuthenticated ? (
+            <Suspense fallback={<LoadingSpinner label="Đang mở không gian Nhóm kín..." />}>
+              <LazyPrivateGroupsPage embedded />
+            </Suspense>
+          ) : (
+            renderAuthGate(
+              'Đăng nhập để tham gia Nhóm kín',
+              'Tạo tổ chuyên môn ra đề bí mật cho Giáo viên hoặc nhóm học tập Pomodoro cùng bạn bè.'
+            )
+          ))}
 
         {activeTab === 'classes' &&
           (isAuthenticated ? (

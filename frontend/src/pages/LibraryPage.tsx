@@ -14,6 +14,7 @@ import {
   Flag,
   FlaskConical,
   HardDriveDownload,
+  Layers,
   LineChart,
   Play,
   Plus,
@@ -59,7 +60,13 @@ import {
   getAllCompletedLabIds,
   getSavedLabIds,
   localFuzzyFilterLabs,
+  saveLabOffline,
 } from '@/labs-catalog/offlineStore';
+import {
+  buildUnifiedLabGroups,
+  findUnifiedGroupByLabId,
+  type UnifiedLabGroup,
+} from '@/labs-catalog/unifiedLabs';
 import {
   getLabSubjectMeta,
   LAB_DIFFICULTY_LABELS,
@@ -252,6 +259,8 @@ export function LibraryPage() {
   });
   const [labQuery, setLabQuery] = useState<string>(() => new URLSearchParams(window.location.search).get('q') || '');
   const [labOfflineOnly, setLabOfflineOnly] = useState(false);
+  const [labDisplayStyle, setLabDisplayStyle] = useState<'unified' | 'individual'>('unified');
+  const [savingGroupId, setSavingGroupId] = useState<string | null>(null);
   const [savedLabIds, setSavedLabIds] = useState<Set<string>>(new Set());
   const [completedLabIds, setCompletedLabIds] = useState<Set<string>>(new Set());
   const [activeLabItem, setActiveLabItem] = useState<LabCatalogItem | null>(null);
@@ -469,8 +478,19 @@ export function LibraryPage() {
     completedLabIds,
   ]);
 
+  const allUnifiedGroups = useMemo(() => buildUnifiedLabGroups(manifest), [manifest]);
+  const filteredUnifiedGroups = useMemo(() => buildUnifiedLabGroups(filteredLabs), [filteredLabs]);
+
+  const activeUnifiedGroup = useMemo<UnifiedLabGroup | null>(() => {
+    if (!activeLabItem) return null;
+    return (
+      findUnifiedGroupByLabId(allUnifiedGroups, activeLabItem.id) ??
+      findUnifiedGroupByLabId(filteredUnifiedGroups, activeLabItem.id)
+    );
+  }, [activeLabItem, allUnifiedGroups, filteredUnifiedGroups]);
+
   const labPagination = usePagination({
-    totalItems: filteredLabs.length,
+    totalItems: labDisplayStyle === 'unified' ? filteredUnifiedGroups.length : filteredLabs.length,
     defaultLimit: 12,
     isLoading: loadingManifest,
     syncUrl: viewMode === 'interactive_labs',
@@ -482,6 +502,62 @@ export function LibraryPage() {
     const start = (labPagination.page - 1) * labPagination.limit;
     return filteredLabs.slice(start, start + labPagination.limit);
   }, [filteredLabs, labPagination.page, labPagination.limit]);
+
+  const pagedUnifiedGroups = useMemo(() => {
+    const start = (labPagination.page - 1) * labPagination.limit;
+    return filteredUnifiedGroups.slice(start, start + labPagination.limit);
+  }, [filteredUnifiedGroups, labPagination.page, labPagination.limit]);
+
+  const handleSaveUnifiedOffline = useCallback(
+    async (group: UnifiedLabGroup) => {
+      setSavingGroupId(group.id);
+      try {
+        let count = 0;
+        for (const mode of group.modes) {
+          const full = await loadLabById(mode.labId, mode.entry.subject);
+          if (full) {
+            await saveLabOffline(full);
+            count += 1;
+          }
+        }
+        setSavedLabIds((prev) => {
+          const next = new Set(prev);
+          for (const m of group.modes) next.add(m.labId);
+          return next;
+        });
+        toast.success(`Đã lưu ngoại tuyến trọn bộ ${count} chế độ của "${group.title}"!`);
+      } catch {
+        toast.error('Không thể lưu trọn bộ phòng thí nghiệm ngoại tuyến lúc này.');
+      } finally {
+        setSavingGroupId(null);
+      }
+    },
+    [toast]
+  );
+
+  const openInteractiveLabById = useCallback(
+    async (labId: string, subjectHint?: LabSubjectId) => {
+      setLoadingLabItem(true);
+      const loaded = await loadLabById(labId, subjectHint);
+      setLoadingLabItem(false);
+      if (loaded) {
+        setActiveLabItem(loaded);
+        setSearchParams(
+          (prev) => {
+            const next = new URLSearchParams(prev);
+            next.set('lab', loaded.id);
+            next.set('subject', loaded.subject);
+            return next;
+          },
+          { replace: true }
+        );
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      } else {
+        toast.error('Không thể mở mô phỏng lúc này.');
+      }
+    },
+    [setSearchParams, toast]
+  );
 
   const openInteractiveLab = useCallback(
     async (entry: LabManifestEntry) => {
@@ -1067,6 +1143,11 @@ export function LibraryPage() {
         {activeLabItem && !loadingLabItem && (
           <LabWorkspaceShell
             item={activeLabItem}
+            unifiedGroup={activeUnifiedGroup}
+            onSelectMode={(nextLabId) =>
+              void openInteractiveLabById(nextLabId, activeLabItem.subject)
+            }
+            onSaveUnifiedOffline={handleSaveUnifiedOffline}
             isOfflineSaved={savedLabIds.has(activeLabItem.id)}
             isInitiallyCompleted={completedLabIds.has(activeLabItem.id)}
             onOfflineChanged={(id, saved) => {
@@ -1278,7 +1359,15 @@ export function LibraryPage() {
 
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-ink-muted">
                 <span>
-                  Hiển thị <strong className="text-ink">{filteredLabs.length}</strong> mô phỏng
+                  {labDisplayStyle === 'unified' ? (
+                    <>
+                      Hiển thị <strong className="text-ink">{filteredUnifiedGroups.length}</strong> phòng thí nghiệm hợp nhất ({filteredLabs.length} chế độ bài học)
+                    </>
+                  ) : (
+                    <>
+                      Hiển thị <strong className="text-ink">{filteredLabs.length}</strong> mô phỏng lẻ
+                    </>
+                  )}
                   {labSubject === 'all' && !allSubjectsLoaded && (
                     <button
                       type="button"
@@ -1294,32 +1383,64 @@ export function LibraryPage() {
                     </span>
                   )}
                 </span>
-                {hasLabFilters && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setLabSubject('all');
-                      setLabGrade('all');
-                      setLabChapter('');
-                      setLabEngine('all');
-                      setLabDifficulty('all');
-                      setLabStatus('all');
-                      setLabQuery('');
-                      setLabOfflineOnly(false);
-                      labPagination.setPage(1);
-                    }}
-                    className="inline-flex items-center gap-1 font-semibold text-accent-600 hover:underline"
-                  >
-                    <RotateCcw className="h-3 w-3" /> Đặt lại bộ lọc
-                  </button>
-                )}
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="inline-flex rounded-lg border border-line bg-surface-muted p-0.5 text-[11px] font-semibold">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLabDisplayStyle('unified');
+                        labPagination.setPage(1);
+                      }}
+                      className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 transition-colors ${
+                        labDisplayStyle === 'unified'
+                          ? 'bg-accent-600 text-white shadow-sm'
+                          : 'text-ink-secondary hover:text-ink'
+                      }`}
+                    >
+                      <Layers className="h-3 w-3" /> Hợp nhất theo chủ đề
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLabDisplayStyle('individual');
+                        labPagination.setPage(1);
+                      }}
+                      className={`rounded-md px-2.5 py-1 transition-colors ${
+                        labDisplayStyle === 'individual'
+                          ? 'bg-accent-600 text-white shadow-sm'
+                          : 'text-ink-secondary hover:text-ink'
+                      }`}
+                    >
+                      Tất cả bài lẻ
+                    </button>
+                  </div>
+                  {hasLabFilters && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLabSubject('all');
+                        setLabGrade('all');
+                        setLabChapter('');
+                        setLabEngine('all');
+                        setLabDifficulty('all');
+                        setLabStatus('all');
+                        setLabQuery('');
+                        setLabOfflineOnly(false);
+                        labPagination.setPage(1);
+                      }}
+                      className="inline-flex items-center gap-1 font-semibold text-accent-600 hover:underline"
+                    >
+                      <RotateCcw className="h-3 w-3" /> Đặt lại bộ lọc
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
 
-            {/* Catalog Grid */}
+            {/* Catalog Grid: Unified Interactive Labs (default) vs Individual Mode List */}
             {loadingManifest ? (
               <SkeletonCardGrid count={9} />
-            ) : pagedLabs.length === 0 ? (
+            ) : (labDisplayStyle === 'unified' ? pagedUnifiedGroups.length : pagedLabs.length) === 0 ? (
               <EmptyState
                 icon={FlaskConical}
                 title="Không tìm thấy mô phỏng phù hợp"
@@ -1344,6 +1465,138 @@ export function LibraryPage() {
                   </button>
                 }
               />
+            ) : labDisplayStyle === 'unified' ? (
+              <>
+                <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                  {pagedUnifiedGroups.map((group) => {
+                    const subj = getLabSubjectMeta(group.subject);
+                    const doneCount = group.modes.filter((m) => completedLabIds.has(m.labId)).length;
+                    const offlineCount = group.modes.filter((m) => savedLabIds.has(m.labId)).length;
+                    const allOffline = offlineCount === group.modes.length && group.modes.length > 0;
+                    const isActiveGroup = Boolean(
+                      activeLabItem && group.modes.some((m) => m.labId === activeLabItem.id)
+                    );
+                    const gradeLabel =
+                      group.grades.length === 1
+                        ? `L${group.grades[0]}`
+                        : `L${group.grades[0]}–${group.grades[group.grades.length - 1]}`;
+
+                    return (
+                      <article
+                        key={group.id}
+                        className={`card flex flex-col justify-between gap-3 p-4 transition-all hover:border-accent-400 ${
+                          isActiveGroup ? 'ring-2 ring-accent-500' : ''
+                        }`}
+                      >
+                        <div className="space-y-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span
+                                className="rounded-full px-2 py-0.5 text-[10px] font-bold text-white"
+                                style={{ backgroundColor: subj.color }}
+                              >
+                                {subj.shortLabel} · {gradeLabel}
+                              </span>
+                              <span className="inline-flex items-center gap-1 rounded-full bg-accent-600/12 px-2 py-0.5 text-[10px] font-bold text-accent-700 dark:text-accent-300">
+                                <Layers className="h-3 w-3" /> {group.modes.length} chế độ
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              {allOffline && (
+                                <span
+                                  className="text-status-success"
+                                  title="Đã lưu ngoại tuyến trọn bộ"
+                                >
+                                  <HardDriveDownload className="h-3.5 w-3.5" />
+                                </span>
+                              )}
+                              {doneCount > 0 && (
+                                <span className="badge-success px-2 py-0.5 text-[10px]">
+                                  <Award className="h-3 w-3" /> {doneCount}/{group.modes.length}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          <div>
+                            <h3 className="line-clamp-2 text-sm font-extrabold text-ink">
+                              {group.title}
+                            </h3>
+                            <p className="mt-0.5 truncate text-[11px] font-medium text-accent-600">
+                              {group.subtitle}
+                            </p>
+                          </div>
+
+                          <p className="line-clamp-2 text-xs leading-relaxed text-ink-muted">
+                            {group.summary}
+                          </p>
+
+                          {/* Quick Mode Preview Chips */}
+                          <div className="flex flex-wrap gap-1 pt-0.5">
+                            {group.modes.slice(0, 4).map((m) => (
+                              <button
+                                key={m.labId}
+                                type="button"
+                                onClick={() => void openInteractiveLab(m.entry)}
+                                className="max-w-full truncate rounded-lg border border-line bg-surface-muted/60 px-2 py-1 text-[10px] font-semibold text-ink-secondary transition-colors hover:border-accent-500 hover:bg-accent-600/10 hover:text-accent-700 dark:hover:text-accent-300"
+                                title={m.entry.title}
+                              >
+                                {m.shortLabel}
+                              </button>
+                            ))}
+                            {group.modes.length > 4 && (
+                              <span className="rounded-lg bg-surface-muted/40 px-2 py-1 text-[10px] font-semibold text-ink-muted">
+                                +{group.modes.length - 4} chế độ
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2 border-t border-line pt-3">
+                          <button
+                            type="button"
+                            disabled={savingGroupId === group.id}
+                            onClick={() => void handleSaveUnifiedOffline(group)}
+                            className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold transition-colors ${
+                              allOffline
+                                ? 'text-status-success'
+                                : 'text-ink-muted hover:bg-surface-muted hover:text-ink'
+                            }`}
+                            title="Lưu trọn bộ tất cả chế độ của phòng thí nghiệm này để mở khi không có mạng"
+                          >
+                            <HardDriveDownload className="h-3.5 w-3.5" />
+                            {savingGroupId === group.id
+                              ? 'Đang lưu...'
+                              : allOffline
+                              ? 'Đã lưu ngoại tuyến'
+                              : 'Lưu ngoại tuyến'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void openInteractiveLab(group.modes[0].entry)}
+                            className="btn-accent min-h-[34px] shrink-0 px-3 py-1.5 text-xs font-semibold"
+                          >
+                            <Play className="h-3.5 w-3.5" />
+                            Mở phòng thí nghiệm
+                          </button>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+
+                {filteredUnifiedGroups.length > 0 && (
+                  <PaginationBar
+                    page={labPagination.page}
+                    totalPages={labPagination.totalPages}
+                    totalItems={filteredUnifiedGroups.length}
+                    limit={labPagination.limit}
+                    onPageChange={labPagination.setPage}
+                    onLimitChange={labPagination.setLimit}
+                    itemLabel="phòng thí nghiệm"
+                  />
+                )}
+              </>
             ) : (
               <>
                 <div className="grid gap-3.5 sm:grid-cols-2 lg:grid-cols-3">

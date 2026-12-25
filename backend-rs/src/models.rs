@@ -8,7 +8,10 @@ pub use crate::models_v25::*;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum Role {
+    #[serde(rename = "SUPER_ADMIN", alias = "SUPERADMIN")]
+    SuperAdmin,
     Admin,
+    Moderator,
     Teacher,
     Student,
 }
@@ -16,15 +19,46 @@ pub enum Role {
 impl Role {
     pub fn as_str(&self) -> &'static str {
         match self {
+            Role::SuperAdmin => "SUPER_ADMIN",
             Role::Admin => "ADMIN",
+            Role::Moderator => "MODERATOR",
             Role::Teacher => "TEACHER",
             Role::Student => "STUDENT",
         }
     }
 
+    /// Strict 5-tier RBAC hierarchy: SuperAdmin (5) > Admin (4) > Moderator (3) > Teacher (2) > Student (1).
+    pub fn rank(&self) -> u8 {
+        match self {
+            Role::SuperAdmin => 5,
+            Role::Admin => 4,
+            Role::Moderator => 3,
+            Role::Teacher => 2,
+            Role::Student => 1,
+        }
+    }
+
+    pub fn is_super_admin(&self) -> bool {
+        matches!(self, Role::SuperAdmin)
+    }
+
+    pub fn is_admin(&self) -> bool {
+        matches!(self, Role::SuperAdmin | Role::Admin)
+    }
+
+    pub fn is_moderator(&self) -> bool {
+        matches!(self, Role::SuperAdmin | Role::Admin | Role::Moderator)
+    }
+
+    pub fn is_teacher_or_above(&self) -> bool {
+        self.rank() >= Role::Teacher.rank()
+    }
+
     pub fn from_str_flex(s: &str) -> Option<Self> {
         match s.trim().to_ascii_uppercase().as_str() {
+            "SUPER_ADMIN" | "SUPERADMIN" | "QUAN_TRI_CAP_CAO" => Some(Role::SuperAdmin),
             "ADMIN" | "QUAN_TRI" | "QUẢN TRỊ" => Some(Role::Admin),
+            "MODERATOR" | "MOD" | "KIEM_DUYET" | "KIỂM DUYỆT" => Some(Role::Moderator),
             "TEACHER" | "GIÁO VIÊN" | "GIAO_VIEN" | "GV" => Some(Role::Teacher),
             "STUDENT" | "HỌC SINH" | "HOC_SINH" | "HS" => Some(Role::Student),
             _ => None,
@@ -301,6 +335,10 @@ pub struct Question {
     pub mermaid_diagram: Option<String>,
     #[serde(default)]
     pub interactive_graph: Option<InteractiveGraphSpec>,
+    #[serde(default)]
+    pub media_blocks: Vec<QuestionMediaBlock>,
+    #[serde(default)]
+    pub explanation_media_blocks: Vec<QuestionMediaBlock>,
 }
 
 impl Question {
@@ -361,6 +399,8 @@ impl Question {
             hint: String::new(),
             mermaid_diagram: None,
             interactive_graph: None,
+            media_blocks: Vec::new(),
+            explanation_media_blocks: Vec::new(),
         }
     }
 }
@@ -401,6 +441,8 @@ pub struct PublicQuestion {
     pub mermaid_diagram: Option<String>,
     #[serde(default)]
     pub interactive_graph: Option<InteractiveGraphSpec>,
+    #[serde(default)]
+    pub media_blocks: Vec<QuestionMediaBlock>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -470,6 +512,10 @@ pub struct QuestionBankItem {
     pub mermaid_diagram: Option<String>,
     #[serde(default)]
     pub interactive_graph: Option<InteractiveGraphSpec>,
+    #[serde(default)]
+    pub media_blocks: Vec<QuestionMediaBlock>,
+    #[serde(default)]
+    pub explanation_media_blocks: Vec<QuestionMediaBlock>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -730,6 +776,10 @@ pub struct SubmissionDetail {
     pub mermaid_diagram: Option<String>,
     #[serde(default)]
     pub interactive_graph: Option<InteractiveGraphSpec>,
+    #[serde(default)]
+    pub media_blocks: Vec<QuestionMediaBlock>,
+    #[serde(default)]
+    pub explanation_media_blocks: Vec<QuestionMediaBlock>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

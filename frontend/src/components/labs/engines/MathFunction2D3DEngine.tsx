@@ -1,10 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Box, Grid, Pause, Play, RotateCcw, TrendingUp } from 'lucide-react';
+import { Box, Eye, Grid, Hand, Pause, Play, RotateCcw, TrendingUp } from 'lucide-react';
 import type { LabEngineProps } from '@/labs-catalog/types';
 import { evalLabExpr, formatLabNumber } from '@/labs-catalog/expr';
 import { simEvalF32Sync } from '@/labs-catalog/wasmBridge';
 import { useCanvasViewport, type CanvasFrameInfo } from '@/hooks/useCanvasViewport';
 import { safeDiv, safeLog10 } from '../labMath';
+import { analyzeQuadratic, quadraticCoeffsFromVertex } from '../pureMathPhysicsEngine';
 
 function pickParam(params: Record<string, number>, keys: string[], fallback: number): number {
   for (const k of keys) {
@@ -16,6 +17,11 @@ function pickParam(params: Record<string, number>, keys: string[], fallback: num
     if (found && Number.isFinite(found[1])) return found[1];
   }
   return fallback;
+}
+
+function resolvedSceneHint(scene: string, id: string): boolean {
+  const s = `${scene} ${id}`.toLowerCase();
+  return s.includes('parabol') || s.includes('quad') || s.includes('tam-thuc') || s.includes('bac-hai');
 }
 
 function defaultExpr2D(scene: string): string {
@@ -84,17 +90,41 @@ export const MathFunction2D3DEngine: React.FC<LabEngineProps> = ({
 
   const [viewMode, setViewMode] = useState<'2d' | '3d'>(initial3D ? '3d' : '2d');
   const [showDerivative, setShowDerivative] = useState(true);
+  const [xrayMode, setXrayMode] = useState(true);
+  const [hasDraggedOnce, setHasDraggedOnce] = useState(false);
   const [playing, setPlaying] = useState(!reduceMotion);
   const [zoom, setZoom] = useState(1);
   const [localX0, setLocalX0] = useState(1);
   const [orbit, setOrbit] = useState({ yaw: 0.72, pitch: 0.56 });
 
-  const draggingRef = useRef<{ active: boolean; lastX: number; lastY: number }>({
+  const draggingRef = useRef<{
+    active: boolean;
+    target: 'probe' | 'vertex' | 'orbit';
+    lastX: number;
+    lastY: number;
+  }>({
     active: false,
+    target: 'probe',
     lastX: 0,
     lastY: 0,
   });
   const phaseRef = useRef(0);
+
+  const isQuadraticVertexDraggable = useMemo(() => {
+    const keys = new Set(item.preset_params.map((p) => p.key));
+    return (
+      keys.has('a') &&
+      keys.has('b') &&
+      keys.has('c') &&
+      (item.scene.toLowerCase().includes('parabola') ||
+        resolvedSceneHint(item.scene, item.id))
+    );
+  }, [item.preset_params, item.scene, item.id]);
+
+  const quadInfo = useMemo(() => {
+    if (!isQuadraticVertexDraggable) return null;
+    return analyzeQuadratic(params.a ?? 1, params.b ?? 0, params.c ?? 0);
+  }, [isQuadraticVertexDraggable, params.a, params.b, params.c]);
 
   useEffect(() => {
     setViewMode(initial3D ? '3d' : '2d');
@@ -427,6 +457,62 @@ export const MathFunction2D3DEngine: React.FC<LabEngineProps> = ({
         ctx.rect(padL, padT, plotW, plotH);
         ctx.clip();
 
+        // X-Ray visual annotations: shaded sign regions (f(x) > 0 vs f(x) < 0) & symmetry axis
+        if (xrayMode) {
+          const yZeroPx = toPy(0);
+          for (let i = 0; i < pts.length - 1; i++) {
+            const p0 = pts[i];
+            const p1 = pts[i + 1];
+            if (!Number.isFinite(p0.y) || !Number.isFinite(p1.y)) continue;
+            if (Math.abs(p1.y - p0.y) > (yMax - yMin) * 0.6) continue;
+            const px0 = toPx(p0.x);
+            const py0 = toPy(p0.y);
+            const px1 = toPx(p1.x);
+            const py1 = toPy(p1.y);
+            ctx.fillStyle =
+              p0.y + p1.y >= 0
+                ? isDark
+                  ? 'rgba(16, 185, 129, 0.13)'
+                  : 'rgba(16, 185, 129, 0.11)'
+                : isDark
+                  ? 'rgba(244, 63, 94, 0.14)'
+                  : 'rgba(244, 63, 94, 0.11)';
+            ctx.beginPath();
+            ctx.moveTo(px0, yZeroPx);
+            ctx.lineTo(px0, py0);
+            ctx.lineTo(px1, py1);
+            ctx.lineTo(px1, yZeroPx);
+            ctx.closePath();
+            ctx.fill();
+          }
+
+          if (quadInfo && quadInfo.valid) {
+            const symPx = toPx(quadInfo.axisOfSymmetry);
+            const vxPx = toPx(quadInfo.vertexX);
+            const vyPx = toPy(quadInfo.vertexY);
+            // Dashed axis of symmetry x = -b/2a
+            ctx.strokeStyle = isDark ? 'rgba(251, 146, 60, 0.65)' : 'rgba(234, 88, 12, 0.65)';
+            ctx.lineWidth = 1.5;
+            ctx.setLineDash([6, 4]);
+            ctx.beginPath();
+            ctx.moveTo(symPx, padT);
+            ctx.lineTo(symPx, padT + plotH);
+            ctx.stroke();
+            // Horizontal guide to y-axis
+            if (xMin <= 0 && xMax >= 0) {
+              ctx.beginPath();
+              ctx.moveTo(toPx(0), vyPx);
+              ctx.lineTo(vxPx, vyPx);
+              ctx.stroke();
+            }
+            ctx.setLineDash([]);
+            ctx.font = 'bold 10px ui-monospace, SFMono-Regular, monospace';
+            ctx.fillStyle = isDark ? '#fdba74' : '#c2410c';
+            ctx.textAlign = 'left';
+            ctx.fillText(`Trục đối xứng x = ${formatLabNumber(quadInfo.axisOfSymmetry, 2)}`, symPx + 6, padT + 14);
+          }
+        }
+
         // Derivative overlay f'(x)
         if (showDerivative) {
           const dh = Math.max(1e-3, (xMax - xMin) * 1e-3);
@@ -547,14 +633,47 @@ export const MathFunction2D3DEngine: React.FC<LabEngineProps> = ({
           ctx.fillText(label, bx + 7, by + 14.5);
         }
 
+        // Direct-manipulation glowing orange Vertex Handle for Quadratic Parabolas
+        if (quadInfo && quadInfo.valid) {
+          const vxPx = toPx(quadInfo.vertexX);
+          const vyPx = toPy(quadInfo.vertexY);
+          ctx.save();
+          ctx.fillStyle = 'rgba(249, 115, 22, 0.25)';
+          ctx.beginPath();
+          ctx.arc(vxPx, vyPx, 13, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = '#f97316';
+          ctx.beginPath();
+          ctx.arc(vxPx, vyPx, 7, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 2.2;
+          ctx.stroke();
+          ctx.font = 'bold 11px ui-monospace, SFMono-Regular, monospace';
+          ctx.fillStyle = isDark ? '#fed7aa' : '#9a3412';
+          ctx.textAlign = 'center';
+          ctx.fillText(
+            `Đỉnh I(${formatLabNumber(quadInfo.vertexX, 2)}; ${formatLabNumber(quadInfo.vertexY, 2)})`,
+            vxPx,
+            quadInfo.opensUp ? vyPx + 22 : vyPx - 14
+          );
+          ctx.restore();
+        }
+
         // Roots markers
         for (const r of roots) {
           const rx = toPx(r);
           const ry = toPy(0);
           ctx.fillStyle = '#10b981';
           ctx.beginPath();
-          ctx.arc(rx, ry, 4.2, 0, Math.PI * 2);
+          ctx.arc(rx, ry, 4.8, 0, Math.PI * 2);
           ctx.fill();
+          if (xrayMode) {
+            ctx.font = 'bold 10px ui-monospace, SFMono-Regular, monospace';
+            ctx.fillStyle = isDark ? '#6ee7b7' : '#047857';
+            ctx.textAlign = 'center';
+            ctx.fillText(`x=${formatLabNumber(r, 2)}`, rx, ry - 8);
+          }
         }
 
         // Extrema markers
@@ -674,19 +793,62 @@ export const MathFunction2D3DEngine: React.FC<LabEngineProps> = ({
   useEffect(() => {
     viewport.redraw();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [viewMode, isDark, domain2D, analysis2D, surface3D, showDerivative, activeX0, x0ParamKey, orbit]);
+  }, [viewMode, isDark, domain2D, analysis2D, surface3D, showDerivative, xrayMode, quadInfo, activeX0, x0ParamKey, orbit]);
+
+  const mapPointerToWorld2D = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const padL = 46;
+    const padR = 20;
+    const padT = 22;
+    const padB = 34;
+    const plotW = Math.max(1, rect.width - padL - padR);
+    const plotH = Math.max(1, rect.height - padT - padB);
+    const fracX = Math.max(0, Math.min(1, (e.clientX - rect.left - padL) / plotW));
+    const fracY = Math.max(0, Math.min(1, (e.clientY - rect.top - padT) / plotH));
+    const wx = domain2D.xMin + fracX * (domain2D.xMax - domain2D.xMin);
+    const wy = analysis2D.yMax - fracY * (analysis2D.yMax - analysis2D.yMin);
+    return { wx, wy, px: e.clientX - rect.left, py: e.clientY - rect.top, rect };
+  };
+
+  const applyVertexDrag = (wx: number, wy: number) => {
+    const aVal = Math.abs(params.a ?? 1) < 0.2 ? 1 : (params.a ?? 1);
+    const { b, c } = quadraticCoeffsFromVertex(aVal, wx, wy);
+    setParam('b', Number(b.toFixed(2)));
+    setParam('c', Number(c.toFixed(2)));
+  };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     e.currentTarget.setPointerCapture(e.pointerId);
-    draggingRef.current = { active: true, lastX: e.clientX, lastY: e.clientY };
-    if (viewMode === '2d') {
-      const rect = e.currentTarget.getBoundingClientRect();
+    setHasDraggedOnce(true);
+    if (viewMode === '3d') {
+      draggingRef.current = { active: true, target: 'orbit', lastX: e.clientX, lastY: e.clientY };
+      return;
+    }
+    const { wx, wy, px, py, rect } = mapPointerToWorld2D(e);
+    let target: 'probe' | 'vertex' = 'probe';
+    if (quadInfo && quadInfo.valid) {
       const padL = 46;
       const padR = 20;
-      const frac = Math.max(0, Math.min(1, (e.clientX - rect.left - padL) / Math.max(1, rect.width - padL - padR)));
-      const newX = domain2D.xMin + frac * (domain2D.xMax - domain2D.xMin);
-      setLocalX0(newX);
-      if (x0ParamKey) setParam(x0ParamKey, Number(newX.toFixed(2)));
+      const padT = 22;
+      const padB = 34;
+      const vxPx =
+        padL +
+        safeDiv(quadInfo.vertexX - domain2D.xMin, domain2D.xMax - domain2D.xMin, 0.5) *
+          Math.max(1, rect.width - padL - padR);
+      const vyPx =
+        padT +
+        safeDiv(analysis2D.yMax - quadInfo.vertexY, analysis2D.yMax - analysis2D.yMin, 0.5) *
+          Math.max(1, rect.height - padT - padB);
+      if (Math.hypot(px - vxPx, py - vyPx) <= 28) {
+        target = 'vertex';
+      }
+    }
+    draggingRef.current = { active: true, target, lastX: e.clientX, lastY: e.clientY };
+    if (target === 'vertex') {
+      applyVertexDrag(wx, wy);
+    } else {
+      setLocalX0(wx);
+      if (x0ParamKey) setParam(x0ParamKey, Number(wx.toFixed(2)));
     }
   };
 
@@ -701,14 +863,13 @@ export const MathFunction2D3DEngine: React.FC<LabEngineProps> = ({
         yaw: prev.yaw + dx * 0.01,
         pitch: Math.max(-1.25, Math.min(1.25, prev.pitch + dy * 0.01)),
       }));
+    } else if (draggingRef.current.target === 'vertex') {
+      const { wx, wy } = mapPointerToWorld2D(e);
+      applyVertexDrag(wx, wy);
     } else {
-      const rect = e.currentTarget.getBoundingClientRect();
-      const padL = 46;
-      const padR = 20;
-      const frac = Math.max(0, Math.min(1, (e.clientX - rect.left - padL) / Math.max(1, rect.width - padL - padR)));
-      const newX = domain2D.xMin + frac * (domain2D.xMax - domain2D.xMin);
-      setLocalX0(newX);
-      if (x0ParamKey) setParam(x0ParamKey, Number(newX.toFixed(2)));
+      const { wx } = mapPointerToWorld2D(e);
+      setLocalX0(wx);
+      if (x0ParamKey) setParam(x0ParamKey, Number(wx.toFixed(2)));
     }
   };
 
@@ -747,19 +908,35 @@ export const MathFunction2D3DEngine: React.FC<LabEngineProps> = ({
             <Box className="h-3.5 w-3.5" /> Mặt cong 3D
           </button>
           {viewMode === '2d' && (
-            <button
-              type="button"
-              onClick={() => setShowDerivative((v) => !v)}
-              className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${
-                showDerivative
-                  ? 'bg-emerald-500/20 text-emerald-500 ring-1 ring-emerald-500/40'
-                  : isDark
-                    ? 'bg-slate-800 text-slate-400'
-                    : 'bg-slate-100 text-slate-500'
-              }`}
-            >
-              <Grid className="h-3.5 w-3.5" /> f&apos;(x)
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => setShowDerivative((v) => !v)}
+                className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${
+                  showDerivative
+                    ? 'bg-emerald-500/20 text-emerald-500 ring-1 ring-emerald-500/40'
+                    : isDark
+                      ? 'bg-slate-800 text-slate-400'
+                      : 'bg-slate-100 text-slate-500'
+                }`}
+              >
+                <Grid className="h-3.5 w-3.5" /> f&apos;(x)
+              </button>
+              <button
+                type="button"
+                onClick={() => setXrayMode((v) => !v)}
+                className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors ${
+                  xrayMode
+                    ? 'bg-orange-500/20 text-orange-500 ring-1 ring-orange-500/40'
+                    : isDark
+                      ? 'bg-slate-800 text-slate-400'
+                      : 'bg-slate-100 text-slate-500'
+                }`}
+                title="Bật/tắt chế độ X-Ray hiển thị trục đối xứng, miền dấu và đường gióng"
+              >
+                <Eye className="h-3.5 w-3.5" /> X-Ray chú thích
+              </button>
+            </>
           )}
         </div>
 
@@ -818,9 +995,20 @@ export const MathFunction2D3DEngine: React.FC<LabEngineProps> = ({
           onPointerCancel={handlePointerUp}
           className="h-full w-full cursor-crosshair touch-none"
         />
+        {/* Floating initial interaction hint (fades out after learner's first drag) */}
+        {!hasDraggedOnce && viewMode === '2d' && (
+          <div className="pointer-events-none absolute right-3 top-3 inline-flex items-center gap-1.5 rounded-full border border-orange-400/70 bg-orange-500/95 px-3 py-1 text-[11px] font-bold text-white shadow-lg">
+            <Hand className="h-3.5 w-3.5" />
+            {quadInfo?.valid
+              ? 'Thử kéo đỉnh màu cam trực tiếp trên đồ thị!'
+              : 'Thử kéo điểm màu cam trên đồ thị!'}
+          </div>
+        )}
         <div className="pointer-events-none absolute bottom-2 left-2 rounded-lg bg-slate-900/75 px-2.5 py-1 text-[11px] text-slate-200 backdrop-blur">
           {viewMode === '2d'
-            ? 'Kéo trên đồ thị để dời tiếp điểm x₀'
+            ? quadInfo?.valid
+              ? 'Kéo đỉnh màu cam để dời Parabol · Kéo chỗ khác để dời tiếp điểm x₀'
+              : 'Kéo trên đồ thị để dời tiếp điểm x₀'
             : 'Kéo chuột / chạm để xoay mặt cong z = f(x, y)'}
         </div>
       </div>

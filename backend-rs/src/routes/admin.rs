@@ -531,9 +531,9 @@ pub async fn update_user(
     if let Some(role_raw) = req.role {
         let role = Role::from_str_flex(&role_raw)
             .ok_or_else(|| AppError::bad_request("Vai trò không hợp lệ."))?;
-        if target.id == auth.user.id && role != Role::Admin {
+        if target.id == auth.user.id && !role.is_admin() {
             return Err(AppError::bad_request(
-                "Không thể tự hạ quyền tài khoản Admin đang đăng nhập.",
+                "Không thể tự hạ quyền tài khoản Quản trị đang đăng nhập.",
             ));
         }
         set_doc.insert("role", role.as_str());

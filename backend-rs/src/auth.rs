@@ -203,24 +203,47 @@ pub struct AuthUser {
 }
 
 impl AuthUser {
+    #[allow(dead_code)]
+    pub fn require_super_admin(&self) -> AppResult<()> {
+        if self.user.role.is_super_admin() {
+            Ok(())
+        } else {
+            Err(AppError::forbidden(
+                "SUPER_ADMIN_REQUIRED",
+                "Chỉ Quản trị viên cấp cao mới có quyền thực hiện thao tác này.",
+            ))
+        }
+    }
+
     pub fn require_admin(&self) -> AppResult<()> {
-        if self.user.role == Role::Admin {
+        if self.user.role.is_admin() {
             Ok(())
         } else {
             Err(AppError::forbidden(
                 "FORBIDDEN",
-                "Chỉ quản trị viên (ADMIN) mới có quyền thực hiện thao tác này.",
+                "Chỉ quản trị viên mới có quyền thực hiện thao tác này.",
+            ))
+        }
+    }
+
+    pub fn require_moderator(&self) -> AppResult<()> {
+        if self.user.role.is_moderator() {
+            Ok(())
+        } else {
+            Err(AppError::forbidden(
+                "MODERATOR_REQUIRED",
+                "Chỉ kiểm duyệt viên hoặc quản trị viên mới có quyền thực hiện thao tác này.",
             ))
         }
     }
 
     pub fn require_teacher_or_admin(&self) -> AppResult<()> {
-        if matches!(self.user.role, Role::Admin | Role::Teacher) {
+        if self.user.role.is_teacher_or_above() {
             Ok(())
         } else {
             Err(AppError::forbidden(
                 "FORBIDDEN",
-                "Chỉ giáo viên (TEACHER) hoặc quản trị viên (ADMIN) mới có quyền truy cập.",
+                "Chỉ giáo viên hoặc quản trị viên mới có quyền truy cập.",
             ))
         }
     }

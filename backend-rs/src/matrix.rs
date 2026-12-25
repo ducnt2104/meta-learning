@@ -622,6 +622,8 @@ pub fn build_attempt_snapshot_for_user(
             passage_id: q.passage_id.clone(),
             mermaid_diagram: q.mermaid_diagram.clone(),
             interactive_graph: q.interactive_graph.clone(),
+            media_blocks: q.media_blocks.clone(),
+            explanation_media_blocks: q.explanation_media_blocks.clone(),
         });
     }
 

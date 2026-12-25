@@ -28,7 +28,19 @@ import type {
   Visibility,
 } from './v2';
 
-export type UserRole = 'ADMIN' | 'TEACHER' | 'STUDENT';
+export type UserRole = 'SUPER_ADMIN' | 'ADMIN' | 'MODERATOR' | 'TEACHER' | 'STUDENT';
+
+export function isAdminRole(role?: UserRole | string | null): boolean {
+  return role === 'SUPER_ADMIN' || role === 'ADMIN';
+}
+
+export function isModeratorRole(role?: UserRole | string | null): boolean {
+  return role === 'SUPER_ADMIN' || role === 'ADMIN' || role === 'MODERATOR';
+}
+
+export function isTeacherOrAboveRole(role?: UserRole | string | null): boolean {
+  return role === 'SUPER_ADMIN' || role === 'ADMIN' || role === 'MODERATOR' || role === 'TEACHER';
+}
 export type Difficulty = 'easy' | 'medium' | 'hard';
 export type KeyStatus = 'HEALTHY' | 'COOLDOWN' | 'DEAD';
 
@@ -175,6 +187,8 @@ export interface Question {
   hint?: string;
   mermaid_diagram?: string | null;
   interactive_graph?: InteractiveGraphSpec | null;
+  media_blocks?: import('./v2').QuestionMediaBlock[];
+  explanation_media_blocks?: import('./v2').QuestionMediaBlock[];
 }
 
 export interface ExamSettings {
@@ -362,6 +376,8 @@ export interface SubmissionDetail {
   image_url?: string | null;
   mermaid_diagram?: string | null;
   interactive_graph?: InteractiveGraphSpec | null;
+  media_blocks?: import('./v2').QuestionMediaBlock[];
+  explanation_media_blocks?: import('./v2').QuestionMediaBlock[];
   time_spent_ms?: number;
 }
 

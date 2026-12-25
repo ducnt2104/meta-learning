@@ -639,6 +639,10 @@ pub struct QuestionSnapshot {
     pub mermaid_diagram: Option<String>,
     #[serde(default)]
     pub interactive_graph: Option<InteractiveGraphSpec>,
+    #[serde(default)]
+    pub media_blocks: Vec<QuestionMediaBlock>,
+    #[serde(default)]
+    pub explanation_media_blocks: Vec<QuestionMediaBlock>,
 }
 
 /// Non-expiring immutable snapshot stored in `attempt_snapshots`.
@@ -1095,4 +1099,39 @@ pub struct QuestionAnswerEcho {
     pub essay_text: Option<String>,
     #[serde(default)]
     pub essay_media_ids: Vec<String>,
+}
+
+/// Visual media block embedded inside an Exam Question stem or Explanation (v3.0 Ultra Pillar 7).
+/// Supports `"chart"` (Recharts/SVG), `"diagram"` (Mermaid.js), `"graph"` (2D math plot),
+/// `"model3d"` (interactive rotatable 3D model), and `"image"` (lightbox zoomable image).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct QuestionMediaBlock {
+    #[serde(default)]
+    pub id: String,
+    #[serde(rename = "type", alias = "kind")]
+    pub block_type: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub caption: Option<String>,
+    /// When `true`, exam-taking renderer locks answer/solution overlays while keeping zoom/rotate interactive.
+    #[serde(default = "default_true_v2")]
+    pub exam_safe: bool,
+    #[serde(default)]
+    pub config: serde_json::Value,
+}
+
+impl QuestionMediaBlock {
+    /// Returns a student-safe clone for active exam taking (strips any solution/answer overlays).
+    pub fn sanitized_for_exam_take(&self) -> Self {
+        let mut out = self.clone();
+        out.exam_safe = true;
+        if let Some(obj) = out.config.as_object_mut() {
+            obj.remove("answer_overlay");
+            obj.remove("solution_steps");
+            obj.remove("correct_highlights");
+            obj.insert("exam_safe_mode".to_string(), serde_json::Value::Bool(true));
+        }
+        out
+    }
 }

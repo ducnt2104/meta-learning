@@ -220,6 +220,14 @@ export const QUICK_NAV_DESTINATIONS: readonly PaletteNavDestination[] = [
     iconKey: 'requests',
   },
   {
+    id: 'nav-groups',
+    label: 'Nhóm kín (Hội đồng Ra đề & Nhóm Học tập)',
+    to: '/groups',
+    keywords: 'nhom kin private group to chuyen mon ra de hoc nhom pomodoro',
+    authOnly: true,
+    iconKey: 'community',
+  },
+  {
     id: 'nav-classes',
     label: 'Lớp học của tôi',
     to: '/classes',

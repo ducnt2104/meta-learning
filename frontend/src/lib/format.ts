@@ -41,8 +41,12 @@ export function formatScore(score: number | null | undefined): string {
 
 export function roleLabel(role?: UserRole | string): string {
   switch (role) {
+    case 'SUPER_ADMIN':
+      return 'Quản trị cấp cao';
     case 'ADMIN':
       return 'Quản trị viên';
+    case 'MODERATOR':
+      return 'Kiểm duyệt viên';
     case 'TEACHER':
       return 'Giáo viên';
     case 'STUDENT':

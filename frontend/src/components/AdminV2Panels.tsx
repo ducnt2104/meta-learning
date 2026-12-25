@@ -58,6 +58,7 @@ function formatRewardSummary(r?: MailRewards | null): string {
   if (!r) return 'Không có quà';
   const parts: string[] = [];
   if (r.mlc && r.mlc > 0) parts.push(`+${r.mlc.toLocaleString('vi-VN')} MLC`);
+  if (r.mlg && r.mlg > 0) parts.push(`+${r.mlg.toLocaleString('vi-VN')} MLG`);
   if (r.exp && r.exp > 0) parts.push(`+${r.exp} EXP`);
   if (r.ai_boost && r.ai_boost > 0) parts.push(`+${r.ai_boost} AI Boost`);
   if (r.title) parts.push(`Danh hiệu: ${r.title}`);
@@ -80,6 +81,7 @@ export function AdminGiftcodesPanel() {
   const [batchCount, setBatchCount] = useState(5);
   const [description, setDescription] = useState('');
   const [mlc, setMlc] = useState(200);
+  const [mlg, setMlg] = useState(0);
   const [exp, setExp] = useState(0);
   const [aiBoost, setAiBoost] = useState(0);
   const [titleReward, setTitleReward] = useState('');
@@ -121,6 +123,7 @@ export function AdminGiftcodesPanel() {
     try {
       const rewards: MailRewards = {
         mlc: Math.max(0, Math.round(mlc || 0)),
+        mlg: Math.max(0, Math.round(mlg || 0)),
         exp: Math.max(0, Math.round(exp || 0)),
         ai_boost: Math.max(0, Math.round(aiBoost || 0)),
         title: titleReward.trim() || undefined,
@@ -285,15 +288,25 @@ export function AdminGiftcodesPanel() {
         </div>
 
         {/* Reward Fields */}
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-6">
           <div>
-            <label className="label">Thưởng MLC</label>
+            <label className="label">Thưởng MLC (Xu)</label>
             <input
               type="number"
               min={0}
               className="input font-mono"
               value={mlc}
               onChange={(e) => setMlc(Number(e.target.value) || 0)}
+            />
+          </div>
+          <div>
+            <label className="label">Thưởng MLG (Ngọc)</label>
+            <input
+              type="number"
+              min={0}
+              className="input font-mono"
+              value={mlg}
+              onChange={(e) => setMlg(Number(e.target.value) || 0)}
             />
           </div>
           <div>
@@ -557,9 +570,11 @@ export function AdminUserResourceModal({
   const toast = useToast();
   const [mlcMode, setMlcMode] = useState<'add' | 'sub' | 'set'>('add');
   const [mlcAmount, setMlcAmount] = useState(0);
+  const [mlgMode, setMlgMode] = useState<'add' | 'sub' | 'set'>('add');
+  const [mlgAmount, setMlgAmount] = useState(0);
   const [grantItems, setGrantItems] = useState('');
   const [revokeItems, setRevokeItems] = useState('');
-  const [role, setRole] = useState<'STUDENT' | 'TEACHER' | 'ADMIN'>(user?.role || 'STUDENT');
+  const [role, setRole] = useState<User['role']>(user?.role || 'STUDENT');
   const [locked, setLocked] = useState(user ? !user.is_active : false);
   const [muteHours, setMuteHours] = useState(0);
   const [reason, setReason] = useState('');
@@ -569,6 +584,8 @@ export function AdminUserResourceModal({
     if (!user) return;
     setMlcMode('add');
     setMlcAmount(0);
+    setMlgMode('add');
+    setMlgAmount(0);
     setGrantItems('');
     setRevokeItems('');
     setRole(user.role);
@@ -591,9 +608,12 @@ export function AdminUserResourceModal({
         ...(mlcAmount > 0 || mlcMode === 'set'
           ? { mlc_mode: mlcMode, mlc_amount: Math.max(0, Math.round(mlcAmount)) }
           : {}),
+        ...(mlgAmount > 0 || mlgMode === 'set'
+          ? { mlg_mode: mlgMode, mlg_amount: Math.max(0, Math.round(mlgAmount)) }
+          : {}),
         grant_items: parseItemIds(grantItems),
         revoke_items: parseItemIds(revokeItems),
-        role: role.toLowerCase() as 'student' | 'teacher' | 'admin',
+        role: role.toLowerCase() as 'student' | 'teacher' | 'moderator' | 'admin' | 'super_admin',
         locked,
         muted_until_ms: muteHours > 0 ? Date.now() + muteHours * 3_600_000 : null,
         reason: reason.trim(),
@@ -665,6 +685,30 @@ export function AdminUserResourceModal({
               onChange={(e) => setMlcAmount(Number(e.target.value) || 0)}
             />
           </div>
+          <div>
+            <label className="label flex items-center gap-1">
+              <Sparkles className="h-3.5 w-3.5 text-fuchsia-500" /> Thao tác MLG (Ngọc)
+            </label>
+            <select
+              className="input"
+              value={mlgMode}
+              onChange={(e) => setMlgMode(e.target.value as 'add' | 'sub' | 'set')}
+            >
+              <option value="add">Cộng thêm (+ MLG)</option>
+              <option value="sub">Trừ bớt (− MLG)</option>
+              <option value="set">Đặt cố định (= MLG)</option>
+            </select>
+          </div>
+          <div>
+            <label className="label">Số lượng MLG</label>
+            <input
+              type="number"
+              min={0}
+              className="input font-mono"
+              value={mlgAmount}
+              onChange={(e) => setMlgAmount(Number(e.target.value) || 0)}
+            />
+          </div>
         </div>
 
         {/* Grant / Revoke Items */}
@@ -698,11 +742,13 @@ export function AdminUserResourceModal({
             <select
               className="input"
               value={role}
-              onChange={(e) => setRole(e.target.value as 'STUDENT' | 'TEACHER' | 'ADMIN')}
+              onChange={(e) => setRole(e.target.value as User['role'])}
             >
               <option value="STUDENT">Học sinh</option>
               <option value="TEACHER">Giáo viên</option>
+              <option value="MODERATOR">Kiểm duyệt viên</option>
               <option value="ADMIN">Quản trị viên</option>
+              <option value="SUPER_ADMIN">Quản trị cấp cao</option>
             </select>
           </div>
           <div>

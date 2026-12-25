@@ -2010,6 +2010,18 @@ fn synthesize_question_snapshot(
             .interactive_graph
             .clone()
             .or_else(|| exam_q.and_then(|q| q.interactive_graph.clone())),
+        media_blocks: if !d.media_blocks.is_empty() {
+            d.media_blocks.clone()
+        } else {
+            exam_q.map(|q| q.media_blocks.clone()).unwrap_or_default()
+        },
+        explanation_media_blocks: if !d.explanation_media_blocks.is_empty() {
+            d.explanation_media_blocks.clone()
+        } else {
+            exam_q
+                .map(|q| q.explanation_media_blocks.clone())
+                .unwrap_or_default()
+        },
     }
 }
 
@@ -2407,6 +2419,8 @@ mod tests {
             hint: "SECRET_HINT_Q1".into(),
             mermaid_diagram: None,
             interactive_graph: None,
+            media_blocks: vec![],
+            explanation_media_blocks: vec![],
         };
         let q2 = Question {
             id: "q2".into(),
@@ -2449,6 +2463,8 @@ mod tests {
             hint: "SECRET_HINT_Q2".into(),
             mermaid_diagram: None,
             interactive_graph: None,
+            media_blocks: vec![],
+            explanation_media_blocks: vec![],
         };
         let q3 = Question {
             id: "q3".into(),
@@ -2480,6 +2496,8 @@ mod tests {
             hint: "SECRET_HINT_Q3".into(),
             mermaid_diagram: None,
             interactive_graph: None,
+            media_blocks: vec![],
+            explanation_media_blocks: vec![],
         };
         let q4 = Question {
             id: "q4".into(),
@@ -2515,6 +2533,8 @@ mod tests {
             hint: "SECRET_HINT_Q4".into(),
             mermaid_diagram: None,
             interactive_graph: None,
+            media_blocks: vec![],
+            explanation_media_blocks: vec![],
         };
 
         Exam {
@@ -2747,6 +2767,8 @@ mod tests {
             image_url: None,
             mermaid_diagram: None,
             interactive_graph: None,
+            media_blocks: vec![],
+            explanation_media_blocks: vec![],
         };
         let mk_sub = |id: &str, results: Vec<SubmissionDetail>| Submission {
             id: id.to_string(),

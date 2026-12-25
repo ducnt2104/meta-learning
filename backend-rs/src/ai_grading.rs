@@ -246,6 +246,8 @@ mod tests {
             passage_id: None,
             mermaid_diagram: None,
             interactive_graph: None,
+            media_blocks: vec![],
+            explanation_media_blocks: vec![],
         }
     }
 

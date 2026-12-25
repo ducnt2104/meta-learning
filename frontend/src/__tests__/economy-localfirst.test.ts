@@ -177,6 +177,7 @@ describe('MetaLearn Coin Economy Rules & Streak Multiplier', () => {
     'pomodoro_complete',
     'create_content',
     'milestone_claim',
+    'lab_challenge',
   ];
 
   it('defines all 12 reward reasons with positive integer amounts, caps, and Vietnamese labels', () => {

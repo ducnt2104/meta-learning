@@ -1,8 +1,8 @@
 import { Link } from 'react-router-dom';
-import { BellDot, Compass, GraduationCap, MessageCircle } from 'lucide-react';
+import { BellDot, Compass, GraduationCap, Lock, MessageCircle } from 'lucide-react';
 import { useNotifications } from '@/contexts/NotificationContext';
 
-export type CommunityTabId = 'discover' | 'classes' | 'chat' | 'requests';
+export type CommunityTabId = 'discover' | 'groups' | 'classes' | 'chat' | 'requests';
 
 export function CommunityNavTabs({
   activeTab,
@@ -21,6 +21,7 @@ export function CommunityNavTabs({
     badge?: number;
   }> = [
     { id: 'discover', label: 'Khám phá công khai', to: '/community?tab=discover', icon: Compass },
+    { id: 'groups', label: 'Nhóm kín', to: '/community?tab=groups', icon: Lock },
     { id: 'classes', label: 'Lớp học của tôi', to: '/community?tab=classes', icon: GraduationCap },
     { id: 'chat', label: 'Nhắn tin', to: '/community?tab=chat', icon: MessageCircle },
     {

@@ -2,7 +2,9 @@
 //! Admin Mail & Global Broadcast Composer, and persistent MongoDB `admin_audit_logs`.
 
 use crate::auth::{generate_share_code_8_12, AuthUser};
-use crate::economy_tx::{run_mlc_transaction, MlcTxSpec};
+use crate::economy_tx::{
+    build_wallet_ws_patch, capture_profile_snapshot, run_mlc_transaction, MlcTxSpec,
+};
 use crate::error::{AppError, AppResult};
 use crate::models::{now_iso, Classroom, Role, User};
 use crate::models_v3::{
@@ -32,6 +34,21 @@ pub async fn record_admin_audit(
     reason: &str,
     details: serde_json::Value,
 ) {
+    record_admin_audit_diff(db, actor, action, target_type, target_id, reason, None, None, details).await;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn record_admin_audit_diff(
+    db: &mongodb::Database,
+    actor: &User,
+    action: &str,
+    target_type: &str,
+    target_id: Option<String>,
+    reason: &str,
+    before: Option<serde_json::Value>,
+    after: Option<serde_json::Value>,
+    details: serde_json::Value,
+) {
     let now = now_iso();
     let now_ms = chrono::Utc::now().timestamp_millis();
     let doc_item = AdminAuditLogDoc {
@@ -42,14 +59,19 @@ pub async fn record_admin_audit(
         target_type: target_type.to_string(),
         target_id,
         reason: reason.trim().chars().take(300).collect(),
+        before,
+        after,
         details,
         created_at: now,
         created_at_ms: now_ms,
     };
-    let _ = db
-        .collection::<AdminAuditLogDoc>("admin_audit_logs")
-        .insert_one(doc_item)
-        .await;
+    let db_bg = db.clone();
+    tokio::spawn(async move {
+        let _ = db_bg
+            .collection::<AdminAuditLogDoc>("admin_audit_logs")
+            .insert_one(doc_item)
+            .await;
+    });
 }
 
 pub fn normalize_giftcode(raw: &str) -> AppResult<String> {
@@ -73,6 +95,12 @@ pub fn sanitize_reward_bundle(mut bundle: RewardBundle) -> AppResult<RewardBundl
         return Err(AppError::validation(
             "INVALID_REWARD_MLC",
             "Số MLC thưởng phải từ 0 đến 1.000.000.",
+        ));
+    }
+    if bundle.mlg < 0 || bundle.mlg > 10_000 {
+        return Err(AppError::validation(
+            "INVALID_REWARD_MLG",
+            "Số Ngọc Tri Thức (MLG) thưởng phải từ 0 đến 10.000.",
         ));
     }
     if bundle.exp > 1_000_000 {
@@ -199,6 +227,7 @@ pub async fn list_giftcodes(
 }
 
 /// `POST /api/admin/giftcodes` — Creates a single custom giftcode OR a batch (`batch_count` 2..=100).
+/// Anti-inflation role ceiling: Admin <= 2,000 MLC / 50 MLG; Super Admin <= 50,000 MLC / 500 MLG.
 pub async fn create_giftcodes(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -209,7 +238,30 @@ pub async fn create_giftcodes(
     if !rewards.has_any() {
         return Err(AppError::validation(
             "EMPTY_REWARDS",
-            "Giftcode phải có ít nhất một phần thưởng (MLC, vật phẩm, danh hiệu, EXP hoặc AI Boost).",
+            "Giftcode phải có ít nhất một phần thưởng (MLC, MLG, vật phẩm, danh hiệu, EXP hoặc AI Boost).",
+        ));
+    }
+    let (max_mlc_allowed, max_mlg_allowed) = if auth.user.role.is_super_admin() {
+        (50_000_i64, 500_i64)
+    } else {
+        (2_000_i64, 50_i64)
+    };
+    if rewards.mlc > max_mlc_allowed {
+        return Err(AppError::validation(
+            "GIFTCODE_MLC_CEILING_EXCEEDED",
+            format!(
+                "Trần chống lạm phát: cấp quản trị hiện tại chỉ được tạo Giftcode tối đa {} MLC/mã.",
+                max_mlc_allowed
+            ),
+        ));
+    }
+    if rewards.mlg > max_mlg_allowed {
+        return Err(AppError::validation(
+            "GIFTCODE_MLG_CEILING_EXCEEDED",
+            format!(
+                "Trần chống lạm phát: cấp quản trị hiện tại chỉ được tạo Giftcode tối đa {} MLG/mã.",
+                max_mlg_allowed
+            ),
         ));
     }
     let max_uses = req.max_uses.unwrap_or(100).clamp(1, 1_000_000);
@@ -502,6 +554,10 @@ pub struct AdminUserResourcesRequest {
     #[serde(default)]
     pub mlc_amount: Option<i64>,
     #[serde(default)]
+    pub mlg_mode: Option<String>, // "add" | "sub" | "set"
+    #[serde(default)]
+    pub mlg_amount: Option<i64>,
+    #[serde(default)]
     pub grant_items: Vec<String>,
     #[serde(default)]
     pub revoke_items: Vec<String>,
@@ -538,6 +594,15 @@ pub async fn adjust_user_resources(
         .await?
         .ok_or_else(|| AppError::not_found("Không tìm thấy người dùng."))?;
 
+    // Save automatic backup Profile Snapshot before applying any admin mutation!
+    let _ = capture_profile_snapshot(&db, &target.id, "admin_adjust", Some(auth.user.id.clone())).await;
+
+    let before_state = json!({
+        "role": target.role.as_str(),
+        "is_active": target.is_active,
+        "muted_until_ms": target.muted_until_ms,
+    });
+
     // 1. Apply user account flags (role, locked, muted_until_ms)
     let mut user_set = doc! {};
     let mut bump_token_version = false;
@@ -545,9 +610,15 @@ pub async fn adjust_user_resources(
     if let Some(ref role_raw) = req.role {
         let role = Role::from_str_flex(role_raw)
             .ok_or_else(|| AppError::bad_request("Vai trò không hợp lệ."))?;
-        if target.id == auth.user.id && role != Role::Admin {
+        if role.is_super_admin() && !auth.user.role.is_super_admin() {
+            return Err(AppError::forbidden(
+                "SUPER_ADMIN_REQUIRED",
+                "Chỉ Quản trị viên cấp cao mới có quyền gán vai trò Quản trị cấp cao.",
+            ));
+        }
+        if target.id == auth.user.id && !role.is_admin() {
             return Err(AppError::bad_request(
-                "Không thể tự hạ quyền tài khoản Admin đang đăng nhập.",
+                "Không thể tự hạ quyền tài khoản Quản trị đang đăng nhập.",
             ));
         }
         user_set.insert("role", role.as_str());
@@ -583,8 +654,9 @@ pub async fn adjust_user_resources(
         state.cache.invalidate_user(&target.id).await;
     }
 
-    // 2. Apply ACID wallet MLC / item grants / revocations if requested
+    // 2. Apply ACID wallet MLC / MLG / item grants / revocations if requested
     let has_wallet_change = req.mlc_mode.is_some()
+        || req.mlg_mode.is_some()
         || !req.grant_items.is_empty()
         || !req.revoke_items.is_empty();
 
@@ -593,6 +665,7 @@ pub async fn adjust_user_resources(
             user_id: target.id.clone(),
             idempotency_key: format!("admin_res:{}:{}", target.id, Uuid::new_v4()),
             kind: "admin_adjustment".to_string(),
+            flow_type: Some("admin".to_string()),
             grant_items: req.grant_items.clone(),
             revoke_items: req.revoke_items.clone(),
             metadata: json!({
@@ -624,16 +697,34 @@ pub async fn adjust_user_resources(
             }
         }
 
+        if let Some(ref mode) = req.mlg_mode {
+            let amt = req.mlg_amount.unwrap_or(0);
+            if !(0..=100_000).contains(&amt) {
+                return Err(AppError::validation(
+                    "INVALID_AMOUNT",
+                    "Số Ngọc Tri Thức (MLG) điều chỉnh phải trong khoảng 0..100.000.",
+                ));
+            }
+            match mode.trim().to_ascii_lowercase().as_str() {
+                "add" => spec.delta_mlg = amt,
+                "sub" | "subtract" => spec.delta_mlg = -amt,
+                "set" => spec.set_exact_mlg_balance = Some(amt),
+                _ => {
+                    return Err(AppError::validation(
+                        "INVALID_MLG_MODE",
+                        "Chế độ điều chỉnh MLG phải là add, sub hoặc set.",
+                    ));
+                }
+            }
+        }
+
         let outcome = run_mlc_transaction(&db, spec).await?;
         state.realtime.push_user(
             &target.id,
             RealtimeEvent::new(
                 "wallet:updated",
                 None,
-                json!({
-                    "balance": outcome.wallet.balance,
-                    "reason": "admin_adjustment",
-                }),
+                build_wallet_ws_patch(&outcome.wallet, "admin_adjustment", &req.grant_items),
             ),
         );
         Some(outcome.wallet)
@@ -646,17 +737,29 @@ pub async fn adjust_user_resources(
         .await?
         .map(crate::models::UserPublic::from);
 
-    record_admin_audit(
+    let after_state = json!({
+        "role": refreshed_user.as_ref().map(|u| u.role.as_str()),
+        "is_active": refreshed_user.as_ref().map(|u| u.is_active),
+        "muted_until_ms": refreshed_user.as_ref().and_then(|u| u.muted_until_ms),
+        "mlc_balance": updated_wallet.as_ref().map(|w| w.balance),
+        "mlg_balance": updated_wallet.as_ref().map(|w| w.mlg_balance),
+    });
+
+    record_admin_audit_diff(
         &db,
         &auth.user,
         "USER_RESOURCES_ADJUST",
         "user",
         Some(target.id.clone()),
         reason,
+        Some(before_state),
+        Some(after_state),
         json!({
             "target_username": target.username,
             "mlc_mode": req.mlc_mode,
             "mlc_amount": req.mlc_amount,
+            "mlg_mode": req.mlg_mode,
+            "mlg_amount": req.mlg_amount,
             "grant_items": req.grant_items,
             "revoke_items": req.revoke_items,
             "role": req.role,
@@ -965,6 +1068,8 @@ pub async fn list_audit_logs(
                 "target_id": entry.target_id,
                 "target_label": entry.target_id,
                 "reason": entry.reason,
+                "before": entry.before,
+                "after": entry.after,
                 "details": entry.details,
                 "metadata": entry.details,
                 "created_at": entry.created_at,
@@ -992,6 +1097,7 @@ mod tests {
 
         let clean = sanitize_reward_bundle(RewardBundle {
             mlc: 500,
+            mlg: 5,
             items: vec![
                 " title_hoc_gia_tre ".into(),
                 "title_hoc_gia_tre".into(),

@@ -9,6 +9,7 @@ import {
   PackageOpen,
   ShieldCheck,
   Sparkles,
+  Swords,
   Ticket,
   Zap,
 } from 'lucide-react';
@@ -67,7 +68,7 @@ export const MYSTERY_BOX_TIERS: MysteryBoxTier[] = [
 ];
 
 export interface UtilityOffer {
-  id: 'streak_freeze' | 'double_mlc_24h' | 'ai_pro_pack' | 'extra_playlist_slots';
+  id: 'streak_freeze' | 'double_mlc_24h' | 'ai_pro_pack' | 'extra_playlist_slots' | 'arena_ticket';
   name: string;
   description: string;
   price: number;
@@ -83,6 +84,14 @@ export const UTILITY_OFFERS: UtilityOffer[] = [
     price: 180,
     badge: '1 lượt bảo vệ',
     icon: ShieldCheck,
+  },
+  {
+    id: 'arena_ticket',
+    name: 'Vé Đấu Trường Học Thuật Tuần',
+    description: 'Ghi danh giải đấu xếp hạng cuối tuần để tranh top nhận Ngọc Tri Thức (MLG) hiếm và danh hiệu mùa.',
+    price: 150,
+    badge: '1 vé giải đấu',
+    icon: Swords,
   },
   {
     id: 'double_mlc_24h',
@@ -288,27 +297,43 @@ export const ShopExtrasPanel: React.FC<ShopExtrasPanelProps> = ({ mode }) => {
 
         {lastDrop && (
           <div
-            className="card flex flex-wrap items-center justify-between gap-3 border-2 p-4"
+            key={`${lastDrop.itemId}_${Date.now()}`}
+            className="ml-mystery-reveal-3d card relative overflow-hidden border-2 p-5"
             style={{
               borderColor: RARITY_META[lastDrop.rarity].borderColor,
               backgroundColor: RARITY_META[lastDrop.rarity].bgTint,
             }}
           >
-            <div className="flex items-center gap-3">
-              <Sparkles className="h-6 w-6" style={{ color: RARITY_META[lastDrop.rarity].color }} />
-              <div>
-                <p className="text-xs font-bold uppercase tracking-wide" style={{ color: RARITY_META[lastDrop.rarity].color }}>
-                  Vừa mở khóa · {RARITY_META[lastDrop.rarity].label}
-                </p>
-                <p className="text-base font-extrabold text-ink">{lastDrop.itemName}</p>
-                {lastDrop.duplicateRefundMlc && lastDrop.duplicateRefundMlc > 0 && (
-                  <p className="text-xs text-ink-secondary">
-                    Vật phẩm đã sở hữu — đã hoàn lại +{lastDrop.duplicateRefundMlc} MLC vào ví.
+            <div
+              aria-hidden="true"
+              className="ml-rarity-rays-bg pointer-events-none absolute -right-12 -top-12 h-48 w-48 opacity-25"
+              style={{
+                background: `conic-gradient(from 0deg, transparent, ${RARITY_META[lastDrop.rarity].color}, transparent 25%, ${RARITY_META[lastDrop.rarity].color} 50%, transparent 75%)`,
+                borderRadius: '9999px',
+              }}
+            />
+            <div className="relative flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3.5">
+                <span
+                  className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border-2 bg-surface shadow-md"
+                  style={{ borderColor: RARITY_META[lastDrop.rarity].color }}
+                >
+                  <Sparkles className="h-6 w-6" style={{ color: RARITY_META[lastDrop.rarity].color }} />
+                </span>
+                <div>
+                  <p className="text-xs font-bold uppercase tracking-wide" style={{ color: RARITY_META[lastDrop.rarity].color }}>
+                    Vừa mở khóa · {RARITY_META[lastDrop.rarity].label}
                   </p>
-                )}
+                  <p className="text-base font-extrabold text-ink">{lastDrop.itemName}</p>
+                  {lastDrop.duplicateRefundMlc && lastDrop.duplicateRefundMlc > 0 && (
+                    <p className="text-xs text-ink-secondary">
+                      Vật phẩm đã sở hữu — đã hoàn lại +{lastDrop.duplicateRefundMlc} MLC vào ví.
+                    </p>
+                  )}
+                </div>
               </div>
+              <CheckCircle2 className="h-6 w-6 text-status-success" />
             </div>
-            <CheckCircle2 className="h-5 w-5 text-status-success" />
           </div>
         )}
 

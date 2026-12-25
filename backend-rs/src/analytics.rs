@@ -365,6 +365,8 @@ pub fn grade_answers(
             image_url: q.image_url.clone(),
             mermaid_diagram: q.mermaid_diagram.clone(),
             interactive_graph: q.interactive_graph.clone(),
+            media_blocks: q.media_blocks.clone(),
+            explanation_media_blocks: q.explanation_media_blocks.clone(),
         });
     }
 
@@ -735,6 +737,8 @@ pub fn build_diagnostic_report(
             image_url: None,
             mermaid_diagram: None,
             interactive_graph: None,
+            media_blocks: Vec::new(),
+            explanation_media_blocks: Vec::new(),
         });
     }
 
@@ -1048,6 +1052,8 @@ mod tests {
             image_url: None,
             mermaid_diagram: None,
             interactive_graph: None,
+            media_blocks: vec![],
+            explanation_media_blocks: vec![],
         };
 
         let mut s1 = sub("s1", "An", 7.5, 100, None, None);
@@ -1107,6 +1113,8 @@ mod tests {
             image_url: None,
             mermaid_diagram: None,
             interactive_graph: None,
+            media_blocks: vec![],
+            explanation_media_blocks: vec![],
         };
         let details = vec![
             mk("q1", QuestionType::McqSingle, ExamSection::PartI, CognitiveLevel::Remember, "Hàm số", true),

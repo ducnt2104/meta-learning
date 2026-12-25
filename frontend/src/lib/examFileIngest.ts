@@ -6,6 +6,7 @@
  */
 
 import { createId } from './id';
+import { enrichQuestionsWithMediaTags } from './examMediaTags';
 import {
   normalizeOcrTextSmart,
   probeDeviceHardware,
@@ -833,7 +834,7 @@ export async function ingestExamFiles(
   const ast = await parseExamAst(astInput);
   allWarnings.push(...(ast.warnings || []));
 
-  const questions = mapAstToQuestions(ast, mediaDataUrlByRel);
+  const questions = enrichQuestionsWithMediaTags(mapAstToQuestions(ast, mediaDataUrlByRel));
   const passages: ReadingPassage[] = (ast.passages || []).map((p) => ({
     id: p.id,
     title: p.title,

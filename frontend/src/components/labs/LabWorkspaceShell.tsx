@@ -6,16 +6,23 @@ import {
   CheckCircle2,
   Circle,
   Clock,
+  Compass,
+  Flame,
+  Gauge,
   HardDriveDownload,
   HelpCircle,
+  Layers,
   LineChart as LineChartIcon,
   MessageSquare,
   Pause,
   Play,
   RotateCcw,
+  Ruler,
   Share2,
   Sliders,
   Sparkles,
+  Timer,
+  Trophy,
   X,
   XCircle,
 } from 'lucide-react';
@@ -54,10 +61,15 @@ import {
   type LabCatalogItem,
   type LabStepCheck,
 } from '@/labs-catalog/types';
+import type { UnifiedLabGroup } from '@/labs-catalog/unifiedLabs';
 import { LAB_ENGINE_REGISTRY } from './engines';
+import { VirtualMeasuringTools, type MeasuringToolId } from './VirtualMeasuringTools';
 
 export interface LabWorkspaceShellProps {
   item: LabCatalogItem;
+  unifiedGroup?: UnifiedLabGroup | null;
+  onSelectMode?: (labId: string) => void;
+  onSaveUnifiedOffline?: (group: UnifiedLabGroup) => Promise<void>;
   isOfflineSaved: boolean;
   isInitiallyCompleted?: boolean;
   onOfflineChanged?: (labId: string, saved: boolean) => void;
@@ -87,6 +99,9 @@ function evaluateStepCheck(check: LabStepCheck | undefined, params: Record<strin
 
 export const LabWorkspaceShell: React.FC<LabWorkspaceShellProps> = ({
   item,
+  unifiedGroup = null,
+  onSelectMode,
+  onSaveUnifiedOffline,
   isOfflineSaved,
   isInitiallyCompleted = false,
   onOfflineChanged,
@@ -95,7 +110,7 @@ export const LabWorkspaceShell: React.FC<LabWorkspaceShellProps> = ({
 }) => {
   const { isDark, settings, effectiveReducedMotion } = useTheme();
   const audio = useAudioOptional();
-  const { refreshWallet, triggerTaskCelebration } = useEconomy();
+  const { earnCoins, refreshWallet, triggerTaskCelebration } = useEconomy();
   const toast = useToast();
   const navigate = useNavigate();
 
@@ -148,7 +163,86 @@ export const LabWorkspaceShell: React.FC<LabWorkspaceShellProps> = ({
   const [quizSubmitted, setQuizSubmitted] = useState(false);
   const [quizPassed, setQuizPassed] = useState(isInitiallyCompleted);
   const [savingOffline, setSavingOffline] = useState(false);
-  const [activeSideTab, setActiveSideTab] = useState<'steps' | 'formulas' | 'quiz'>('steps');
+  const [savingGroupOffline, setSavingGroupOffline] = useState(false);
+  const [activeSideTab, setActiveSideTab] = useState<'steps' | 'formulas' | 'quiz' | 'challenge'>('steps');
+  const [activeTools, setActiveTools] = useState<Set<MeasuringToolId>>(new Set());
+
+  // 1-Minute Quick Challenge State
+  const [challengeStatus, setChallengeStatus] = useState<'idle' | 'running' | 'won' | 'timeout'>('idle');
+  const [challengeSecLeft, setChallengeSecLeft] = useState(60);
+  const [challengeAnswer, setChallengeAnswer] = useState<number | null>(null);
+  const [challengeRewardMsg, setChallengeRewardMsg] = useState<string | null>(null);
+
+  const toggleMeasuringTool = (tool: MeasuringToolId) => {
+    setActiveTools((prev) => {
+      const next = new Set(prev);
+      if (next.has(tool)) next.delete(tool);
+      else next.add(tool);
+      return next;
+    });
+    audio?.playSfx('click');
+  };
+
+  // Challenge target step (first step with a numeric param check, if any)
+  const challengeParamGoal = useMemo(
+    () => item.guided_experiment_steps.find((s) => Boolean(s.check)) ?? null,
+    [item.guided_experiment_steps]
+  );
+  const challengeParamReached = useMemo(
+    () => (challengeParamGoal?.check ? evaluateStepCheck(challengeParamGoal.check, params) : true),
+    [challengeParamGoal, params]
+  );
+  const challengeQuiz = item.interactive_micro_quiz[0] ?? null;
+
+  useEffect(() => {
+    setChallengeStatus('idle');
+    setChallengeSecLeft(60);
+    setChallengeAnswer(null);
+    setChallengeRewardMsg(null);
+  }, [item.id]);
+
+  useEffect(() => {
+    if (challengeStatus !== 'running') return;
+    const timer = window.setInterval(() => {
+      setChallengeSecLeft((sec) => {
+        if (sec <= 1) {
+          setChallengeStatus('timeout');
+          return 0;
+        }
+        return sec - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [challengeStatus]);
+
+  const handleSubmitQuickChallenge = () => {
+    if (challengeStatus !== 'running') return;
+    if (!challengeParamReached) {
+      toast.warning('Hãy chỉnh thông số trên mô phỏng đạt yêu cầu trước khi chốt đáp án!');
+      return;
+    }
+    if (challengeQuiz && challengeAnswer !== challengeQuiz.answer_index) {
+      audio?.playSfx('wrong');
+      toast.error('Chưa chính xác! Hãy quan sát lại đồ thị/số liệu và chọn lại ngay trong thời gian còn lại.');
+      return;
+    }
+    setChallengeStatus('won');
+    audio?.playSfx('levelup');
+    triggerTaskCelebration();
+    const dayKey = new Date().toISOString().slice(0, 10);
+    const earnRes = earnCoins('lab_challenge', {
+      idempotencyKey: `lab_challenge:${item.id}:${dayKey}`,
+      metadata: { target_id: item.id, lab_id: item.id, elapsed_sec: 60 - challengeSecLeft },
+    });
+    if (earnRes.awarded > 0) {
+      setChallengeRewardMsg(`Hoàn thành trong ${60 - challengeSecLeft} giây! Nhận thưởng +${earnRes.awarded} MLC.`);
+    } else {
+      setChallengeRewardMsg(
+        `Hoàn thành trong ${60 - challengeSecLeft} giây! (Đã đạt hạn mức thưởng cho bài này hôm nay theo quy tắc chống lạm phát).`
+      );
+    }
+    onCompletedChanged?.(item.id);
+  };
 
   // Reset state & load saved progress when item changes
   useEffect(() => {
@@ -384,6 +478,73 @@ export const LabWorkspaceShell: React.FC<LabWorkspaceShellProps> = ({
 
   return (
     <div className="space-y-4">
+      {/* Unified Interactive Lab Mode Switcher (PhET / Desmos multi-mode workspace) */}
+      {unifiedGroup && unifiedGroup.modes.length > 1 && onSelectMode && (
+        <div className="card space-y-2.5 border-accent-500/35 bg-gradient-to-r from-accent-500/5 via-surface to-indigo-500/5 p-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-accent-600/15 text-accent-600">
+                <Layers className="h-4 w-4" />
+              </span>
+              <div className="min-w-0">
+                <p className="truncate text-xs font-extrabold text-ink">{unifiedGroup.title}</p>
+                <p className="truncate text-[11px] text-ink-muted">
+                  Chuyển mượt giữa {unifiedGroup.modes.length} chế độ bài học trên cùng không gian mô phỏng
+                </p>
+              </div>
+            </div>
+            {onSaveUnifiedOffline && (
+              <button
+                type="button"
+                disabled={savingGroupOffline}
+                onClick={async () => {
+                  setSavingGroupOffline(true);
+                  try {
+                    await onSaveUnifiedOffline(unifiedGroup);
+                  } finally {
+                    setSavingGroupOffline(false);
+                  }
+                }}
+                className="btn-secondary min-h-[32px] px-2.5 py-1 text-[11px] font-semibold"
+              >
+                <HardDriveDownload className="h-3.5 w-3.5 text-emerald-600" />
+                {savingGroupOffline ? 'Đang tải...' : `Lưu trọn ${unifiedGroup.modes.length} chế độ ngoại tuyến`}
+              </button>
+            )}
+          </div>
+          <div
+            role="tablist"
+            aria-label="Chế độ bài học trong phòng thí nghiệm hợp nhất"
+            className="flex flex-wrap items-center gap-1.5"
+          >
+            {unifiedGroup.modes.map((m) => {
+              const active = m.labId === item.id;
+              return (
+                <button
+                  key={m.labId}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => {
+                    if (!active) {
+                      audio?.playSfx('click');
+                      onSelectMode(m.labId);
+                    }
+                  }}
+                  className={`min-h-[34px] rounded-xl border px-3 py-1.5 text-xs font-semibold transition-all ${
+                    active
+                      ? 'border-accent-600 bg-accent-600 text-white shadow-sm'
+                      : 'border-line bg-surface text-ink-secondary hover:border-accent-400 hover:text-ink'
+                  }`}
+                >
+                  {m.shortLabel}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* Header Toolbar */}
       <div className="card flex flex-wrap items-start justify-between gap-3 p-4">
         <div className="min-w-0 space-y-1.5">
@@ -470,26 +631,67 @@ export const LabWorkspaceShell: React.FC<LabWorkspaceShellProps> = ({
 
       {/* Main Split Workspace: Left Interactive Canvas + Sliders | Right Guided Steps, KaTeX, Chart, Quiz */}
       <div className="grid gap-4 xl:grid-cols-12">
-        {/* Interactive Visual Stage + Parametric Sliders */}
+        {/* Interactive Visual Stage + Virtual Measuring Tools + Parametric Sliders */}
         <div className="space-y-4 xl:col-span-7">
-          <div className="card overflow-hidden p-3 sm:p-4">
-            <Suspense
-              fallback={
-                <div className="flex h-[360px] flex-col items-center justify-center gap-2 rounded-xl bg-surface-muted/50 text-xs text-ink-muted">
-                  <div className="h-6 w-6 animate-spin rounded-full border-2 border-line-strong border-t-accent-600" />
-                  <span>Đang khởi chạy mô phỏng 2D/3D...</span>
-                </div>
-              }
-            >
-              <EngineComponent
-                key={`${item.id}-${simResetVersion}`}
-                item={item}
-                params={params}
-                setParam={setParam}
-                reduceMotion={!simPlaying || effectiveReducedMotion || settings.lowSpecMode}
-                isDark={isDark}
+          <div className="card relative overflow-hidden p-3 sm:p-4">
+            {/* Virtual Measuring Tools Quick Toggle Strip */}
+            <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 border-b border-line pb-2 text-[11px]">
+              <span className="font-semibold text-ink-muted">Dụng cụ đo ảo trên màn hình:</span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    { id: 'ruler', label: 'Thước đo', icon: Ruler },
+                    { id: 'protractor', label: 'Đo góc', icon: Compass },
+                    { id: 'stopwatch', label: 'Bấm giờ', icon: Timer },
+                    { id: 'meter', label: 'Đồng hồ đo', icon: Gauge },
+                  ] as const
+                ).map((t) => {
+                  const Icon = t.icon;
+                  const on = activeTools.has(t.id);
+                  return (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => toggleMeasuringTool(t.id)}
+                      className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 font-semibold transition-colors ${
+                        on
+                          ? 'border-accent-500 bg-accent-600/15 text-accent-700 dark:text-accent-300'
+                          : 'border-line bg-surface-muted/50 text-ink-secondary hover:bg-surface-muted hover:text-ink'
+                      }`}
+                    >
+                      <Icon className="h-3 w-3" />
+                      {t.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="relative">
+              <Suspense
+                fallback={
+                  <div className="flex h-[360px] flex-col items-center justify-center gap-2 rounded-xl bg-surface-muted/50 text-xs text-ink-muted">
+                    <div className="h-6 w-6 animate-spin rounded-full border-2 border-line-strong border-t-accent-600" />
+                    <span>Đang khởi chạy mô phỏng 2D/3D...</span>
+                  </div>
+                }
+              >
+                <EngineComponent
+                  key={`${item.id}-${simResetVersion}`}
+                  item={item}
+                  params={params}
+                  setParam={setParam}
+                  reduceMotion={!simPlaying || effectiveReducedMotion || settings.lowSpecMode}
+                  isDark={isDark}
+                />
+              </Suspense>
+              <VirtualMeasuringTools
+                activeTools={activeTools}
+                onCloseTool={(tool) => toggleMeasuringTool(tool)}
+                liveReadouts={liveReadouts}
+                subjectLabel={subjectMeta.shortLabel}
               />
-            </Suspense>
+            </div>
           </div>
 
           {/* Parametric Controls & Preset Scenarios */}
@@ -610,47 +812,59 @@ export const LabWorkspaceShell: React.FC<LabWorkspaceShellProps> = ({
           )}
         </div>
 
-        {/* Right Side Panel: Guided Experiment Steps, KaTeX Formulas & Live Chart, Micro-Quiz */}
+        {/* Right Side Panel: Guided Steps, KaTeX & Chart, Micro-Quiz, 1-Minute Challenge */}
         <div className="space-y-4 xl:col-span-5">
-          {/* Compact Tab Switcher */}
-          <div className="grid grid-cols-3 gap-1 rounded-xl border border-line bg-surface-muted/60 p-1 text-xs font-semibold">
+          {/* Compact 4-Tab Switcher */}
+          <div className="grid grid-cols-2 gap-1 rounded-xl border border-line bg-surface-muted/60 p-1 text-xs font-semibold sm:grid-cols-4">
             <button
               type="button"
               onClick={() => setActiveSideTab('steps')}
-              className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-2 transition-colors ${
+              className={`inline-flex items-center justify-center gap-1 rounded-lg px-2 py-2 transition-colors ${
                 activeSideTab === 'steps'
                   ? 'bg-surface text-ink shadow-sm'
                   : 'text-ink-muted hover:text-ink'
               }`}
             >
-              <BookOpen className="h-3.5 w-3.5 text-accent-600" />
-              <span>
-                Thí nghiệm ({completedStepSet.size}/{item.guided_experiment_steps.length})
+              <BookOpen className="h-3.5 w-3.5 shrink-0 text-accent-600" />
+              <span className="truncate">
+                Từng bước ({completedStepSet.size}/{item.guided_experiment_steps.length})
               </span>
             </button>
             <button
               type="button"
               onClick={() => setActiveSideTab('formulas')}
-              className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-2 transition-colors ${
+              className={`inline-flex items-center justify-center gap-1 rounded-lg px-2 py-2 transition-colors ${
                 activeSideTab === 'formulas'
                   ? 'bg-surface text-ink shadow-sm'
                   : 'text-ink-muted hover:text-ink'
               }`}
             >
-              <LineChartIcon className="h-3.5 w-3.5 text-emerald-500" />
-              <span>Công thức & Biểu đồ</span>
+              <LineChartIcon className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+              <span className="truncate">Công thức</span>
             </button>
             <button
               type="button"
               onClick={() => setActiveSideTab('quiz')}
-              className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-2 transition-colors ${
+              className={`inline-flex items-center justify-center gap-1 rounded-lg px-2 py-2 transition-colors ${
                 activeSideTab === 'quiz'
                   ? 'bg-surface text-ink shadow-sm'
                   : 'text-ink-muted hover:text-ink'
               }`}
             >
-              <HelpCircle className="h-3.5 w-3.5 text-amber-500" />
-              <span>Kiểm tra nhanh</span>
+              <HelpCircle className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+              <span className="truncate">Kiểm tra</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveSideTab('challenge')}
+              className={`inline-flex items-center justify-center gap-1 rounded-lg px-2 py-2 transition-colors ${
+                activeSideTab === 'challenge'
+                  ? 'bg-surface text-ink shadow-sm'
+                  : 'text-ink-muted hover:text-ink'
+              }`}
+            >
+              <Flame className="h-3.5 w-3.5 shrink-0 text-orange-500" />
+              <span className="truncate">Thử thách 1p</span>
             </button>
           </div>
 
@@ -889,6 +1103,153 @@ export const LabWorkspaceShell: React.FC<LabWorkspaceShellProps> = ({
                   Chia sẻ
                 </button>
               </div>
+            </div>
+          )}
+
+          {activeSideTab === 'challenge' && (
+            <div className="card space-y-4 border-orange-500/35 p-4">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-orange-500/15 text-orange-500">
+                    <Trophy className="h-4 w-4" />
+                  </span>
+                  <div>
+                    <h3 className="text-sm font-bold text-ink">Thử thách nhanh 1 phút</h3>
+                    <p className="text-[11px] text-ink-muted">
+                      Thao tác trên mô hình & chốt đáp án trong 60 giây nhận thưởng MLC
+                    </p>
+                  </div>
+                </div>
+                <span
+                  className={`rounded-full px-2.5 py-1 font-mono text-xs font-extrabold tabular-nums ${
+                    challengeStatus === 'running' && challengeSecLeft <= 15
+                      ? 'bg-rose-500/15 text-rose-600'
+                      : 'bg-orange-500/15 text-orange-600 dark:text-orange-400'
+                  }`}
+                >
+                  00:{String(challengeSecLeft).padStart(2, '0')}
+                </span>
+              </div>
+
+              {challengeStatus === 'idle' && (
+                <div className="space-y-3 rounded-xl border border-line bg-surface-muted/40 p-4 text-xs">
+                  <p className="text-ink-secondary">
+                    Khi bắt đầu, bạn có <strong>60 giây</strong> để thực hiện nhiệm vụ trực quan trên mô hình và trả lời câu hỏi kiểm chứng.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setChallengeSecLeft(60);
+                      setChallengeAnswer(null);
+                      setChallengeRewardMsg(null);
+                      setChallengeStatus('running');
+                      audio?.playSfx('click');
+                    }}
+                    className="btn-accent w-full justify-center py-2.5 text-xs font-bold"
+                  >
+                    <Flame className="h-4 w-4" /> Bắt đầu Thử thách 60 giây
+                  </button>
+                </div>
+              )}
+
+              {challengeStatus === 'running' && (
+                <div className="space-y-3 text-xs">
+                  {challengeParamGoal && (
+                    <div
+                      className={`flex items-start gap-2 rounded-xl border p-3 ${
+                        challengeParamReached
+                          ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                          : 'border-orange-500/40 bg-orange-500/10 text-ink'
+                      }`}
+                    >
+                      {challengeParamReached ? (
+                        <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
+                      ) : (
+                        <Circle className="mt-0.5 h-4 w-4 shrink-0 text-orange-500" />
+                      )}
+                      <div>
+                        <p className="font-bold">
+                          Nhiệm vụ thao tác:{' '}
+                          {challengeParamReached ? 'Đã đạt!' : 'Chỉnh trực tiếp trên mô phỏng'}
+                        </p>
+                        <p className="mt-0.5 text-[11px]">{challengeParamGoal.instruction}</p>
+                      </div>
+                    </div>
+                  )}
+
+                  {challengeQuiz && (
+                    <div className="space-y-2 rounded-xl border border-line bg-surface-muted/35 p-3">
+                      <p className="font-bold text-ink">
+                        Câu hỏi chốt: <MathText text={challengeQuiz.question} />
+                      </p>
+                      <div className="space-y-1.5">
+                        {challengeQuiz.options.map((opt, idx) => (
+                          <button
+                            key={idx}
+                            type="button"
+                            onClick={() => setChallengeAnswer(idx)}
+                            className={`flex w-full items-center gap-2 rounded-lg border px-3 py-2 text-left text-xs transition-colors ${
+                              challengeAnswer === idx
+                                ? 'border-accent-600 bg-accent-600/15 font-semibold text-accent-700 dark:text-accent-300'
+                                : 'border-line bg-surface text-ink-secondary hover:bg-surface-muted'
+                            }`}
+                          >
+                            <span className="font-mono font-bold">{String.fromCharCode(65 + idx)}.</span>
+                            <MathText text={opt} />
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={Boolean(challengeQuiz && challengeAnswer === null)}
+                    onClick={handleSubmitQuickChallenge}
+                    className="btn-accent w-full justify-center py-2.5 text-xs font-bold"
+                  >
+                    <Sparkles className="h-4 w-4" /> Chốt kết quả & Nhận thưởng MLC
+                  </button>
+                </div>
+              )}
+
+              {challengeStatus === 'won' && (
+                <div className="space-y-3 rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-4 text-xs">
+                  <p className="flex items-center gap-2 text-sm font-extrabold text-emerald-700 dark:text-emerald-300">
+                    <Trophy className="h-5 w-5" /> Vượt qua thử thách xuất sắc!
+                  </p>
+                  {challengeRewardMsg && <p className="text-ink-secondary">{challengeRewardMsg}</p>}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setChallengeStatus('idle');
+                      setChallengeSecLeft(60);
+                    }}
+                    className="btn-secondary w-full justify-center text-xs"
+                  >
+                    Chơi lại để luyện tốc độ
+                  </button>
+                </div>
+              )}
+
+              {challengeStatus === 'timeout' && (
+                <div className="space-y-3 rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 text-xs">
+                  <p className="font-bold text-rose-700 dark:text-rose-300">
+                    Hết 60 giây! Bạn hãy thử lại ngay nhé.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setChallengeSecLeft(60);
+                      setChallengeAnswer(null);
+                      setChallengeStatus('running');
+                    }}
+                    className="btn-accent w-full justify-center text-xs"
+                  >
+                    Thử lại 60 giây
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>

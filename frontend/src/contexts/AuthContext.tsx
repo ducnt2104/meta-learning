@@ -8,6 +8,7 @@ import {
   setAuthToken,
   updateProfile as apiUpdateProfile,
 } from '@/lib/api';
+import { realtimeWs } from '@/lib/ws';
 import type {
   AuthResponse,
   OtpPurpose,
@@ -28,6 +29,7 @@ interface AuthContextValue {
   register: (payload: RegisterV2Payload) => Promise<User>;
   resetPassword: (payload: ResetPasswordPayload) => Promise<{ ok: boolean; message: string }>;
   updateProfile: (payload: UpdateProfilePayload) => Promise<User>;
+  patchUser: (partial: Partial<User>) => void;
   logout: () => void;
   refreshMe: () => Promise<User | null>;
   homePathForRole: (role?: User['role']) => string;
@@ -37,8 +39,10 @@ const AuthContext = createContext<AuthContextValue | null>(null);
 
 export function homePathForRole(role?: User['role']): string {
   switch (role) {
+    case 'SUPER_ADMIN':
     case 'ADMIN':
       return '/admin';
+    case 'MODERATOR':
     case 'TEACHER':
       return '/teacher';
     case 'STUDENT':
@@ -64,7 +68,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     try {
       const me = await api.get<User & { user?: User }>('/api/auth/me');
       const normalized = me.user || me;
-      setUser(normalized);
+      setUser((prev) => (prev && prev.id === normalized.id ? { ...prev, ...normalized } : normalized));
       setTokenState(existing);
       return normalized;
     } catch {
@@ -122,8 +126,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const updateProfile = useCallback(async (payload: UpdateProfilePayload): Promise<User> => {
     const updated = await apiUpdateProfile(payload);
-    setUser(updated);
+    // Safe partial merge: NEVER overwrite role/account fields if a response omits any field
+    setUser((prev) => (prev ? { ...prev, ...updated } : updated));
     return updated;
+  }, []);
+
+  const patchUser = useCallback((partial: Partial<User>) => {
+    setUser((prev) => (prev ? { ...prev, ...partial } : prev));
   }, []);
 
   const logout = useCallback(() => {
@@ -131,6 +140,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setTokenState(null);
     setUser(null);
   }, []);
+
+  useEffect(() => {
+    const unsub = realtimeWs.on('auth:session_revoked', () => {
+      logout();
+    });
+    return unsub;
+  }, [logout]);
 
   return (
     <AuthContext.Provider
@@ -144,6 +160,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         register,
         resetPassword,
         updateProfile,
+        patchUser,
         logout,
         refreshMe,
         homePathForRole,

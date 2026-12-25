@@ -2,7 +2,7 @@
 //! and Anti-Brute-Force ACID Giftcode Redemption (`POST /api/giftcodes/redeem`).
 
 use crate::auth::AuthUser;
-use crate::economy_tx::{run_mlc_transaction, MlcTxSpec};
+use crate::economy_tx::{build_wallet_ws_patch, run_mlc_transaction, MlcTxSpec};
 use crate::error::{AppError, AppResult};
 use crate::models::now_iso;
 use crate::models_v3::{
@@ -314,9 +314,10 @@ async fn claim_single_mail_inner(
             idempotency_key: format!("mail_claim:{}:{}", user_id, mail.id),
             kind: "mail_reward".to_string(),
             delta_mlc: mail.rewards.mlc,
+            delta_mlg: mail.rewards.mlg,
             delta_exp: mail.rewards.exp,
             delta_ai_credits: mail.rewards.ai_boost,
-            grant_items,
+            grant_items: grant_items.clone(),
             metadata: json!({
                 "mail_id": mail.id,
                 "title": mail.title,
@@ -339,7 +340,7 @@ async fn claim_single_mail_inner(
         RealtimeEvent::new(
             "wallet:updated",
             None,
-            json!({ "balance": outcome.wallet.balance, "reason": "mail_reward" }),
+            build_wallet_ws_patch(&outcome.wallet, "mail_reward", &grant_items),
         ),
     );
 
@@ -604,15 +605,16 @@ pub async fn redeem_giftcode(
         return Err(AppError::from(err));
     }
 
-    // 3. Apply ACID MLC + items + exp + ai_boost credit
+    // 3. Apply ACID MLC + MLG + items + exp + ai_boost credit
     let grant_items = gc.rewards.all_grant_items();
     let outcome = run_mlc_transaction(
         &db,
         MlcTxSpec {
             user_id: auth.user.id.clone(),
-            idempotency_key: format!("giftcode:{}:{}", gc.id, auth.user.id),
+            idempotency_key: format!("giftcode:{}:{}", gc.code, auth.user.id),
             kind: "giftcode_redeem".to_string(),
             delta_mlc: gc.rewards.mlc,
+            delta_mlg: gc.rewards.mlg,
             delta_exp: gc.rewards.exp,
             delta_ai_credits: gc.rewards.ai_boost,
             grant_items: grant_items.clone(),
@@ -630,11 +632,7 @@ pub async fn redeem_giftcode(
         RealtimeEvent::new(
             "wallet:updated",
             None,
-            json!({
-                "balance": outcome.wallet.balance,
-                "reason": "giftcode_redeem",
-                "code": gc.code,
-            }),
+            build_wallet_ws_patch(&outcome.wallet, "giftcode_redeem", &grant_items),
         ),
     );
 
@@ -643,6 +641,7 @@ pub async fn redeem_giftcode(
         "code": gc.code,
         "rewards": gc.rewards,
         "coins_awarded": gc.rewards.mlc,
+        "mlg_awarded": gc.rewards.mlg,
         "items_awarded": grant_items,
         "wallet": outcome.wallet,
         "message": format!("Đổi mã {} thành công!", gc.code),

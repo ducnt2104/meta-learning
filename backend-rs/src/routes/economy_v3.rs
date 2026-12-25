@@ -7,7 +7,7 @@
 
 use crate::auth::AuthUser;
 use crate::catalog_registry::{self, CatalogItem};
-use crate::economy_tx::{run_mlc_transaction, MlcTxSpec};
+use crate::economy_tx::{build_wallet_ws_patch, run_mlc_transaction, MlcTxSpec};
 use crate::error::{AppError, AppResult};
 use crate::models::{now_iso, User};
 use crate::models_v3::{AudioPlaylistPref, AudioPrefsDoc, AudioTrackPref, UserWalletDoc};
@@ -221,12 +221,17 @@ pub async fn open_mystery_box(
         )
         .await;
 
+    let granted_for_ws = if is_duplicate {
+        Vec::new()
+    } else {
+        vec![chosen.id.to_string()]
+    };
     state.realtime.push_user(
         &auth.user.id,
         RealtimeEvent::new(
             "wallet:updated",
             None,
-            json!({ "balance": outcome.wallet.balance, "reason": "mystery_box" }),
+            build_wallet_ws_patch(&outcome.wallet, "mystery_box", &granted_for_ws),
         ),
     );
 
@@ -300,6 +305,14 @@ pub async fn buy_utility(
                 ..Default::default()
             },
         ),
+        "arena_ticket" | "weekly_arena_ticket" => (
+            "arena_ticket",
+            150_i64,
+            MlcTxSpec {
+                delta_arena_tickets: 1,
+                ..Default::default()
+            },
+        ),
         _ => {
             return Err(AppError::validation(
                 "UNKNOWN_UTILITY",
@@ -325,7 +338,7 @@ pub async fn buy_utility(
         RealtimeEvent::new(
             "wallet:updated",
             None,
-            json!({ "balance": outcome.wallet.balance, "reason": "utility" }),
+            build_wallet_ws_patch(&outcome.wallet, "utility", &[]),
         ),
     );
 
@@ -458,12 +471,7 @@ pub async fn gift_mlc(
         RealtimeEvent::new(
             "wallet:updated",
             None,
-            json!({
-                "balance": credit.wallet.balance,
-                "reason": "gift_mlc_received",
-                "from_name": auth.user.full_name,
-                "amount": req.amount,
-            }),
+            build_wallet_ws_patch(&credit.wallet, "gift_mlc_received", &[]),
         ),
     );
 

@@ -8,6 +8,8 @@ import {
   CloudOff,
   Coins,
   Flame,
+  Gem,
+  Info,
   RefreshCw,
   ShoppingBag,
   Sparkles,
@@ -15,6 +17,7 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { useEconomy, useRollingNumber } from '@/contexts/EconomyContext';
+import { EconomyInfoModal } from '@/components/EconomyInfoModal';
 import { playSound } from '@/effects/soundEngine';
 
 export interface CoinWalletBadgeProps {
@@ -42,12 +45,14 @@ export const CoinWalletBadge: React.FC<CoinWalletBadgeProps> = ({
   } = useEconomy();
 
   const [open, setOpen] = useState(false);
+  const [infoModalOpen, setInfoModalOpen] = useState(false);
   const [deltaFlash, setDeltaFlash] = useState<number | null>(null);
   const [syncingManual, setSyncingManual] = useState(false);
 
   const rootRef = useRef<HTMLDivElement | null>(null);
   const prevBalanceRef = useRef<number>(wallet.balance);
   const displayBalance = useRollingNumber(wallet.balance, 480);
+  const displayMlg = useRollingNumber(wallet.mlg_balance ?? 0, 480);
 
   // Brief floating "+delta" burst whenever balance increases
   useEffect(() => {
@@ -172,6 +177,18 @@ export const CoinWalletBadge: React.FC<CoinWalletBadgeProps> = ({
           )}
         </span>
 
+        {!compact && (
+          <span
+            className="hidden items-center gap-1 border-l border-line pl-2 sm:inline-flex"
+            title="Ngọc Tri Thức (MLG) — tinh thể thành tựu hiếm"
+          >
+            <Gem className="h-3.5 w-3.5 text-violet-500" aria-hidden="true" />
+            <span className="tabular-nums text-xs font-bold text-violet-600 dark:text-violet-400">
+              {displayMlg.toLocaleString('vi-VN')}
+            </span>
+          </span>
+        )}
+
         {!checkedInToday && (
           <span
             className="flex h-2 w-2 shrink-0 rounded-full bg-amber-500 ring-2 ring-amber-500/25"
@@ -208,6 +225,11 @@ export const CoinWalletBadge: React.FC<CoinWalletBadgeProps> = ({
                   {formattedBalance}
                 </span>
                 <span className="text-xs font-bold text-amber-600 dark:text-amber-400">MLC</span>
+              </div>
+              <div className="mt-1 flex items-center gap-1.5 text-xs font-bold text-violet-600 dark:text-violet-400">
+                <Gem className="h-3.5 w-3.5" aria-hidden="true" />
+                <span className="tabular-nums">{displayMlg.toLocaleString('vi-VN')} MLG</span>
+                <span className="text-[10px] font-normal text-ink-muted">Ngọc Tri Thức</span>
               </div>
               <p className="mt-0.5 text-[11px] text-ink-muted">
                 Tổng tích lũy:{' '}
@@ -279,8 +301,23 @@ export const CoinWalletBadge: React.FC<CoinWalletBadgeProps> = ({
             </button>
           </div>
 
-          {/* Quick Actions: Shop Link + 1-Tap Sound Mute */}
+          {/* Quick Actions: Economy Transparency + Shop Link + 1-Tap Sound Mute */}
           <div className="mt-3 flex flex-col gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setOpen(false);
+                setInfoModalOpen(true);
+              }}
+              className="flex min-h-[40px] items-center justify-between gap-2 rounded-xl border border-amber-300/60 bg-amber-50/70 px-3 py-2 text-xs font-semibold text-amber-800 transition-colors hover:bg-amber-100/70 dark:border-amber-800/50 dark:bg-amber-950/35 dark:text-amber-300"
+            >
+              <span className="inline-flex items-center gap-2">
+                <Info className="h-4 w-4" aria-hidden="true" />
+                <span>Minh bạch giá trị & Lịch sử</span>
+              </span>
+              <ArrowRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            </button>
+
             <Link
               to="/shop"
               onClick={() => setOpen(false)}
@@ -320,6 +357,7 @@ export const CoinWalletBadge: React.FC<CoinWalletBadgeProps> = ({
           </div>
         </div>
       )}
+      <EconomyInfoModal open={infoModalOpen} onClose={() => setInfoModalOpen(false)} />
     </div>
   );
 };

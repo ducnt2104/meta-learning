@@ -35,6 +35,10 @@ pub struct AppCache {
     pub shop_catalog: Cache<String, serde_json::Value>,
     pub active_global_mails: Cache<String, Vec<MailDoc>>,
     pub system_config: Cache<String, serde_json::Value>,
+    pub public_profiles: Cache<String, serde_json::Value>,
+    pub economy_config: Cache<String, serde_json::Value>,
+    pub active_broadcasts: Cache<String, serde_json::Value>,
+    pub global_leaderboard: Cache<String, serde_json::Value>,
     hits: AtomicU64,
     misses: AtomicU64,
 }
@@ -118,6 +122,22 @@ impl AppCache {
                 .max_capacity(16)
                 .time_to_live(Duration::from_secs(120))
                 .build(),
+            public_profiles: Cache::builder()
+                .max_capacity(256)
+                .time_to_live(Duration::from_secs(60))
+                .build(),
+            economy_config: Cache::builder()
+                .max_capacity(8)
+                .time_to_live(Duration::from_secs(120))
+                .build(),
+            active_broadcasts: Cache::builder()
+                .max_capacity(4)
+                .time_to_live(Duration::from_secs(30))
+                .build(),
+            global_leaderboard: Cache::builder()
+                .max_capacity(16)
+                .time_to_live(Duration::from_secs(30))
+                .build(),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
         }
@@ -149,6 +169,13 @@ impl AppCache {
 
     pub async fn invalidate_user(&self, user_id: &str) {
         self.user_sessions.invalidate(user_id).await;
+        self.public_profiles.invalidate(user_id).await;
+    }
+
+    pub async fn invalidate_system_ops(&self) {
+        self.system_config.invalidate_all();
+        self.active_broadcasts.invalidate_all();
+        self.economy_config.invalidate_all();
     }
 
     pub async fn invalidate_exam(&self, share_code: &str, exam_id: &str) {
@@ -228,6 +255,10 @@ impl AppCache {
         self.shop_catalog.invalidate_all();
         self.active_global_mails.invalidate_all();
         self.system_config.invalidate_all();
+        self.public_profiles.invalidate_all();
+        self.economy_config.invalidate_all();
+        self.active_broadcasts.invalidate_all();
+        self.global_leaderboard.invalidate_all();
     }
 }
 

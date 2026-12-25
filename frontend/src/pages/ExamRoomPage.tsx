@@ -33,6 +33,7 @@ import { Layout } from '@/components/Layout';
 import { MathText } from '@/components/MathText';
 import { MarkdownRichBlock } from '@/components/MarkdownRichBlock';
 import { RichQuestionContent } from '@/components/RichQuestionContent';
+import { QuestionMediaBlocksRenderer } from '@/components/exams/QuestionMediaBlocksRenderer';
 import { A50AnswerSheet, isQuestionAnswered } from '@/components/A50AnswerSheet';
 import { A50ShortAnswerInput } from '@/components/A50ShortAnswerInput';
 import { LeaderboardPanel } from '@/components/LeaderboardPanel';
@@ -786,7 +787,7 @@ export function ExamRoomPage() {
     };
   }, [phase, exam?.id, attemptId, studentName, className, questions.length, sendProctorEvent]);
 
-  // Save draft + full offline session snapshot locally immediately + silent 4s server autosave
+  // Save draft + full offline session snapshot locally immediately + silent 3s server autosave
   const scheduleAutosave = useCallback(
     (nextState: AttemptAnswerState, nextSwitches = tabSwitches) => {
       if (!attemptId) return;
@@ -828,10 +829,32 @@ export function ExamRoomPage() {
             persistSessionSnapshot({ answers: nextState, dirty_sync: false });
           })
           .catch(() => {});
-      }, 4000);
+      }, 3000);
     },
     [attemptId, draftKey, studentName, className, timingsMs, tabSwitches, questions, persistSessionSnapshot]
   );
+
+  // Guaranteed 3-second periodic local draft checkpoint during active exam taking (F5 / disconnect protection)
+  useEffect(() => {
+    if (phase !== 'taking' || !attemptId) return;
+    const interval = window.setInterval(() => {
+      void saveExamDraft({
+        share_code: draftKey,
+        attempt_id: attemptId,
+        student_name: studentName,
+        class_name: className,
+        answers: answerState.mcq,
+        tf_answers: answerState.tf,
+        short_answers: answerState.short,
+        essay_texts: answerState.essayText,
+        essay_media: answerState.essayMedia,
+        question_timings: timingsMs,
+        tab_switch_count: tabSwitches,
+        updated_at: Date.now(),
+      }).then(() => setLastSavedAt(Date.now()));
+    }, 3000);
+    return () => window.clearInterval(interval);
+  }, [phase, attemptId, draftKey, studentName, className, answerState, timingsMs, tabSwitches]);
 
   const handleSubmitExam = useCallback(
     async (isAuto = false) => {
@@ -874,10 +897,12 @@ export function ExamRoomPage() {
         setQueuedOfflineMeta(null);
         setPhase('submitted');
         const submitAwardId = res.submission_id || res.id || exam?.id || examCode;
+        const examTargetId = exam?.id || examCode;
         awardMetaLearnCoin({
           reason: 'exam_submit',
-          idempotencyKey: `exam_submit_${submitAwardId}_${Date.now()}`,
-          label: 'Hoàn thành bài thi (+30 MLC)',
+          idempotencyKey: `exam_reward:${attemptId || submitAwardId}`,
+          label: 'Hoàn thành bài thi',
+          metadata: { exam_id: examTargetId, target_id: examTargetId, attempt_id: attemptId },
         });
         const maxScoreVal = (res.max_score_centi ?? totalScoreCenti ?? 1000) / 100;
         const pct =
@@ -889,8 +914,9 @@ export function ExamRoomPage() {
         if (pct >= 80) {
           awardMetaLearnCoin({
             reason: 'exam_high_score',
-            idempotencyKey: `exam_high_score_${submitAwardId}_${Date.now()}`,
-            label: 'Đạt điểm cao >= 80% (+40 MLC)',
+            idempotencyKey: `exam_high_score:${attemptId || submitAwardId}`,
+            label: 'Đạt điểm cao ≥ 80%',
+            metadata: { exam_id: examTargetId, target_id: examTargetId, score_percent: pct },
           });
         }
         sessionStorage.removeItem(`ml_active_attempt_${examCode}`);
@@ -2041,6 +2067,8 @@ export function ExamRoomPage() {
                       imageUrl={d.image_url || matchedQ?.image_url}
                       mermaidDiagram={d.mermaid_diagram || matchedQ?.mermaid_diagram}
                       interactiveGraph={d.interactive_graph || matchedQ?.interactive_graph}
+                      mediaBlocks={d.media_blocks || matchedQ?.media_blocks}
+                      examSafe={false}
                       className="exam-question-stem font-medium text-ink"
                     />
 
@@ -2276,10 +2304,20 @@ export function ExamRoomPage() {
                     )}
 
                     {/* Teacher Explanation (if provided) */}
-                    {d.explanation && (
-                      <div className="rounded-xl border border-line bg-surface-muted/60 p-3.5 text-sm">
-                        <strong className="text-ink">Lời giải chi tiết:</strong>{' '}
-                        <MathText text={d.explanation} className="reading-prose text-ink-secondary" />
+                    {(d.explanation || (d.explanation_media_blocks && d.explanation_media_blocks.length > 0)) && (
+                      <div className="space-y-2.5 rounded-xl border border-line bg-surface-muted/60 p-3.5 text-sm">
+                        {d.explanation && (
+                          <div>
+                            <strong className="text-ink">Lời giải chi tiết:</strong>{' '}
+                            <MathText text={d.explanation} className="reading-prose text-ink-secondary" />
+                          </div>
+                        )}
+                        {d.explanation_media_blocks && d.explanation_media_blocks.length > 0 && (
+                          <QuestionMediaBlocksRenderer
+                            blocks={d.explanation_media_blocks}
+                            examSafe={false}
+                          />
+                        )}
                       </div>
                     )}
 
@@ -2695,6 +2733,8 @@ export function ExamRoomPage() {
                           imageUrl={q.image_url}
                           mermaidDiagram={q.mermaid_diagram}
                           interactiveGraph={q.interactive_graph}
+                          mediaBlocks={q.media_blocks}
+                          examSafe={true}
                           className="exam-question-stem font-medium text-ink"
                         />
 

@@ -1,17 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   Activity,
+  BarChart3,
   Edit3,
   Gift,
+  History,
   KeyRound,
   Lock,
   Mail,
+  Megaphone,
   MessageSquareText,
   Plus,
   RefreshCw,
   RotateCcw,
   Save,
   Search,
+  ShieldAlert,
   ShieldCheck,
   Trash2,
   Unlock,
@@ -31,6 +36,12 @@ import {
   AdminMailComposerPanel,
   AdminUserResourceModal,
 } from '@/components/AdminV2Panels';
+import {
+  AdminEconomyHealthPanel,
+  AdminModerationPanel,
+  AdminSystemOpsPanel,
+  AdminUserSecurityModal,
+} from '@/components/AdminV3Panels';
 import { useToast } from '@/contexts/ToastContext';
 import { api, getAdminFeedback, updateAdminFeedback } from '@/lib/api';
 import { readSpreadsheetAsCsv } from '@/lib/export';
@@ -49,7 +60,16 @@ import {
   type WasmCsvUserRow,
 } from '@/types';
 
-type AdminTab = 'keys' | 'users' | 'giftcodes' | 'mail' | 'audit' | 'feedback';
+type AdminTab =
+  | 'economy'
+  | 'moderation'
+  | 'users'
+  | 'giftcodes'
+  | 'ops'
+  | 'mail'
+  | 'audit'
+  | 'keys'
+  | 'feedback';
 
 const FEEDBACK_STATUSES: FeedbackStatus[] = ['open', 'in_progress', 'resolved', 'closed'];
 
@@ -101,6 +121,7 @@ export function AdminDashboardPage() {
   const [resetPw, setResetPw] = useState('');
   const [deleteUserTarget, setDeleteUserTarget] = useState<User | null>(null);
   const [resourceUserTarget, setResourceUserTarget] = useState<User | null>(null);
+  const [securityUserTarget, setSecurityUserTarget] = useState<User | null>(null);
 
   // Bulk import
   const [bulkPreview, setBulkPreview] = useState<WasmCsvUserRow[] | null>(null);
@@ -166,10 +187,10 @@ export function AdminDashboardPage() {
     try {
       await api.post('/api/admin/keys', { key: newApiKey.trim(), api_key: newApiKey.trim() });
       setNewApiKey('');
-      toast.success('Đã nạp API Key vào nhóm hoạt động.');
+      toast.success('Đã nạp Khóa AI vào nhóm hoạt động.');
       fetchAll(true);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Không thể thêm API Key.');
+      toast.error(err instanceof Error ? err.message : 'Không thể thêm Khóa AI.');
     } finally {
       setAddingKey(false);
     }
@@ -356,6 +377,24 @@ export function AdminDashboardPage() {
     return matchRole && matchQ;
   });
 
+  const usersScrollRef = useRef<HTMLDivElement | null>(null);
+  const useVirtualUsers = filteredUsers.length > 25;
+  const userRowVirtualizer = useVirtualizer({
+    count: useVirtualUsers ? filteredUsers.length : 0,
+    getScrollElement: () => usersScrollRef.current,
+    estimateSize: () => 52,
+    overscan: 8,
+  });
+  const virtualUserItems = useVirtualUsers ? userRowVirtualizer.getVirtualItems() : [];
+  const virtualPadTop = virtualUserItems.length > 0 ? virtualUserItems[0].start : 0;
+  const virtualPadBottom =
+    virtualUserItems.length > 0
+      ? Math.max(0, userRowVirtualizer.getTotalSize() - virtualUserItems[virtualUserItems.length - 1].end)
+      : 0;
+  const visibleUsers = useVirtualUsers
+    ? virtualUserItems.map((vi) => filteredUsers[vi.index]).filter(Boolean)
+    : filteredUsers;
+
   const filteredFeedback = feedbackItems.filter(
     (f) => feedbackFilter === 'ALL' || f.status === feedbackFilter
   );
@@ -452,18 +491,28 @@ export function AdminDashboardPage() {
         <div className="flex flex-wrap gap-1 border-b border-line">
           <button
             type="button"
-            onClick={() => setTab('keys')}
-            className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-sm font-medium transition-colors ${
-              tab === 'keys' ? 'border-accent-600 text-accent-600' : 'border-transparent text-ink-muted hover:text-ink'
+            onClick={() => setTab('economy')}
+            className={`inline-flex items-center gap-1.5 border-b-2 px-3 py-2.5 text-xs font-semibold transition-colors ${
+              tab === 'economy' ? 'border-accent-600 text-accent-600' : 'border-transparent text-ink-muted hover:text-ink'
             }`}
           >
-            <Activity className="h-4 w-4" />
-            Khóa AI ({keys.length})
+            <BarChart3 className="h-4 w-4" />
+            Sức khỏe Kinh tế
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('moderation')}
+            className={`inline-flex items-center gap-1.5 border-b-2 px-3 py-2.5 text-xs font-semibold transition-colors ${
+              tab === 'moderation' ? 'border-accent-600 text-accent-600' : 'border-transparent text-ink-muted hover:text-ink'
+            }`}
+          >
+            <ShieldAlert className="h-4 w-4" />
+            Kiểm duyệt & Báo cáo
           </button>
           <button
             type="button"
             onClick={() => setTab('users')}
-            className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-sm font-medium transition-colors ${
+            className={`inline-flex items-center gap-1.5 border-b-2 px-3 py-2.5 text-xs font-semibold transition-colors ${
               tab === 'users' ? 'border-accent-600 text-accent-600' : 'border-transparent text-ink-muted hover:text-ink'
             }`}
           >
@@ -473,7 +522,7 @@ export function AdminDashboardPage() {
           <button
             type="button"
             onClick={() => setTab('giftcodes')}
-            className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-sm font-medium transition-colors ${
+            className={`inline-flex items-center gap-1.5 border-b-2 px-3 py-2.5 text-xs font-semibold transition-colors ${
               tab === 'giftcodes' ? 'border-accent-600 text-accent-600' : 'border-transparent text-ink-muted hover:text-ink'
             }`}
           >
@@ -482,38 +531,67 @@ export function AdminDashboardPage() {
           </button>
           <button
             type="button"
+            onClick={() => setTab('ops')}
+            className={`inline-flex items-center gap-1.5 border-b-2 px-3 py-2.5 text-xs font-semibold transition-colors ${
+              tab === 'ops' ? 'border-accent-600 text-accent-600' : 'border-transparent text-ink-muted hover:text-ink'
+            }`}
+          >
+            <Megaphone className="h-4 w-4" />
+            Nội dung & Bảo trì
+          </button>
+          <button
+            type="button"
             onClick={() => setTab('mail')}
-            className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-sm font-medium transition-colors ${
+            className={`inline-flex items-center gap-1.5 border-b-2 px-3 py-2.5 text-xs font-semibold transition-colors ${
               tab === 'mail' ? 'border-accent-600 text-accent-600' : 'border-transparent text-ink-muted hover:text-ink'
             }`}
           >
             <Mail className="h-4 w-4" />
-            Hòm thư & Broadcast
+            Hòm thư
           </button>
           <button
             type="button"
             onClick={() => setTab('audit')}
-            className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-sm font-medium transition-colors ${
+            className={`inline-flex items-center gap-1.5 border-b-2 px-3 py-2.5 text-xs font-semibold transition-colors ${
               tab === 'audit' ? 'border-accent-600 text-accent-600' : 'border-transparent text-ink-muted hover:text-ink'
             }`}
           >
             <ShieldCheck className="h-4 w-4" />
-            Nhật ký Quản trị
+            Nhật ký Bất biến
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('keys')}
+            className={`inline-flex items-center gap-1.5 border-b-2 px-3 py-2.5 text-xs font-semibold transition-colors ${
+              tab === 'keys' ? 'border-accent-600 text-accent-600' : 'border-transparent text-ink-muted hover:text-ink'
+            }`}
+          >
+            <Activity className="h-4 w-4" />
+            Khóa AI ({keys.length})
           </button>
           <button
             type="button"
             onClick={() => setTab('feedback')}
-            className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-sm font-medium transition-colors ${
+            className={`inline-flex items-center gap-1.5 border-b-2 px-3 py-2.5 text-xs font-semibold transition-colors ${
               tab === 'feedback'
                 ? 'border-accent-600 text-accent-600'
                 : 'border-transparent text-ink-muted hover:text-ink'
             }`}
           >
             <MessageSquareText className="h-4 w-4" />
-            Góp ý DNT ({feedbackItems.length})
-            {openFeedbackCount > 0 && <span className="badge-accent">{openFeedbackCount} mới</span>}
+            Góp ý ({feedbackItems.length})
+            {openFeedbackCount > 0 && <span className="badge-accent">{openFeedbackCount}</span>}
           </button>
         </div>
+
+        {/* Tab: Economy Health & Rebase */}
+        {tab === 'economy' && <AdminEconomyHealthPanel />}
+
+        {/* Tab: Chat & Community Moderation */}
+        {tab === 'moderation' && <AdminModerationPanel users={users} />}
+
+        {/* Tab: Global Broadcast, Maintenance & Content Governance */}
+        {tab === 'ops' && <AdminSystemOpsPanel />}
 
         {/* Tab: AI Keys */}
         {tab === 'keys' && (
@@ -524,7 +602,7 @@ export function AdminDashboardPage() {
                 className="input min-w-[220px] flex-1 font-mono text-xs"
                 value={newApiKey}
                 onChange={(e) => setNewApiKey(e.target.value)}
-                placeholder="Nhập API Key mới để nạp nóng không cần khởi động lại..."
+                placeholder="Nhập Khóa AI mới để nạp nóng không cần khởi động lại..."
               />
               <button type="submit" disabled={addingKey} className="btn-accent min-h-[38px] text-xs">
                 <Plus className="h-3.5 w-3.5" /> {addingKey ? 'Đang nạp...' : 'Thêm Key'}
@@ -642,7 +720,9 @@ export function AdminDashboardPage() {
                   onChange={(e) => setRoleFilter(e.target.value)}
                 >
                   <option value="ALL">Tất cả vai trò</option>
+                  <option value="SUPER_ADMIN">Quản trị cấp cao</option>
                   <option value="ADMIN">Quản trị viên</option>
+                  <option value="MODERATOR">Kiểm duyệt viên</option>
                   <option value="TEACHER">Giáo viên</option>
                   <option value="STUDENT">Học sinh</option>
                 </select>
@@ -674,9 +754,12 @@ export function AdminDashboardPage() {
             </div>
 
             <div className="card overflow-hidden">
-              <div className="overflow-x-auto">
+              <div
+                ref={usersScrollRef}
+                className={`overflow-x-auto ${useVirtualUsers ? 'max-h-[66vh] overflow-y-auto' : ''}`}
+              >
                 <table className="w-full text-left text-xs">
-                  <thead className="border-b border-line bg-surface-muted/60 text-ink-muted">
+                  <thead className="sticky top-0 z-10 border-b border-line bg-surface-muted/95 text-ink-muted backdrop-blur-sm">
                     <tr>
                       <th className="px-4 py-3 font-medium">Họ tên</th>
                       <th className="px-4 py-3 font-medium">Tên đăng nhập</th>
@@ -687,7 +770,12 @@ export function AdminDashboardPage() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-line">
-                    {filteredUsers.map((u) => (
+                    {virtualPadTop > 0 && (
+                      <tr aria-hidden="true">
+                        <td colSpan={6} style={{ height: `${virtualPadTop}px`, padding: 0 }} />
+                      </tr>
+                    )}
+                    {visibleUsers.map((u) => (
                       <tr key={u.id}>
                         <td className="px-4 py-3 font-medium text-ink">{u.full_name}</td>
                         <td className="px-4 py-3 font-mono text-ink-secondary">{u.username}</td>
@@ -718,10 +806,18 @@ export function AdminDashboardPage() {
                               type="button"
                               onClick={() => setResourceUserTarget(u)}
                               className="btn-secondary min-h-[28px] px-2 py-1 text-[11px]"
-                              title="Điều chỉnh MLC, vật phẩm, vai trò & khóa/cấm chat"
+                              title="Điều chỉnh MLC/MLG, vật phẩm, vai trò & khóa/cấm chat"
                             >
                               <UserCog className="h-3.5 w-3.5 text-accent-600" />
-                              Tài nguyên
+                              Ví & Quyền
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setSecurityUserTarget(u)}
+                              className="btn-ghost px-2 py-1 text-[11px]"
+                              title="Xem giao dịch, bản sao hồ sơ & đăng xuất mọi thiết bị"
+                            >
+                              <History className="h-3.5 w-3.5 text-emerald-600" />
                             </button>
                             <button
                               type="button"
@@ -770,6 +866,11 @@ export function AdminDashboardPage() {
                         </td>
                       </tr>
                     ))}
+                    {virtualPadBottom > 0 && (
+                      <tr aria-hidden="true">
+                        <td colSpan={6} style={{ height: `${virtualPadBottom}px`, padding: 0 }} />
+                      </tr>
+                    )}
                   </tbody>
                 </table>
               </div>
@@ -1068,7 +1169,9 @@ export function AdminDashboardPage() {
                 >
                   <option value="STUDENT">Học sinh</option>
                   <option value="TEACHER">Giáo viên</option>
+                  <option value="MODERATOR">Kiểm duyệt viên</option>
                   <option value="ADMIN">Quản trị viên</option>
+                  <option value="SUPER_ADMIN">Quản trị cấp cao</option>
                 </select>
               </div>
               <label className="flex cursor-pointer items-center gap-2 text-xs text-ink-secondary">
@@ -1142,6 +1245,10 @@ export function AdminDashboardPage() {
         destructive
         onConfirm={handleDeleteUser}
         onClose={() => setDeleteUserTarget(null)}
+      />
+      <AdminUserSecurityModal
+        user={securityUserTarget}
+        onClose={() => setSecurityUserTarget(null)}
       />
     </Layout>
   );

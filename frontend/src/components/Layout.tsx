@@ -26,6 +26,7 @@ import { SeasonalEffects } from './SeasonalEffects';
 import { StudyFocusBar } from './StudyFocusBar';
 import { NotificationBell } from './NotificationBell';
 import { CoinWalletBadge } from './CoinWalletBadge';
+import { SystemBroadcastBanner } from './SystemBroadcastBanner';
 
 const LazyCommandPalette = lazy(() =>
   import('./CommandPalette').then((m) => ({ default: m.CommandPalette }))
@@ -121,7 +122,10 @@ export function Layout({ children }: { children: React.ReactNode }) {
     ? '/teacher'
     : '/dashboard';
 
-  const isTeacherOrAdmin = user?.role === 'TEACHER' || user?.role === 'ADMIN';
+  const isModOrAdmin =
+    user?.role === 'SUPER_ADMIN' || user?.role === 'ADMIN' || user?.role === 'MODERATOR';
+  const isTeacherOrAdmin =
+    user?.role === 'TEACHER' || user?.role === 'ADMIN' || user?.role === 'SUPER_ADMIN' || user?.role === 'MODERATOR';
 
   // 5 primary navigation groups (Desktop sidebar + Mobile Bottom Nav + Mobile Sub-Nav Pill Bar)
   const primaryNav: PrimaryNavGroup[] = [
@@ -193,12 +197,13 @@ export function Layout({ children }: { children: React.ReactNode }) {
       label: 'Cộng đồng',
       mobileLabel: 'Cộng đồng',
       icon: Users,
-      matchPrefixes: ['/community', '/classes', '/chat', '/inbox'],
+      matchPrefixes: ['/community', '/classes', '/groups', '/chat', '/inbox'],
       badge: isAuthenticated ? pendingCommunityRequestCount : 0,
       subLinks: [
         { to: '/community?tab=discover', label: 'Khám phá' },
         ...(isAuthenticated
           ? [
+              { to: '/groups', label: 'Nhóm kín' },
               { to: '/classes', label: 'Lớp học' },
               { to: '/chat', label: 'Nhắn tin' },
               {
@@ -223,7 +228,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
         { to: '/shop', label: 'Cửa hàng' },
         { to: '/settings', label: 'Cài đặt' },
         ...(isAuthenticated ? [{ to: '/profile', label: 'Hồ sơ' }] : []),
-        ...(user?.role === 'ADMIN' ? [{ to: '/admin', label: 'Quản trị' }] : []),
+        ...(isModOrAdmin ? [{ to: '/admin', label: 'Quản trị' }] : []),
       ],
     },
   ];
@@ -387,7 +392,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
           <div className="shrink-0 border-t border-line p-3">
             <StudyFocusBar variant="sidebar" zenMode={zenMode} onToggleZen={() => setZenMode((z) => !z)} />
 
-            {user?.role === 'ADMIN' && (
+            {isModOrAdmin && (
               <div className="mb-2 flex items-center justify-between px-0.5">
                 <Link
                   to="/admin"
@@ -635,6 +640,9 @@ export function Layout({ children }: { children: React.ReactNode }) {
             </div>
           </div>
         )}
+
+        {/* Global Admin Broadcasts & Maintenance Status */}
+        <SystemBroadcastBanner />
 
         <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-6 pb-24 sm:px-6 lg:px-8 lg:pb-8">
           {children}

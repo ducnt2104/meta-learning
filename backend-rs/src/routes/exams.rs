@@ -509,6 +509,7 @@ pub struct StartedQuestion {
     pub passage_id: Option<String>,
     pub mermaid_diagram: Option<String>,
     pub interactive_graph: Option<InteractiveGraphSpec>,
+    pub media_blocks: Vec<crate::models::QuestionMediaBlock>,
 }
 
 #[derive(Serialize)]
@@ -1970,6 +1971,11 @@ pub fn exam_to_public_meta(exam: Exam) -> PublicExamMeta {
                 chapter: q.chapter.clone(),
                 mermaid_diagram: q.mermaid_diagram.clone(),
                 interactive_graph: q.interactive_graph.clone(),
+                media_blocks: q
+                    .media_blocks
+                    .iter()
+                    .map(|b| b.sanitized_for_exam_take())
+                    .collect(),
             })
             .collect()
     };
@@ -2394,6 +2400,11 @@ pub fn snapshot_q_to_started(q: &crate::models::QuestionSnapshot) -> StartedQues
         passage_id: q.passage_id.clone(),
         mermaid_diagram: q.mermaid_diagram.clone(),
         interactive_graph: q.interactive_graph.clone(),
+        media_blocks: q
+            .media_blocks
+            .iter()
+            .map(|b| b.sanitized_for_exam_take())
+            .collect(),
     }
 }
 
@@ -2428,6 +2439,8 @@ pub fn bank_item_to_question(b: QuestionBankItem) -> Question {
         hint: b.hint,
         mermaid_diagram: b.mermaid_diagram,
         interactive_graph: b.interactive_graph,
+        media_blocks: b.media_blocks,
+        explanation_media_blocks: b.explanation_media_blocks,
     }
 }
 
@@ -4618,6 +4631,8 @@ mod tests {
             hint: "SECRET_HINT".into(),
             mermaid_diagram: None,
             interactive_graph: None,
+            media_blocks: vec![],
+            explanation_media_blocks: vec![],
         };
         let tf = Question {
             id: "q2".into(),
@@ -4652,6 +4667,8 @@ mod tests {
             hint: "SECRET_TF_HINT".into(),
             mermaid_diagram: None,
             interactive_graph: None,
+            media_blocks: vec![],
+            explanation_media_blocks: vec![],
         };
         let sa = Question {
             id: "q3".into(),
@@ -4683,6 +4700,8 @@ mod tests {
             hint: "SECRET_SA_HINT".into(),
             mermaid_diagram: None,
             interactive_graph: None,
+            media_blocks: vec![],
+            explanation_media_blocks: vec![],
         };
         let essay = Question {
             id: "q4".into(),
@@ -4718,6 +4737,8 @@ mod tests {
             hint: "SECRET_ESSAY_HINT".into(),
             mermaid_diagram: None,
             interactive_graph: None,
+            media_blocks: vec![],
+            explanation_media_blocks: vec![],
         };
 
         Exam {

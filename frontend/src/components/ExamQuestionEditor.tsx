@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
-import { AlertTriangle, CheckCircle2, Eye, EyeOff, Pin, Plus, Trash2 } from 'lucide-react';
+import { AlertTriangle, BarChart3, CheckCircle2, Eye, EyeOff, Pin, Plus, Trash2 } from 'lucide-react';
 import { MathText } from './MathText';
 import { RichQuestionContent } from './RichQuestionContent';
+import { MediaBlockInserterModal } from './exams/MediaBlockInserterModal';
 import { A50ShortAnswerInput, validateA50ShortAnswer } from './A50ShortAnswerInput';
 import { optionLetter } from '@/lib/format';
 import { createId } from '@/lib/id';
@@ -24,6 +25,7 @@ function defaultCentiFor(t: QuestionType): number {
 
 export function ExamQuestionEditor({ question, index, onChange, onDelete }: ExamQuestionEditorProps) {
   const [preview, setPreview] = useState(false);
+  const [inserterOpen, setInserterOpen] = useState(false);
   const qt: QuestionType = question.question_type || 'MCQ_SINGLE';
   const pointsCenti =
     question.points_centi !== undefined && question.points_centi !== null
@@ -219,6 +221,7 @@ export function ExamQuestionEditor({ question, index, onChange, onDelete }: Exam
             imageUrl={question.image_url}
             mermaidDiagram={question.mermaid_diagram}
             interactiveGraph={question.interactive_graph}
+            mediaBlocks={question.media_blocks}
             className="exam-question-stem font-medium text-ink"
           />
           {qt === 'MCQ_SINGLE' && (
@@ -598,6 +601,59 @@ export function ExamQuestionEditor({ question, index, onChange, onDelete }: Exam
             </div>
           </div>
 
+          {/* Visual Media Blocks Toolbar (Charts, Diagrams, Graphs, 3D Models) */}
+          <div className="space-y-2 rounded-xl border border-line bg-surface-muted/30 p-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-semibold text-ink">
+                Khối trực quan đính kèm ({question.media_blocks?.length || 0})
+              </span>
+              <button
+                type="button"
+                onClick={() => setInserterOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-accent-500/40 bg-accent-600/10 px-3 py-1.5 text-xs font-semibold text-accent-700 transition-colors hover:bg-accent-600/20 dark:text-accent-300"
+              >
+                <BarChart3 className="h-3.5 w-3.5" />
+                Chèn Biểu đồ / Sơ đồ / Đồ thị / Mô hình 3D
+              </button>
+            </div>
+            {Array.isArray(question.media_blocks) && question.media_blocks.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {question.media_blocks.map((mb) => (
+                  <span
+                    key={mb.id}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 py-1 text-[11px] font-medium text-ink"
+                  >
+                    <span className="rounded bg-accent-600/15 px-1.5 py-0.5 text-[10px] font-bold uppercase text-accent-700 dark:text-accent-300">
+                      {mb.type === 'chart'
+                        ? 'Biểu đồ'
+                        : mb.type === 'diagram'
+                        ? 'Sơ đồ'
+                        : mb.type === 'graph'
+                        ? 'Đồ thị'
+                        : mb.type === 'model3d'
+                        ? '3D'
+                        : 'Ảnh'}
+                    </span>
+                    <span className="max-w-[180px] truncate">{mb.title || mb.id}</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onChange({
+                          ...question,
+                          media_blocks: (question.media_blocks || []).filter((x) => x.id !== mb.id),
+                        })
+                      }
+                      className="rounded p-0.5 text-rose-500 hover:bg-rose-500/10"
+                      title="Gỡ khối trực quan"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+
           <details className="rounded-lg border border-line px-3 py-2 text-xs">
             <summary className="cursor-pointer font-medium text-ink-secondary">
               Nhúng sơ đồ tư duy hoặc Đồ thị tương tác (tùy chọn)
@@ -644,6 +700,17 @@ export function ExamQuestionEditor({ question, index, onChange, onDelete }: Exam
           </details>
         </div>
       )}
+
+      <MediaBlockInserterModal
+        open={inserterOpen}
+        onClose={() => setInserterOpen(false)}
+        onInsert={(block) =>
+          onChange({
+            ...question,
+            media_blocks: [...(question.media_blocks || []), block],
+          })
+        }
+      />
     </div>
   );
 }

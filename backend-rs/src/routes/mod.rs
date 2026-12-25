@@ -1,5 +1,6 @@
 pub mod admin;
 pub mod admin_v2;
+pub mod admin_v3;
 pub mod ai_stream;
 pub mod audio;
 pub mod auth;
@@ -11,6 +12,7 @@ pub mod economy_v3;
 pub mod exam_studio;
 pub mod exams;
 pub mod feedback;
+pub mod groups;
 pub mod health;
 pub mod inbox;
 pub mod learning;

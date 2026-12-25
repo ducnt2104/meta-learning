@@ -10,12 +10,12 @@ use sha2::{Digest, Sha256};
 pub struct CachePolicy;
 
 impl CachePolicy {
-    /// Static/semi-static catalog data (e.g. Shop Catalog).
-    pub const PUBLIC_CATALOG: &'static str = "public, max-age=300, stale-while-revalidate=60";
+    /// Static/semi-static catalog data (e.g. Shop Catalog, Unified Labs, Economy Config).
+    pub const PUBLIC_CATALOG: &'static str = "public, max-age=60, stale-while-revalidate=300";
     /// Frequently updated public discovery feeds (Exams, Banks, Matrices, Library, Public Profile).
-    pub const PUBLIC_DISCOVERY: &'static str = "public, max-age=30, stale-while-revalidate=30";
+    pub const PUBLIC_DISCOVERY: &'static str = "public, max-age=60, stale-while-revalidate=300";
     /// Public profile cards & 180-day heatmaps.
-    pub const PUBLIC_PROFILE: &'static str = "public, max-age=30, stale-while-revalidate=30";
+    pub const PUBLIC_PROFILE: &'static str = "public, max-age=60, stale-while-revalidate=300";
     /// Authenticated per-user payloads (Wallet, Profile, Personalized Library) that benefit from ETag 304.
     pub const PRIVATE_REVALIDATE: &'static str = "private, no-cache";
 }

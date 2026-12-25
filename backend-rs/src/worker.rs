@@ -660,6 +660,8 @@ pub fn build_mistake_entry(
         hint: q_snap.hint.clone(),
         mermaid_diagram: q_snap.mermaid_diagram.clone(),
         interactive_graph: q_snap.interactive_graph.clone(),
+        media_blocks: q_snap.media_blocks.clone(),
+        explanation_media_blocks: q_snap.explanation_media_blocks.clone(),
     };
 
     let user_wrong_display = format_user_answer_summary(detail);
@@ -1075,6 +1077,8 @@ mod tests {
             image_url: None,
             mermaid_diagram: None,
             interactive_graph: None,
+            media_blocks: vec![],
+            explanation_media_blocks: vec![],
         };
         // 0-point question marked is_correct == true MUST NOT be treated as a mistake!
         assert!(is_detail_mistake_free(&detail));
@@ -1116,6 +1120,8 @@ mod tests {
             passage_id: None,
             mermaid_diagram: None,
             interactive_graph: None,
+            media_blocks: vec![],
+            explanation_media_blocks: vec![],
         };
         let prev = MistakeNotebookEntry {
             id: "m1".to_string(),
@@ -1226,6 +1232,8 @@ mod tests {
             image_url: None,
             mermaid_diagram: None,
             interactive_graph: None,
+            media_blocks: vec![],
+            explanation_media_blocks: vec![],
         };
         let q_snap = QuestionSnapshot {
             id: "q-tf-1".into(),
@@ -1258,6 +1266,8 @@ mod tests {
             passage_id: None,
             mermaid_diagram: None,
             interactive_graph: None,
+            media_blocks: vec![],
+            explanation_media_blocks: vec![],
         };
         let sub = Submission {
             id: "sub-tf".into(),

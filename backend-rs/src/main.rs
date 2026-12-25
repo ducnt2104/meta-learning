@@ -183,6 +183,138 @@ async fn main() {
         .route("/api/admin/mail/send", post(routes::admin_v2::send_admin_mail))
         .route("/api/admin/mail/sent", get(routes::admin_v2::list_sent_mails))
         .route("/api/admin/audit-logs", get(routes::admin_v2::list_audit_logs))
+        // Admin Center v3 Ultra (Moderation, Reports Queue, Security/Snapshots, Economy Health & Rebase, Broadcasts & Maintenance)
+        .route("/api/system/status", get(routes::admin_v3::get_public_system_status))
+        .route(
+            "/api/admin/moderation/messages/{id}/delete",
+            post(routes::admin_v3::mod_delete_message),
+        )
+        .route(
+            "/api/admin/moderation/messages/bulk-delete",
+            post(routes::admin_v3::mod_bulk_delete_messages),
+        )
+        .route("/api/admin/moderation/mute", post(routes::admin_v3::mod_mute_user))
+        .route(
+            "/api/admin/moderation/rooms/{id}/action",
+            post(routes::admin_v3::mod_room_action),
+        )
+        .route(
+            "/api/admin/moderation/reports",
+            get(routes::admin_v3::list_moderation_reports),
+        )
+        .route(
+            "/api/admin/moderation/reports/{id}/resolve",
+            post(routes::admin_v3::resolve_moderation_report),
+        )
+        .route(
+            "/api/admin/moderation/filter-config",
+            get(routes::admin_v3::get_moderation_filter_config)
+                .put(routes::admin_v3::update_moderation_filter_config),
+        )
+        .route(
+            "/api/admin/users/{id}/revoke-sessions",
+            post(routes::admin_v3::revoke_user_sessions),
+        )
+        .route(
+            "/api/admin/users/{id}/wallet-ledger",
+            get(routes::admin_v3::get_user_wallet_and_ledger),
+        )
+        .route(
+            "/api/admin/users/{id}/snapshots",
+            get(routes::admin_v3::list_user_snapshots),
+        )
+        .route(
+            "/api/admin/users/{id}/snapshots/{snap_id}/restore",
+            post(routes::admin_v3::restore_user_snapshot),
+        )
+        .route(
+            "/api/admin/economy/health",
+            get(routes::admin_v3::get_economy_health),
+        )
+        .route(
+            "/api/admin/economy/rebase",
+            post(routes::admin_v3::rebase_economy),
+        )
+        .route(
+            "/api/admin/broadcasts",
+            get(routes::admin_v3::list_admin_broadcasts)
+                .post(routes::admin_v3::create_broadcast),
+        )
+        .route(
+            "/api/admin/broadcasts/{id}",
+            delete(routes::admin_v3::delete_broadcast),
+        )
+        .route(
+            "/api/admin/maintenance",
+            put(routes::admin_v3::set_maintenance_mode),
+        )
+        .route("/api/admin/content", get(routes::admin_v3::list_admin_content))
+        .route(
+            "/api/admin/content/{kind}/{id}",
+            patch(routes::admin_v3::patch_admin_content),
+        )
+        // Private Groups (Pillar 5: Teacher Exam Studio Vault & Student Study Groups)
+        .route(
+            "/api/groups",
+            get(routes::groups::list_my_groups).post(routes::groups::create_group),
+        )
+        .route("/api/groups/join", post(routes::groups::join_group_by_code))
+        .route("/api/groups/{id}", get(routes::groups::get_group_detail))
+        .route(
+            "/api/groups/{id}/settings",
+            patch(routes::groups::update_group_settings),
+        )
+        .route(
+            "/api/groups/{id}/members/{user_id}",
+            post(routes::groups::manage_group_member),
+        )
+        .route(
+            "/api/groups/{id}/drafts",
+            get(routes::groups::list_group_exam_drafts)
+                .post(routes::groups::create_group_exam_draft),
+        )
+        .route(
+            "/api/groups/{id}/drafts/{draft_id}",
+            patch(routes::groups::update_group_exam_draft),
+        )
+        .route(
+            "/api/groups/{id}/drafts/{draft_id}/comments",
+            post(routes::groups::add_group_draft_comment),
+        )
+        .route(
+            "/api/groups/{id}/drafts/{draft_id}/status",
+            post(routes::groups::transition_group_draft_status),
+        )
+        .route(
+            "/api/groups/{id}/messages",
+            get(routes::groups::list_group_messages)
+                .post(routes::groups::post_group_message),
+        )
+        .route(
+            "/api/groups/{id}/messages/{msg_id}/pin",
+            post(routes::groups::pin_group_message),
+        )
+        .route(
+            "/api/groups/{id}/pomodoro",
+            post(routes::groups::group_pomodoro_action),
+        )
+        .route(
+            "/api/groups/{id}/mini-quizzes",
+            get(routes::groups::list_group_mini_quizzes)
+                .post(routes::groups::create_group_mini_quiz),
+        )
+        .route(
+            "/api/groups/{id}/mini-quizzes/{quiz_id}/submit",
+            post(routes::groups::submit_group_mini_quiz),
+        )
+        .route(
+            "/api/groups/{id}/leaderboard",
+            get(routes::groups::get_group_leaderboard),
+        )
+        .route(
+            "/api/groups/{id}/contribute",
+            post(routes::groups::contribute_group_space),
+        )
         // Teacher scoped console (admin-like tools strictly for own classes/exams/students)
         .route("/api/teacher/stats", get(routes::teacher::get_teacher_stats))
         .route("/api/teacher/students", get(routes::teacher::list_my_students))
@@ -656,8 +788,14 @@ async fn main() {
             "/api/learning/paths/{path_id}/modules/{module_id}/complete",
             post(routes::learning::complete_module),
         )
-        // MetaLearn Coin Economy & Outbox Sync v3.0
+        // MetaLearn Coin Economy & Outbox Sync v3.0 Ultra
         .route("/api/economy/catalog", get(routes::economy::get_catalog))
+        .route("/api/economy/info", get(routes::economy::get_economy_info))
+        .route("/api/economy/rotation", get(routes::economy::get_weekly_rotation))
+        .route(
+            "/api/economy/upgrade-cosmetic",
+            post(routes::economy::upgrade_cosmetic_tier),
+        )
         .route("/api/economy/wallet", get(routes::economy::get_wallet))
         .route("/api/economy/earn", post(routes::economy::earn_coins))
         .route("/api/economy/checkin", post(routes::economy::daily_checkin))

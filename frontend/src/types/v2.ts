@@ -898,6 +898,7 @@ export type CoinRewardReason =
   | 'mistake_review'
   | 'pomodoro_complete'
   | 'create_content'
+  | 'lab_challenge'
   | 'milestone_claim';
 
 export interface CoinRewardRule {
@@ -986,6 +987,13 @@ export const COIN_REWARD_RULES: Record<CoinRewardReason, CoinRewardRule> = {
     isLifetimeCap: false,
     label: 'Tạo học liệu / đề thi mới',
   },
+  lab_challenge: {
+    reason: 'lab_challenge',
+    baseAmount: 25,
+    maxCount: 10,
+    isLifetimeCap: false,
+    label: 'Vượt thử thách nhanh 1 phút trong mô phỏng',
+  },
   milestone_claim: {
     reason: 'milestone_claim',
     baseAmount: 50,
@@ -1062,6 +1070,9 @@ export interface UserWallet {
   user_id?: string;
   balance: number;
   total_earned: number;
+  /** Ngọc Tri Thức (MLG — rare non-farmable achievement crystal) */
+  mlg_balance?: number;
+  mlg_total_earned?: number;
   exp?: number;
   daily_streak: number;
   last_checkin_date?: string | null;
@@ -1073,10 +1084,248 @@ export interface UserWallet {
   claimed_milestones: string[];
   daily_caps_date?: string;
   daily_caps_used: Record<string, number>;
+  daily_mlc_earned?: number;
+  daily_target_counts?: Record<string, number>;
+  cosmetic_tiers?: Record<string, number>;
+  arena_tickets?: number;
+  streak_freezes?: number;
+  ai_pro_credits?: number;
+  schema_version?: number;
   version: number;
   updated_at_ms: number;
   created_at?: string;
   updated_at?: string;
+}
+
+export interface QuestionMediaBlock {
+  id: string;
+  type: 'chart' | 'diagram' | 'graph' | 'model3d' | 'image';
+  title?: string;
+  caption?: string | null;
+  exam_safe?: boolean;
+  config: Record<string, unknown>;
+}
+
+export interface RewardLedgerEntry {
+  id: string;
+  user_id: string;
+  idempotency_key: string;
+  currency: 'MLC' | 'MLG' | 'DUAL' | string;
+  delta_mlc: number;
+  delta_mlg: number;
+  delta_exp: number;
+  balance_mlc_after: number;
+  balance_mlg_after: number;
+  reason: string;
+  flow_type: 'faucet' | 'sink' | 'transfer' | 'admin' | 'rebase' | string;
+  diminishing_factor?: number;
+  metadata?: Record<string, unknown>;
+  created_at: string;
+  created_at_ms: number;
+}
+
+export interface EconomyInfoResponse {
+  benchmark: string;
+  currencies: Array<{
+    code: 'MLC' | 'MLG' | string;
+    name: string;
+    description: string;
+    daily_cap: number | null;
+    sources: Array<{ label: string; amount: string }>;
+    uses: string[];
+  }>;
+  anti_inflation: {
+    daily_repeatable_mlc_cap: number;
+    diminishing_returns: Array<{ attempt: number; percent: number; label: string }>;
+  };
+  user_status?: {
+    mlc_balance: number;
+    mlg_balance: number;
+    total_earned_mlc: number;
+    total_earned_mlg: number;
+    daily_mlc_earned: number;
+    daily_mlc_cap: number;
+    daily_mlc_remaining: number;
+    daily_streak: number;
+    streak_freezes: number;
+    arena_tickets: number;
+    cosmetic_tiers?: Record<string, number>;
+  } | null;
+  recent_ledger: RewardLedgerEntry[];
+}
+
+export interface ProfileSnapshotItem {
+  id: string;
+  user_id: string;
+  trigger: string;
+  actor_id?: string | null;
+  full_name: string;
+  role: string;
+  wallet_balance_mlc: number;
+  wallet_balance_mlg: number;
+  wallet_exp: number;
+  daily_streak: number;
+  owned_items: string[];
+  equipped: EquippedLoadout;
+  presets: LoadoutPreset[];
+  wallet_version: number;
+  created_at: string;
+  created_at_ms: number;
+}
+
+export interface SystemBroadcastItem {
+  id: string;
+  level: 'info' | 'maintenance' | 'event' | string;
+  title: string;
+  message: string;
+  link_url?: string | null;
+  is_active: boolean;
+  expires_at_ms?: number | null;
+  created_by_name?: string;
+  created_at: string;
+}
+
+export interface GroupMemberEntry {
+  user_id: string;
+  full_name: string;
+  username?: string;
+  system_role: string;
+  group_role: 'lead' | 'deputy' | 'member' | string;
+  joined_at: string;
+  weekly_points: number;
+  contributed_mlc: number;
+}
+
+export interface GroupPendingEntry {
+  user_id: string;
+  full_name: string;
+  username?: string;
+  system_role: string;
+  note?: string;
+  requested_at: string;
+}
+
+export interface GroupPomodoroState {
+  active: boolean;
+  phase: 'focus' | 'break' | 'idle' | string;
+  duration_minutes: number;
+  started_at_ms: number;
+  ends_at_ms: number;
+  host_user_id?: string | null;
+  host_name?: string | null;
+  topic?: string;
+  participant_ids: string[];
+}
+
+export interface PrivateGroup {
+  id: string;
+  kind: 'teacher_exam_studio' | 'student_study_group';
+  name: string;
+  description?: string;
+  subject?: string;
+  grade?: string;
+  invite_code: string;
+  join_policy: 'auto' | 'approval' | string;
+  max_members: number;
+  owner_id: string;
+  owner_name: string;
+  members: GroupMemberEntry[];
+  member_ids: string[];
+  pending_requests: GroupPendingEntry[];
+  admin_only_chat: boolean;
+  is_locked: boolean;
+  is_disbanded?: boolean;
+  pinned_message_id?: string | null;
+  space_level: number;
+  space_mlc_pool: number;
+  pomodoro: GroupPomodoroState;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface GroupExamDraft {
+  id: string;
+  group_id: string;
+  title: string;
+  description?: string;
+  subject?: string;
+  grade?: string;
+  duration_minutes: number;
+  status: 'draft' | 'pending_review' | 'approved' | 'published';
+  creator_id: string;
+  creator_name: string;
+  approved_by?: string | null;
+  published_exam_id?: string | null;
+  published_share_code?: string | null;
+  questions: import('./index').Question[];
+  comments: Array<{
+    id: string;
+    question_id: string;
+    author_id: string;
+    author_name: string;
+    content: string;
+    resolved: boolean;
+    created_at: string;
+  }>;
+  versions: Array<{
+    version: number;
+    editor_name: string;
+    summary: string;
+    status: string;
+    question_count: number;
+    created_at: string;
+  }>;
+  current_version: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface GroupMessageItem {
+  id: string;
+  group_id: string;
+  sender_id: string;
+  sender_name: string;
+  sender_role: string;
+  content: string;
+  attachments?: Array<{
+    kind: string;
+    title?: string;
+    subtitle?: string;
+    url?: string | null;
+    ref_id?: string | null;
+    data?: Record<string, unknown>;
+  }>;
+  is_pinned?: boolean;
+  deleted?: boolean;
+  deleted_reason?: string | null;
+  created_at: string;
+  created_at_ms: number;
+}
+
+export interface GroupMiniQuizItem {
+  id: string;
+  group_id: string;
+  title: string;
+  subject?: string;
+  creator_id: string;
+  creator_name: string;
+  questions: Array<{
+    id: string;
+    content: string;
+    options: string[];
+    correct_index: number;
+    explanation?: string;
+  }>;
+  attempts: Array<{
+    user_id: string;
+    user_name: string;
+    score: number;
+    total: number;
+    duration_sec: number;
+    submitted_at: string;
+  }>;
+  is_active: boolean;
+  created_at: string;
 }
 
 export interface CoinLedgerEntry {
@@ -1665,6 +1914,7 @@ export interface FsrsBatchPrioritizeResult {
 
 export interface MailRewards {
   mlc?: number;
+  mlg?: number;
   items?: string[];
   title?: string | null;
   exp?: number;
@@ -1751,9 +2001,21 @@ export interface GiftcodeRedemptionRecord {
 export interface AdminUserResourcePayload {
   mlc_mode?: 'add' | 'sub' | 'set';
   mlc_amount?: number;
+  mlg_mode?: 'add' | 'sub' | 'set';
+  mlg_amount?: number;
   grant_items?: string[];
   revoke_items?: string[];
-  role?: 'student' | 'teacher' | 'admin' | 'STUDENT' | 'TEACHER' | 'ADMIN';
+  role?:
+    | 'student'
+    | 'teacher'
+    | 'moderator'
+    | 'admin'
+    | 'super_admin'
+    | 'STUDENT'
+    | 'TEACHER'
+    | 'MODERATOR'
+    | 'ADMIN'
+    | 'SUPER_ADMIN';
   locked?: boolean;
   muted_until_ms?: number | null;
   reason: string;
@@ -1797,6 +2059,7 @@ export interface AdminAuditLogEntry {
   metadata?: Record<string, unknown>;
   created_at: string;
   created_at_ms?: number;
+  deleted_by_mod?: boolean;
 }
 
 export function formatMilli(milli: number | null | undefined): string {
@@ -1893,6 +2156,7 @@ export interface ChatMessageItem {
   clientMsgId?: string | null;
   created_at: string;
   created_at_ms?: number;
+  deleted_by_mod?: boolean;
 }
 
 export interface ChatUserSearchHit {

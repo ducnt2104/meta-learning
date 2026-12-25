@@ -2049,6 +2049,374 @@ export const getPublicProfile = (userId: string) =>
 export const saveDashboardLayout = (layout: DashboardLayoutConfig) =>
   api.put<{ ok: boolean; layout?: DashboardLayoutConfig }>('/api/auth/dashboard-layout', layout);
 
+// ============================================================
+// 10. v3.0 Ultra — Economy Info/Rotation, Admin Center v3 & Private Groups
+// ============================================================
+
+export const getEconomyInfo = () =>
+  api.get<import('@/types').EconomyInfoResponse>('/api/economy/info');
+
+export const getWeeklyShopRotation = () =>
+  api.get<{
+    week_key: string;
+    resets_at_ms: number;
+    items: Array<{
+      id: string;
+      name: string;
+      category: string;
+      rarity: string;
+      original_price_mlc: number;
+      rotation_price_mlc: number;
+      mlg_cost: number;
+      limited_tag: string;
+    }>;
+  }>('/api/economy/rotation', { publicCacheable: true });
+
+export const upgradeCosmeticTier = (itemId: string) =>
+  api.post<{ ok: boolean; item_id: string; tier: number; wallet?: UserWallet }>(
+    '/api/economy/upgrade-cosmetic',
+    { item_id: itemId }
+  );
+
+export const getPublicSystemStatus = () =>
+  api.get<{
+    maintenance_mode: boolean;
+    maintenance_message: string;
+    broadcasts: import('@/types').SystemBroadcastItem[];
+  }>('/api/system/status', { publicCacheable: true, skipAuth: true });
+
+// Admin v3 Moderation, Security, Economy Health & Rebase
+export const modDeleteChatMessage = (messageId: string, reason: string) =>
+  api.post<{ ok: boolean; tombstone: string }>(
+    `/api/admin/moderation/messages/${encodeURIComponent(messageId)}/delete`,
+    { reason }
+  );
+
+export const modBulkDeleteChatMessages = (payload: {
+  user_id?: string;
+  channel_id?: string;
+  since_ms?: number;
+  until_ms?: number;
+  reason: string;
+}) => api.post<{ ok: boolean; deleted_count: number }>('/api/admin/moderation/messages/bulk-delete', payload);
+
+export const modMuteUser = (payload: {
+  user_id: string;
+  duration: '15m' | '1h' | '24h' | '7d' | 'permanent' | 'unmute';
+  channel_id?: string;
+  reason: string;
+}) => api.post<{ ok: boolean; muted_until_ms?: number | null }>('/api/admin/moderation/mute', payload);
+
+export const modRoomAction = (
+  roomId: string,
+  payload: { kind?: 'chat_channel' | 'private_group'; action: 'lock' | 'unlock' | 'disband'; reason: string }
+) => api.post<{ ok: boolean }>(`/api/admin/moderation/rooms/${encodeURIComponent(roomId)}/action`, payload);
+
+export const getModerationReports = (status?: string) =>
+  api.get<{
+    items: Array<{
+      id: string;
+      message_id: string;
+      channel_id: string;
+      reporter_name: string;
+      sender_id?: string;
+      sender_name?: string;
+      message_preview?: string;
+      reason: string;
+      status: string;
+      resolution_action?: string;
+      created_at: string;
+    }>;
+    open_count: number;
+  }>(`/api/admin/moderation/reports${toQueryString({ status })}`);
+
+export const resolveModerationReport = (
+  reportId: string,
+  payload: { action: 'dismiss' | 'delete_message' | 'mute_15m' | 'mute_24h' | 'lock_room'; note?: string }
+) => api.post<{ ok: boolean }>(`/api/admin/moderation/reports/${encodeURIComponent(reportId)}/resolve`, payload);
+
+export const getModerationFilterConfig = () =>
+  api.get<{ custom_banned_words: string[]; block_spam_links: boolean }>('/api/admin/moderation/filter-config');
+
+export const updateModerationFilterConfig = (payload: {
+  custom_banned_words: string[];
+  block_spam_links: boolean;
+}) => api.put<{ custom_banned_words: string[]; block_spam_links: boolean }>('/api/admin/moderation/filter-config', payload);
+
+export const revokeAdminUserSessions = (userId: string, reason?: string) =>
+  api.post<{ ok: boolean; message: string }>(
+    `/api/admin/users/${encodeURIComponent(userId)}/revoke-sessions`,
+    { reason: reason || '' }
+  );
+
+export const getAdminUserWalletLedger = (userId: string) =>
+  api.get<{ wallet: UserWallet; ledger: import('@/types').RewardLedgerEntry[] }>(
+    `/api/admin/users/${encodeURIComponent(userId)}/wallet-ledger`
+  );
+
+export const getAdminUserSnapshots = (userId: string) =>
+  api.get<{ items: import('@/types').ProfileSnapshotItem[] }>(
+    `/api/admin/users/${encodeURIComponent(userId)}/snapshots`
+  );
+
+export const restoreAdminUserSnapshot = (userId: string, snapId: string) =>
+  api.post<{ ok: boolean; message: string; wallet?: UserWallet }>(
+    `/api/admin/users/${encodeURIComponent(userId)}/snapshots/${encodeURIComponent(snapId)}/restore`
+  );
+
+export const getAdminEconomyHealth = () =>
+  api.get<{
+    wallet_count: number;
+    total_mlc_supply: number;
+    total_mlg_supply: number;
+    total_faucet_14d: number;
+    total_sink_14d: number;
+    sink_to_faucet_ratio: number;
+    inflation_threshold_mlc: number;
+    anomaly_count: number;
+    top_accounts: Array<{
+      user_id: string;
+      username: string;
+      full_name: string;
+      role: string;
+      mlc_balance: number;
+      mlg_balance: number;
+      total_earned: number;
+      is_anomaly: boolean;
+    }>;
+    daily_series: Array<{
+      date: string;
+      faucet_mlc: number;
+      sink_mlc: number;
+      net_mlc: number;
+      mlg_minted: number;
+    }>;
+  }>('/api/admin/economy/health');
+
+export const runAdminEconomyRebase = (payload: {
+  threshold_mlc: number;
+  scale_ratio: number;
+  hard_cap_mlc?: number | null;
+  dry_run: boolean;
+  reason: string;
+}) =>
+  api.post<{
+    ok: boolean;
+    dry_run: boolean;
+    affected_count: number;
+    total_removed_mlc: number;
+    preview: Array<{ user_id: string; before_mlc: number; after_mlc: number; delta_mlc: number }>;
+  }>('/api/admin/economy/rebase', payload);
+
+export const getAdminBroadcasts = () =>
+  api.get<{
+    items: import('@/types').SystemBroadcastItem[];
+    maintenance_mode: boolean;
+    maintenance_message: string;
+  }>('/api/admin/broadcasts');
+
+export const createAdminBroadcast = (payload: {
+  level: 'info' | 'maintenance' | 'event';
+  title: string;
+  message: string;
+  link_url?: string;
+}) => api.post<import('@/types').SystemBroadcastItem>('/api/admin/broadcasts', payload);
+
+export const deleteAdminBroadcast = (id: string) =>
+  api.delete<{ ok: boolean }>(`/api/admin/broadcasts/${encodeURIComponent(id)}`);
+
+export const setAdminMaintenanceMode = (enabled: boolean, message?: string) =>
+  api.put<{ ok: boolean; maintenance_mode: boolean; maintenance_message: string }>(
+    '/api/admin/maintenance',
+    { enabled, message }
+  );
+
+export const getAdminContentModeration = (kind: 'exams' | 'library', q?: string) =>
+  api.get<{ kind: string; items: Array<Record<string, unknown>> }>(
+    `/api/admin/content${toQueryString({ kind, q })}`
+  );
+
+export const patchAdminContentModeration = (
+  kind: 'exams' | 'library',
+  id: string,
+  payload: { is_published?: boolean; is_verified?: boolean; is_hidden?: boolean; title?: string; reason?: string }
+) => api.patch<{ ok: boolean }>(`/api/admin/content/${encodeURIComponent(kind)}/${encodeURIComponent(id)}`, payload);
+
+// Pillar 5: Private Groups (Teacher Exam Studio & Student Study Group)
+export const listMyPrivateGroups = (kind?: string) =>
+  api.get<{ items: import('@/types').PrivateGroup[] }>(`/api/groups${toQueryString({ kind })}`);
+
+export const createPrivateGroup = (payload: {
+  kind: 'teacher_exam_studio' | 'student_study_group';
+  name: string;
+  description?: string;
+  subject?: string;
+  grade?: string;
+  join_policy?: 'auto' | 'approval';
+  max_members?: number;
+}) => api.post<import('@/types').PrivateGroup>('/api/groups', payload);
+
+export const joinPrivateGroupByCode = (invite_code: string, note?: string) =>
+  api.post<{ ok: boolean; status: 'joined' | 'pending'; group?: import('@/types').PrivateGroup; message: string }>(
+    '/api/groups/join',
+    { invite_code, note: note || '' }
+  );
+
+export const getPrivateGroupDetail = (groupId: string) =>
+  api.get<{ group: import('@/types').PrivateGroup; my_group_role: string }>(
+    `/api/groups/${encodeURIComponent(groupId)}`
+  );
+
+export const updatePrivateGroupSettings = (
+  groupId: string,
+  payload: {
+    name?: string;
+    description?: string;
+    join_policy?: 'auto' | 'approval';
+    admin_only_chat?: boolean;
+    max_members?: number;
+    rotate_invite_code?: boolean;
+  }
+) => api.patch<import('@/types').PrivateGroup>(`/api/groups/${encodeURIComponent(groupId)}/settings`, payload);
+
+export const managePrivateGroupMember = (
+  groupId: string,
+  userId: string,
+  action: 'approve' | 'reject' | 'kick' | 'promote_deputy' | 'demote_member'
+) =>
+  api.post<import('@/types').PrivateGroup>(
+    `/api/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(userId)}`,
+    { action }
+  );
+
+export const listGroupExamDrafts = (groupId: string) =>
+  api.get<{ items: import('@/types').GroupExamDraft[] }>(
+    `/api/groups/${encodeURIComponent(groupId)}/drafts`
+  );
+
+export const createGroupExamDraft = (
+  groupId: string,
+  payload: {
+    title: string;
+    description?: string;
+    subject?: string;
+    grade?: string;
+    duration_minutes?: number;
+    questions?: import('@/types').Question[];
+  }
+) =>
+  api.post<import('@/types').GroupExamDraft>(
+    `/api/groups/${encodeURIComponent(groupId)}/drafts`,
+    payload
+  );
+
+export const updateGroupExamDraft = (
+  groupId: string,
+  draftId: string,
+  payload: {
+    title?: string;
+    description?: string;
+    duration_minutes?: number;
+    questions?: import('@/types').Question[];
+    change_summary?: string;
+  }
+) =>
+  api.patch<import('@/types').GroupExamDraft>(
+    `/api/groups/${encodeURIComponent(groupId)}/drafts/${encodeURIComponent(draftId)}`,
+    payload
+  );
+
+export const addGroupDraftComment = (
+  groupId: string,
+  draftId: string,
+  payload: { question_id: string; content: string }
+) =>
+  api.post<{ id: string; question_id: string; author_name: string; content: string; created_at: string }>(
+    `/api/groups/${encodeURIComponent(groupId)}/drafts/${encodeURIComponent(draftId)}/comments`,
+    payload
+  );
+
+export const transitionGroupDraftStatus = (
+  groupId: string,
+  draftId: string,
+  status: 'draft' | 'pending_review' | 'approved' | 'published'
+) =>
+  api.post<{
+    ok: boolean;
+    draft?: import('@/types').GroupExamDraft;
+    published_exam_id?: string | null;
+    published_share_code?: string | null;
+  }>(`/api/groups/${encodeURIComponent(groupId)}/drafts/${encodeURIComponent(draftId)}/status`, {
+    status,
+  });
+
+export const listGroupMessages = (groupId: string) =>
+  api.get<{ items: import('@/types').GroupMessageItem[] }>(
+    `/api/groups/${encodeURIComponent(groupId)}/messages`
+  );
+
+export const postGroupMessage = (
+  groupId: string,
+  payload: {
+    content: string;
+    attachments?: Array<{ kind: string; title?: string; subtitle?: string; url?: string; ref_id?: string; data?: Record<string, unknown> }>;
+  }
+) =>
+  api.post<import('@/types').GroupMessageItem>(
+    `/api/groups/${encodeURIComponent(groupId)}/messages`,
+    payload
+  );
+
+export const pinGroupMessage = (groupId: string, msgId: string) =>
+  api.post<{ ok: boolean }>(`/api/groups/${encodeURIComponent(groupId)}/messages/${encodeURIComponent(msgId)}/pin`);
+
+export const groupPomodoroAction = (
+  groupId: string,
+  payload: { action: 'start' | 'join' | 'leave' | 'stop' | 'complete'; duration_minutes?: number; topic?: string }
+) => api.post<import('@/types').GroupPomodoroState>(`/api/groups/${encodeURIComponent(groupId)}/pomodoro`, payload);
+
+export const listGroupMiniQuizzes = (groupId: string) =>
+  api.get<{ items: import('@/types').GroupMiniQuizItem[] }>(
+    `/api/groups/${encodeURIComponent(groupId)}/mini-quizzes`
+  );
+
+export const createGroupMiniQuiz = (
+  groupId: string,
+  payload: {
+    title: string;
+    subject?: string;
+    questions: Array<{ id?: string; content: string; options: string[]; correct_index: number; explanation?: string }>;
+  }
+) =>
+  api.post<import('@/types').GroupMiniQuizItem>(
+    `/api/groups/${encodeURIComponent(groupId)}/mini-quizzes`,
+    payload
+  );
+
+export const submitGroupMiniQuiz = (
+  groupId: string,
+  quizId: string,
+  payload: { answers: Array<number | null>; duration_sec?: number }
+) =>
+  api.post<{ ok: boolean; score: number; total: number; earned_weekly_points: number }>(
+    `/api/groups/${encodeURIComponent(groupId)}/mini-quizzes/${encodeURIComponent(quizId)}/submit`,
+    payload
+  );
+
+export const getGroupLeaderboard = (groupId: string) =>
+  api.get<{
+    group_id: string;
+    space_level: number;
+    space_mlc_pool: number;
+    items: import('@/types').GroupMemberEntry[];
+  }>(`/api/groups/${encodeURIComponent(groupId)}/leaderboard`);
+
+export const contributeGroupSpace = (groupId: string, amount_mlc: number) =>
+  api.post<{ ok: boolean; space_level: number; space_mlc_pool: number; wallet?: UserWallet }>(
+    `/api/groups/${encodeURIComponent(groupId)}/contribute`,
+    { amount_mlc }
+  );
+
 export const economyApi = {
   getEconomyWallet,
   earnEconomyCoins,

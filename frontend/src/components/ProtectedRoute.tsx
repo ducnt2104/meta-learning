@@ -18,8 +18,14 @@ export function ProtectedRoute({ roles, children }: ProtectedRouteProps) {
     return <Navigate to="/login" state={{ from: location.pathname }} replace />;
   }
 
-  if (roles && !roles.includes(user.role)) {
-    return <Navigate to={homePathForRole(user.role)} replace />;
+  if (roles) {
+    const allowed =
+      roles.includes(user.role) ||
+      (user.role === 'SUPER_ADMIN' && roles.includes('ADMIN')) ||
+      (user.role === 'MODERATOR' && (roles.includes('TEACHER') || roles.includes('MODERATOR')));
+    if (!allowed) {
+      return <Navigate to={homePathForRole(user.role)} replace />;
+    }
   }
 
   return <>{children}</>;

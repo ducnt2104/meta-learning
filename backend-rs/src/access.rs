@@ -149,11 +149,11 @@ pub fn evaluate_review_access(
 
 /// Both Teachers AND Students can manage exams they own; Admins can manage all.
 pub fn can_manage_exam(exam: &Exam, user: &User) -> bool {
-    user.role == Role::Admin || exam.creator_id == user.id
+    user.role.is_admin() || exam.creator_id == user.id
 }
 
 pub fn can_manage_bank(bank: &QuestionBank, user: &User) -> bool {
-    user.role == Role::Admin || bank.owner_id == user.id
+    user.role.is_admin() || bank.owner_id == user.id
 }
 
 pub fn can_view_bank(bank: &QuestionBank, user: &User) -> bool {
@@ -193,7 +193,7 @@ pub async fn can_view_bank_with_db(
 }
 
 pub fn can_manage_matrix(matrix: &crate::models::ExamMatrix, user: &User) -> bool {
-    user.role == Role::Admin || matrix.owner_id == user.id
+    user.role.is_admin() || matrix.owner_id == user.id
 }
 
 pub fn can_view_matrix(matrix: &crate::models::ExamMatrix, user: &User) -> bool {
@@ -221,10 +221,10 @@ pub fn parse_public_register_role(raw: Option<&str>) -> AppResult<Role> {
     match s.to_lowercase().as_str() {
         "student" | "học sinh" | "hoc_sinh" | "hs" => Ok(Role::Student),
         "teacher" | "giáo viên" | "giao_vien" | "gv" => Ok(Role::Teacher),
-        "admin" | "quản trị" | "quan_tri" | "quản trị viên" | "superadmin" | "root" => {
+        "admin" | "quản trị" | "quan_tri" | "quản trị viên" | "superadmin" | "super_admin" | "moderator" | "mod" | "root" => {
             Err(AppError::forbidden(
                 "ADMIN_SELF_REGISTER_BLOCKED",
-                "Không được phép tự đăng ký tài khoản Quản trị viên (ADMIN).",
+                "Không được phép tự đăng ký tài khoản Quản trị hoặc Kiểm duyệt.",
             ))
         }
         _ => Err(AppError::validation(
@@ -244,8 +244,8 @@ pub fn can_teacher_manage_student(
     managed_student_ids: &[String],
 ) -> bool {
     match actor.role {
-        Role::Admin => true,
-        Role::Teacher => {
+        Role::SuperAdmin | Role::Admin => true,
+        Role::Moderator | Role::Teacher => {
             target.role == Role::Student && managed_student_ids.iter().any(|id| id == &target.id)
         }
         Role::Student => false,

@@ -89,8 +89,8 @@ pub async fn list_classes(
     let db = state.db.get().await?;
     let col = db.collection::<Classroom>("classes");
     let filter = match auth.user.role {
-        Role::Admin => doc! { "is_disbanded": { "$ne": true } },
-        Role::Teacher => doc! {
+        Role::SuperAdmin | Role::Admin => doc! { "is_disbanded": { "$ne": true } },
+        Role::Moderator | Role::Teacher => doc! {
             "is_disbanded": { "$ne": true },
             "$or": [{ "teacher_id": &auth.user.id }, { "co_teacher_ids": &auth.user.id }]
         },
@@ -753,6 +753,8 @@ pub async fn create_question_bank_item(
         hint: String::new(),
         mermaid_diagram: None,
         interactive_graph: None,
+        media_blocks: Vec::new(),
+        explanation_media_blocks: Vec::new(),
         created_at: now.clone(),
         updated_at: now,
     };
@@ -921,8 +923,8 @@ pub struct TeacherUpdateStudentRequest {
 
 async fn load_managed_classes(db: &mongodb::Database, actor: &User) -> AppResult<Vec<Classroom>> {
     let filter = match actor.role {
-        Role::Admin => doc! {},
-        Role::Teacher => {
+        Role::SuperAdmin | Role::Admin => doc! {},
+        Role::Moderator | Role::Teacher => {
             doc! { "$or": [{ "teacher_id": &actor.id }, { "co_teacher_ids": &actor.id }] }
         }
         Role::Student => {

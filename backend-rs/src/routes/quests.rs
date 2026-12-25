@@ -3,7 +3,7 @@
 
 use crate::auth::AuthUser;
 use crate::catalog_registry;
-use crate::economy_tx::{run_mlc_transaction, MlcTxSpec};
+use crate::economy_tx::{build_wallet_ws_patch, run_mlc_transaction, MlcTxSpec};
 use crate::error::{AppError, AppResult};
 use crate::http_cache::{json_response_with_etag, CachePolicy};
 use crate::models::now_iso;
@@ -498,7 +498,7 @@ pub async fn claim_quest(
         RealtimeEvent::new(
             "wallet:updated",
             None,
-            json!({ "balance": outcome.wallet.balance, "reason": "quest_reward" }),
+            build_wallet_ws_patch(&outcome.wallet, "quest_reward", &[]),
         ),
     );
 
@@ -599,7 +599,7 @@ pub async fn claim_all_quests(
             RealtimeEvent::new(
                 "wallet:updated",
                 None,
-                json!({ "balance": wallet.balance, "reason": "quest_claim_all" }),
+                build_wallet_ws_patch(wallet, "quest_claim_all", &[]),
             ),
         );
     }
@@ -668,6 +668,7 @@ pub async fn claim_daily_milestone(
     let boosted_mlc = apply_bonus_pct_i64(reward_mlc, buffs.mlc_bonus_pct);
     let boosted_exp = apply_bonus_pct_u64(reward_exp, buffs.exp_bonus_pct);
 
+    let reward_mlg = if milestone_pct == 100 { 2_i64 } else { 0_i64 };
     let outcome = run_mlc_transaction(
         &db,
         MlcTxSpec {
@@ -678,6 +679,7 @@ pub async fn claim_daily_milestone(
             ),
             kind: "quest_milestone".to_string(),
             delta_mlc: boosted_mlc,
+            delta_mlg: reward_mlg,
             delta_exp: boosted_exp,
             metadata: json!({
                 "period_key": daily_key,
@@ -695,7 +697,7 @@ pub async fn claim_daily_milestone(
         RealtimeEvent::new(
             "wallet:updated",
             None,
-            json!({ "balance": outcome.wallet.balance, "reason": "quest_milestone" }),
+            build_wallet_ws_patch(&outcome.wallet, "quest_milestone", &[]),
         ),
     );
 
@@ -703,7 +705,9 @@ pub async fn claim_daily_milestone(
         "ok": true,
         "percent": milestone_pct,
         "awarded_mlc": boosted_mlc,
+        "awarded_mlg": reward_mlg,
         "reward_mlc": boosted_mlc,
+        "reward_mlg": reward_mlg,
         "reward_exp": boosted_exp,
         "pet_mlc_bonus_pct": buffs.mlc_bonus_pct,
         "pet_exp_bonus_pct": buffs.exp_bonus_pct,

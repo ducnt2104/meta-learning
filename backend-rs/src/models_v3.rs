@@ -134,6 +134,11 @@ pub struct UserWalletDoc {
     pub balance: i64,
     #[serde(default)]
     pub total_earned: i64,
+    /// v3.0 Ultra Dual-Currency: Ngọc Tri Thức (MLG — rare achievement crystal, non-farmable).
+    #[serde(default)]
+    pub mlg_balance: i64,
+    #[serde(default)]
+    pub mlg_total_earned: i64,
     #[serde(default)]
     pub exp: u64,
     #[serde(default)]
@@ -156,6 +161,18 @@ pub struct UserWalletDoc {
     pub daily_caps_date: String,
     #[serde(default)]
     pub daily_caps_used: HashMap<String, u32>,
+    /// Anti-inflation daily repeatable MLC counter (UTC+7 day).
+    #[serde(default)]
+    pub daily_mlc_earned: i64,
+    /// Anti-inflation per-target repeat counts for diminishing returns (100% -> 25% -> 0% today).
+    #[serde(default)]
+    pub daily_target_counts: HashMap<String, u32>,
+    /// Hard-sink upgraded cosmetic tiers (`item_id -> tier 1..=3`).
+    #[serde(default)]
+    pub cosmetic_tiers: HashMap<String, u8>,
+    /// Hard-sink weekly academic arena tickets.
+    #[serde(default)]
+    pub arena_tickets: u32,
     // v3.0 Deep Economy, Mystery Box Pity, Utilities, Pet & Audio Persistence
     #[serde(default)]
     pub mystery_pity: HashMap<String, u32>,
@@ -175,12 +192,18 @@ pub struct UserWalletDoc {
     pub pet_state: Option<StudyPetState>,
     #[serde(default)]
     pub audio_prefs: Option<AudioPrefsDoc>,
+    #[serde(default = "default_wallet_schema_version")]
+    pub schema_version: u32,
     #[serde(default)]
     pub version: u64,
     #[serde(default)]
     pub updated_at_ms: i64,
     pub created_at: String,
     pub updated_at: String,
+}
+
+pub fn default_wallet_schema_version() -> u32 {
+    3
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -218,6 +241,8 @@ pub struct RewardBundle {
     #[serde(default)]
     pub mlc: i64,
     #[serde(default)]
+    pub mlg: i64,
+    #[serde(default)]
     pub items: Vec<String>,
     #[serde(default)]
     pub exp: u64,
@@ -230,6 +255,7 @@ pub struct RewardBundle {
 impl RewardBundle {
     pub fn has_any(&self) -> bool {
         self.mlc > 0
+            || self.mlg > 0
             || !self.items.is_empty()
             || self.exp > 0
             || self.ai_boost > 0
@@ -346,6 +372,10 @@ pub struct AdminAuditLogDoc {
     pub target_id: Option<String>,
     #[serde(default)]
     pub reason: String,
+    #[serde(default)]
+    pub before: Option<serde_json::Value>,
+    #[serde(default)]
+    pub after: Option<serde_json::Value>,
     #[serde(default)]
     pub details: serde_json::Value,
     pub created_at: String,
@@ -501,6 +531,10 @@ pub struct ChatMessageDoc {
     pub reactions: HashMap<String, Vec<String>>,
     #[serde(default)]
     pub deleted: bool,
+    #[serde(default)]
+    pub deleted_reason: Option<String>,
+    #[serde(default)]
+    pub deleted_by: Option<String>,
     pub created_at: String,
     pub created_at_ms: i64,
 }
@@ -530,6 +564,10 @@ pub struct ChatMuteDoc {
     pub created_at: String,
 }
 
+fn default_report_status() -> String {
+    "open".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatReportDoc {
     pub id: String,
@@ -538,7 +576,25 @@ pub struct ChatReportDoc {
     pub reporter_id: String,
     pub reporter_name: String,
     pub reason: String,
+    #[serde(default = "default_report_status")]
+    pub status: String,
+    #[serde(default)]
+    pub message_preview: Option<String>,
+    #[serde(default)]
+    pub sender_id: Option<String>,
+    #[serde(default)]
+    pub sender_name: Option<String>,
+    #[serde(default)]
+    pub resolved_by: Option<String>,
+    #[serde(default)]
+    pub resolution_action: Option<String>,
+    #[serde(default)]
+    pub resolution_note: Option<String>,
+    #[serde(default)]
+    pub resolved_at: Option<String>,
     pub created_at: String,
+    #[serde(default)]
+    pub created_at_ms: i64,
 }
 
 /// Phase 3 Two-Way Consent State Machine document stored in `membership_requests`.
@@ -615,4 +671,393 @@ pub struct LabProgressDoc {
     pub mlc_earned: u64,
     pub updated_at: String,
     pub updated_at_ms: i64,
+}
+
+// =========================================================================
+// v3.0 ULTRA — REWARD LEDGER, PROFILE SNAPSHOTS, SYSTEM OPS & PRIVATE GROUPS
+// =========================================================================
+
+/// Authoritative idempotent Dual-Currency (MLC + MLG) reward & sink ledger stored in `reward_ledger`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RewardLedgerDoc {
+    pub id: String,
+    pub user_id: String,
+    pub idempotency_key: String,
+    /// "MLC" | "MLG" | "DUAL"
+    pub currency: String,
+    pub delta_mlc: i64,
+    #[serde(default)]
+    pub delta_mlg: i64,
+    #[serde(default)]
+    pub delta_exp: u64,
+    pub balance_mlc_after: i64,
+    #[serde(default)]
+    pub balance_mlg_after: i64,
+    pub reason: String,
+    /// "faucet" | "sink" | "transfer" | "admin" | "rebase"
+    #[serde(default)]
+    pub flow_type: String,
+    #[serde(default = "default_diminishing_one")]
+    pub diminishing_factor: f64,
+    #[serde(default)]
+    pub metadata: serde_json::Value,
+    pub created_at: String,
+    pub created_at_ms: i64,
+}
+
+fn default_diminishing_one() -> f64 {
+    1.0
+}
+
+/// Automatic backup snapshot of a user's profile + wallet loadout before major mutations (Admin 1-click restore).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileSnapshotDoc {
+    pub id: String,
+    pub user_id: String,
+    pub trigger: String,
+    #[serde(default)]
+    pub actor_id: Option<String>,
+    pub full_name: String,
+    pub role: String,
+    #[serde(default)]
+    pub education_level: String,
+    #[serde(default)]
+    pub grade_level: String,
+    #[serde(default)]
+    pub school_name: Option<String>,
+    pub wallet_balance_mlc: i64,
+    #[serde(default)]
+    pub wallet_balance_mlg: i64,
+    pub wallet_exp: u64,
+    pub daily_streak: u32,
+    #[serde(default)]
+    pub owned_items: Vec<String>,
+    #[serde(default)]
+    pub equipped: EquippedLoadout,
+    #[serde(default)]
+    pub presets: Vec<LoadoutPreset>,
+    pub wallet_version: u64,
+    pub created_at: String,
+    pub created_at_ms: i64,
+}
+
+/// Global Broadcast Banner displayed across the app (`info` | `maintenance` | `event`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SystemBroadcastDoc {
+    pub id: String,
+    /// "info" | "maintenance" | "event"
+    pub level: String,
+    pub title: String,
+    pub message: String,
+    #[serde(default)]
+    pub link_url: Option<String>,
+    #[serde(default = "default_true_v3")]
+    pub is_active: bool,
+    #[serde(default)]
+    pub expires_at_ms: Option<i64>,
+    pub created_by: String,
+    pub created_by_name: String,
+    pub created_at: String,
+    pub created_at_ms: i64,
+}
+
+/// Runtime Moderation, Maintenance Mode & Anti-Inflation Config stored in `system_runtime_config`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SystemRuntimeConfigDoc {
+    pub id: String, // singleton "global"
+    #[serde(default)]
+    pub maintenance_mode: bool,
+    #[serde(default)]
+    pub maintenance_message: String,
+    #[serde(default)]
+    pub custom_banned_words: Vec<String>,
+    #[serde(default)]
+    pub block_spam_links: bool,
+    #[serde(default = "default_daily_mlc_cap")]
+    pub daily_repeatable_mlc_cap: i64,
+    #[serde(default = "default_giftcode_max_admin")]
+    pub giftcode_max_mlc_admin: i64,
+    #[serde(default = "default_giftcode_max_super_admin")]
+    pub giftcode_max_mlc_super_admin: i64,
+    #[serde(default = "default_inflation_alert_threshold")]
+    pub inflation_alert_threshold_mlc: i64,
+    pub updated_at: String,
+    pub updated_at_ms: i64,
+}
+
+fn default_daily_mlc_cap() -> i64 {
+    600
+}
+fn default_giftcode_max_admin() -> i64 {
+    2_000
+}
+fn default_giftcode_max_super_admin() -> i64 {
+    50_000
+}
+fn default_inflation_alert_threshold() -> i64 {
+    50_000
+}
+
+impl Default for SystemRuntimeConfigDoc {
+    fn default() -> Self {
+        Self {
+            id: "global".to_string(),
+            maintenance_mode: false,
+            maintenance_message: "Hệ thống đang bảo trì nâng cấp trong ít phút. Vui lòng quay lại sau.".to_string(),
+            custom_banned_words: Vec::new(),
+            block_spam_links: true,
+            daily_repeatable_mlc_cap: default_daily_mlc_cap(),
+            giftcode_max_mlc_admin: default_giftcode_max_admin(),
+            giftcode_max_mlc_super_admin: default_giftcode_max_super_admin(),
+            inflation_alert_threshold_mlc: default_inflation_alert_threshold(),
+            updated_at: String::new(),
+            updated_at_ms: 0,
+        }
+    }
+}
+
+// =========================================================================
+// PILLAR 5 (P2): PRIVATE GROUPS (`teacher_exam_studio` & `student_study_group`)
+// =========================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GroupMemberEntry {
+    pub user_id: String,
+    pub full_name: String,
+    #[serde(default)]
+    pub username: String,
+    pub system_role: String,
+    /// In-group role: "lead" | "deputy" | "member"
+    pub group_role: String,
+    pub joined_at: String,
+    #[serde(default)]
+    pub weekly_points: u64,
+    #[serde(default)]
+    pub contributed_mlc: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupPendingEntry {
+    pub user_id: String,
+    pub full_name: String,
+    #[serde(default)]
+    pub username: String,
+    pub system_role: String,
+    #[serde(default)]
+    pub note: String,
+    pub requested_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GroupPomodoroState {
+    #[serde(default)]
+    pub active: bool,
+    /// "focus" | "break" | "idle"
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub duration_minutes: u32,
+    #[serde(default)]
+    pub started_at_ms: i64,
+    #[serde(default)]
+    pub ends_at_ms: i64,
+    #[serde(default)]
+    pub host_user_id: Option<String>,
+    #[serde(default)]
+    pub host_name: Option<String>,
+    #[serde(default)]
+    pub topic: String,
+    #[serde(default)]
+    pub participant_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrivateGroupDoc {
+    pub id: String,
+    /// "teacher_exam_studio" | "student_study_group"
+    pub kind: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub subject: String,
+    #[serde(default)]
+    pub grade: String,
+    pub invite_code: String,
+    /// "auto" | "approval"
+    #[serde(default = "default_group_join_policy")]
+    pub join_policy: String,
+    #[serde(default = "default_group_max_members")]
+    pub max_members: u32,
+    pub owner_id: String,
+    pub owner_name: String,
+    #[serde(default)]
+    pub members: Vec<GroupMemberEntry>,
+    #[serde(default)]
+    pub member_ids: Vec<String>,
+    #[serde(default)]
+    pub pending_requests: Vec<GroupPendingEntry>,
+    #[serde(default)]
+    pub admin_only_chat: bool,
+    #[serde(default)]
+    pub is_locked: bool,
+    #[serde(default)]
+    pub is_disbanded: bool,
+    #[serde(default)]
+    pub pinned_message_id: Option<String>,
+    /// Group Space Level (upgradable by contributing MLC hard sink!)
+    #[serde(default = "default_group_space_level")]
+    pub space_level: u32,
+    #[serde(default)]
+    pub space_mlc_pool: i64,
+    #[serde(default)]
+    pub pomodoro: GroupPomodoroState,
+    pub created_at: String,
+    pub updated_at: String,
+    pub created_at_ms: i64,
+}
+
+fn default_group_join_policy() -> String {
+    "approval".to_string()
+}
+fn default_group_max_members() -> u32 {
+    30
+}
+fn default_group_space_level() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupExamComment {
+    pub id: String,
+    pub question_id: String,
+    pub author_id: String,
+    pub author_name: String,
+    pub content: String,
+    #[serde(default)]
+    pub resolved: bool,
+    pub created_at: String,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupExamVersion {
+    pub version: u32,
+    pub editor_id: String,
+    pub editor_name: String,
+    pub summary: String,
+    pub status: String,
+    pub question_count: usize,
+    pub questions_snapshot: Vec<crate::models::Question>,
+    pub created_at: String,
+    pub created_at_ms: i64,
+}
+
+/// Private Exam Vault draft strictly isolated from public `exams` collection.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupExamDraftDoc {
+    pub id: String,
+    pub group_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub subject: String,
+    #[serde(default)]
+    pub grade: String,
+    #[serde(default = "default_draft_duration")]
+    pub duration_minutes: u32,
+    /// "draft" | "pending_review" | "approved" | "published"
+    #[serde(default = "default_draft_status")]
+    pub status: String,
+    pub creator_id: String,
+    pub creator_name: String,
+    #[serde(default)]
+    pub approved_by: Option<String>,
+    #[serde(default)]
+    pub published_exam_id: Option<String>,
+    #[serde(default)]
+    pub published_share_code: Option<String>,
+    #[serde(default)]
+    pub questions: Vec<crate::models::Question>,
+    #[serde(default)]
+    pub comments: Vec<GroupExamComment>,
+    #[serde(default)]
+    pub versions: Vec<GroupExamVersion>,
+    #[serde(default = "default_draft_version")]
+    pub current_version: u32,
+    pub created_at: String,
+    pub updated_at: String,
+    pub updated_at_ms: i64,
+}
+
+fn default_draft_duration() -> u32 {
+    45
+}
+fn default_draft_status() -> String {
+    "draft".to_string()
+}
+fn default_draft_version() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupMessageDoc {
+    pub id: String,
+    pub group_id: String,
+    pub sender_id: String,
+    pub sender_name: String,
+    pub sender_role: String,
+    #[serde(default)]
+    pub sender_cosmetics: ChatSenderCosmetics,
+    pub content: String,
+    /// Optional attached Simulation Card, Mistake Card, or KaTeX block
+    #[serde(default)]
+    pub attachments: Vec<ChatAttachment>,
+    #[serde(default)]
+    pub is_pinned: bool,
+    #[serde(default)]
+    pub deleted: bool,
+    #[serde(default)]
+    pub deleted_reason: Option<String>,
+    pub created_at: String,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupMiniQuizQuestion {
+    pub id: String,
+    pub content: String,
+    pub options: Vec<String>,
+    pub correct_index: usize,
+    #[serde(default)]
+    pub explanation: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupMiniQuizAttempt {
+    pub user_id: String,
+    pub user_name: String,
+    pub score: u32,
+    pub total: u32,
+    pub duration_sec: u32,
+    pub submitted_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupMiniQuizDoc {
+    pub id: String,
+    pub group_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub subject: String,
+    pub creator_id: String,
+    pub creator_name: String,
+    pub questions: Vec<GroupMiniQuizQuestion>,
+    #[serde(default)]
+    pub attempts: Vec<GroupMiniQuizAttempt>,
+    #[serde(default = "default_true_v3")]
+    pub is_active: bool,
+    pub created_at: String,
+    pub created_at_ms: i64,
 }

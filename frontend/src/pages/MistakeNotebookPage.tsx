@@ -27,6 +27,7 @@ import { Layout } from '@/components/Layout';
 import { MathText } from '@/components/MathText';
 import { MarkdownRichBlock } from '@/components/MarkdownRichBlock';
 import { MermaidBlock } from '@/components/MermaidBlock';
+import { QuestionMediaBlocksRenderer } from '@/components/exams/QuestionMediaBlocksRenderer';
 import { EmptyState } from '@/components/EmptyState';
 import { useToast } from '@/contexts/ToastContext';
 import { awardMetaLearnCoin, getUtc7DateString } from '@/contexts/EconomyContext';
@@ -915,7 +916,7 @@ export function MistakeNotebookPage() {
           </div>
         </div>
 
-        {/* Summary KPI Strip */}
+        {/* Summary KPI Strip + SM-2 Spaced Repetition 1-3-7-14 Day Schedule Banner */}
         <div className="grid gap-3 sm:grid-cols-3">
           <div className="card p-4">
             <p className="text-xs text-ink-muted">Tổng câu trong sổ tay</p>
@@ -929,6 +930,30 @@ export function MistakeNotebookPage() {
             <p className="text-xs text-ink-muted">Đã hiểu vững</p>
             <p className="mt-1 font-mono text-2xl font-bold tabular-nums text-status-success">{masteredCount}</p>
           </div>
+        </div>
+
+        <div className="card flex flex-wrap items-center justify-between gap-3 border-accent-500/35 bg-gradient-to-r from-accent-500/5 via-surface to-emerald-500/5 px-4 py-3 text-xs">
+          <div className="space-y-0.5">
+            <p className="font-bold text-ink">
+              Lịch Ôn tập Ngắt quãng Thông minh: 1 ngày → 3 ngày → 7 ngày → 14 ngày
+            </p>
+            <p className="text-[11px] text-ink-muted">
+              Hệ thống tự động nhắc làm lại đúng các câu từng sai vào đúng thời điểm tối ưu trước khi quên.
+            </p>
+          </div>
+          {dueToday > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setViewMode('flashcard');
+                setCardIdx(0);
+                setFlipped(false);
+              }}
+              className="btn-accent shrink-0 px-3.5 py-2 text-xs font-bold"
+            >
+              <Zap className="h-3.5 w-3.5" /> Ôn ngay {dueToday} câu đến hạn
+            </button>
+          )}
         </div>
 
         {/* Mode Switch & Filters */}
@@ -1360,6 +1385,12 @@ export function MistakeNotebookPage() {
                     {snap?.mermaid_diagram && (
                       <div className="rounded-xl border border-line bg-surface-muted/30 p-3">
                         <MermaidBlock chart={snap.mermaid_diagram} />
+                      </div>
+                    )}
+
+                    {Array.isArray(snap?.media_blocks) && snap.media_blocks.length > 0 && (
+                      <div className="mt-2">
+                        <QuestionMediaBlocksRenderer blocks={snap.media_blocks} examSafe={false} />
                       </div>
                     )}
 

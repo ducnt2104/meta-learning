@@ -762,6 +762,8 @@ fn snapshot_question_to_question(sq: &crate::models::QuestionSnapshot) -> Questi
         hint: sq.hint.clone(),
         mermaid_diagram: sq.mermaid_diagram.clone(),
         interactive_graph: sq.interactive_graph.clone(),
+        media_blocks: sq.media_blocks.clone(),
+        explanation_media_blocks: sq.explanation_media_blocks.clone(),
     }
 }
 
@@ -2067,6 +2069,8 @@ pub async fn import_questions_to_bank(
             hint: q.hint,
             mermaid_diagram: q.mermaid_diagram,
             interactive_graph: q.interactive_graph,
+            media_blocks: q.media_blocks,
+            explanation_media_blocks: q.explanation_media_blocks,
             created_at: now.clone(),
             updated_at: now.clone(),
         };

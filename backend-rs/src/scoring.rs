@@ -721,6 +721,8 @@ fn build_base_detail(
         image_url: q.image_url.clone(),
         mermaid_diagram: q.mermaid_diagram.clone(),
         interactive_graph: q.interactive_graph.clone(),
+        media_blocks: q.media_blocks.clone(),
+        explanation_media_blocks: q.explanation_media_blocks.clone(),
     }
 }
 
@@ -916,6 +918,8 @@ mod tests {
                     passage_id: None,
                     mermaid_diagram: None,
                     interactive_graph: None,
+                    media_blocks: vec![],
+                    explanation_media_blocks: vec![],
                 },
                 QuestionSnapshot {
                     id: "q2".into(),
@@ -953,6 +957,8 @@ mod tests {
                     passage_id: None,
                     mermaid_diagram: None,
                     interactive_graph: None,
+                    media_blocks: vec![],
+                    explanation_media_blocks: vec![],
                 },
                 QuestionSnapshot {
                     id: "q3".into(),
@@ -985,6 +991,8 @@ mod tests {
                     passage_id: None,
                     mermaid_diagram: None,
                     interactive_graph: None,
+                    media_blocks: vec![],
+                    explanation_media_blocks: vec![],
                 },
                 QuestionSnapshot {
                     id: "q4".into(),
@@ -1017,6 +1025,8 @@ mod tests {
                     passage_id: None,
                     mermaid_diagram: None,
                     interactive_graph: None,
+                    media_blocks: vec![],
+                    explanation_media_blocks: vec![],
                 },
             ],
         };

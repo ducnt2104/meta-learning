@@ -75,6 +75,7 @@ describe('SFX, Focus BGM, Study Pet & Shop v3.0 Extras Contracts', () => {
     }
     expect(UTILITY_OFFERS.map((u) => u.id)).toEqual([
       'streak_freeze',
+      'arena_ticket',
       'double_mlc_24h',
       'ai_pro_pack',
       'extra_playlist_slots',

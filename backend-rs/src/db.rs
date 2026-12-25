@@ -736,7 +736,7 @@ async fn ensure_indexes(db: &Database) {
     )
     .await;
 
-    // user_wallets (MetaLearn Coin Economy v3.0)
+    // user_wallets (MetaLearn Coin Economy v3.0 Ultra)
     create_indexes_resilient(
         db,
         "user_wallets",
@@ -748,6 +748,50 @@ async fn ensure_indexes(db: &Database) {
             IndexModel::builder()
                 .keys(doc! { "user_id": 1 })
                 .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder().keys(doc! { "balance": -1 }).build(),
+            IndexModel::builder().keys(doc! { "mlg_balance": -1 }).build(),
+        ],
+    )
+    .await;
+
+    // reward_ledger (Authoritative idempotent Dual-Currency MLC/MLG reward & sink ledger)
+    create_indexes_resilient(
+        db,
+        "reward_ledger",
+        vec![
+            IndexModel::builder()
+                .keys(doc! { "id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "idempotency_key": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "user_id": 1, "created_at_ms": -1 })
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "flow_type": 1, "created_at_ms": -1 })
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "user_id": 1, "reason": 1, "created_at_ms": -1 })
+                .build(),
+        ],
+    )
+    .await;
+
+    // profile_snapshots (Auto backup snapshots before major profile/wallet mutations for Admin 1-click restore)
+    create_indexes_resilient(
+        db,
+        "profile_snapshots",
+        vec![
+            IndexModel::builder()
+                .keys(doc! { "id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "user_id": 1, "created_at_ms": -1 })
                 .build(),
         ],
     )
@@ -1070,6 +1114,102 @@ async fn ensure_indexes(db: &Database) {
         ],
     )
     .await;
+
+    // chat_reports status queue index
+    create_indexes_resilient(
+        db,
+        "chat_reports",
+        vec![
+            IndexModel::builder()
+                .keys(doc! { "status": 1, "created_at_ms": -1 })
+                .build(),
+        ],
+    )
+    .await;
+
+    // system_broadcasts
+    create_indexes_resilient(
+        db,
+        "system_broadcasts",
+        vec![
+            IndexModel::builder()
+                .keys(doc! { "id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "is_active": 1, "created_at_ms": -1 })
+                .build(),
+        ],
+    )
+    .await;
+
+    // private_groups, group_exam_drafts, group_messages, group_mini_quizzes (Pillar 5)
+    create_indexes_resilient(
+        db,
+        "private_groups",
+        vec![
+            IndexModel::builder()
+                .keys(doc! { "id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "invite_code": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "member_ids": 1, "is_disbanded": 1, "created_at_ms": -1 })
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "kind": 1, "is_disbanded": 1 })
+                .build(),
+        ],
+    )
+    .await;
+
+    create_indexes_resilient(
+        db,
+        "group_exam_drafts",
+        vec![
+            IndexModel::builder()
+                .keys(doc! { "id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "group_id": 1, "status": 1, "updated_at_ms": -1 })
+                .build(),
+        ],
+    )
+    .await;
+
+    create_indexes_resilient(
+        db,
+        "group_messages",
+        vec![
+            IndexModel::builder()
+                .keys(doc! { "id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "group_id": 1, "created_at_ms": -1 })
+                .build(),
+        ],
+    )
+    .await;
+
+    create_indexes_resilient(
+        db,
+        "group_mini_quizzes",
+        vec![
+            IndexModel::builder()
+                .keys(doc! { "id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "group_id": 1, "created_at_ms": -1 })
+                .build(),
+        ],
+    )
+    .await;
 }
 
 /// Bootstraps an initial Super Admin ONLY when both `ADMIN_INIT_USERNAME` and `ADMIN_INIT_PASSWORD`
@@ -1093,7 +1233,9 @@ async fn bootstrap_admin_if_configured(db: &Database, config: &AppConfig) -> App
     }
 
     let users = db.collection::<User>("users");
-    let count = users.count_documents(doc! { "role": "ADMIN" }).await?;
+    let count = users
+        .count_documents(doc! { "role": { "$in": ["ADMIN", "SUPER_ADMIN"] } })
+        .await?;
     if count > 0 {
         return Ok(());
     }
@@ -1123,7 +1265,7 @@ async fn bootstrap_admin_if_configured(db: &Database, config: &AppConfig) -> App
         username: username.clone(),
         email,
         full_name: "Quản trị viên Hệ thống".to_string(),
-        role: Role::Admin,
+        role: Role::SuperAdmin,
         password_hash,
         is_active: true,
         email_verified: true,

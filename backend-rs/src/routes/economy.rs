@@ -1,10 +1,12 @@
 use crate::auth::{AuthUser, OptionalAuthUser};
 use crate::catalog_registry::{self, CatalogFilterOptions};
+use crate::economy_tx::{build_wallet_ws_patch, capture_profile_snapshot, run_mlc_transaction, MlcTxSpec};
 use crate::error::{AppError, AppResult};
 use crate::http_cache::{json_response_with_etag, CachePolicy};
 use crate::models::now_iso;
 use crate::models_v3::{
-    CoinLedgerEntry, EquippedLoadout, LoadoutPreset, SyncOutboxMutation, UserWalletDoc,
+    CoinLedgerEntry, EquippedLoadout, LoadoutPreset, RewardLedgerDoc, SyncOutboxMutation,
+    UserWalletDoc,
 };
 use crate::pagination::compute_total_pages;
 use crate::routes::profile_radar::{apply_bonus_pct_i64, compute_pet_buffs_for_wallet};
@@ -41,6 +43,93 @@ pub const MAX_CUSTOM_AVATAR_BYTES: usize = 256 * 1024; // 256 KB
 pub const MAX_METADATA_BYTES: usize = 4_096;
 pub const MAX_OUTBOX_BATCH: usize = 50;
 pub const DAILY_CHECKIN_BASE_MLC: f64 = 20.0;
+/// Daily repeatable MLC faucet ceiling (anti-inflation guardrail).
+pub const DAILY_REPEATABLE_MLC_CAP: i64 = 600;
+/// Canonical value anchor displayed transparently in Economy Info Modal.
+pub const MLC_VALUE_BENCHMARK_VI: &str =
+    "100 MLC ≈ 1 bài luyện tập/đề thi đạt chuẩn hoặc 1 phiên học tập trung 25 phút";
+
+/// Diminishing returns multiplier when repeating the exact same exam or simulation within the same UTC+7 day:
+/// 1st time today -> 100% (1.0), 2nd time today -> 25% (0.25), 3rd+ time today -> 0% (0.0).
+pub fn diminishing_return_factor(prior_same_target_today: u32) -> f64 {
+    match prior_same_target_today {
+        0 => 1.0,
+        1 => 0.25,
+        _ => 0.0,
+    }
+}
+
+/// Applies diminishing returns + daily repeatable MLC cap cleanly. Returns `(awarded_mlc, factor, capped_by_daily_limit)`.
+pub fn compute_anti_inflation_award(
+    base_amount: i64,
+    prior_same_target_today: u32,
+    daily_mlc_earned_so_far: i64,
+    daily_cap: i64,
+    is_repeatable: bool,
+) -> (i64, f64, bool) {
+    let factor = diminishing_return_factor(prior_same_target_today);
+    let after_dim = ((base_amount as f64) * factor).round() as i64;
+    if after_dim <= 0 {
+        return (0, factor, false);
+    }
+    if !is_repeatable {
+        return (after_dim, factor, false);
+    }
+    let remaining = (daily_cap - daily_mlc_earned_so_far).max(0);
+    if remaining <= 0 {
+        return (0, factor, true);
+    }
+    let final_amt = after_dim.min(remaining);
+    (final_amt, factor, final_amt < after_dim)
+}
+
+/// Rare Ngọc Tri Thức (MLG) milestone award on major streak milestones (non-farmable).
+pub fn mlg_for_streak_milestone(streak: u32) -> i64 {
+    match streak {
+        7 => 3,
+        14 => 6,
+        30 => 15,
+        s if s > 30 && s % 30 == 0 => 15,
+        _ => 0,
+    }
+}
+
+/// Rare Ngọc Tri Thức (MLG) award for major achievement milestones.
+pub fn mlg_for_achievement_milestone(milestone_id: &str) -> i64 {
+    match milestone_id.trim() {
+        "streak_7" | "exams_10" | "modules_10" | "handbook_all" => 2,
+        "streak_14" | "exams_25" | "modules_25" | "focus_50" => 4,
+        "streak_30" | "collector_30" | "earned_5000" => 8,
+        _ => 0,
+    }
+}
+
+fn extract_diminishing_target_key(reason: &str, metadata: &serde_json::Value) -> Option<String> {
+    if !matches!(
+        reason,
+        "exam_submit" | "exam_high_score" | "complete_module" | "lab_challenge"
+    ) {
+        return None;
+    }
+    let raw_id = metadata
+        .get("target_id")
+        .or_else(|| metadata.get("exam_id"))
+        .or_else(|| metadata.get("lab_id"))
+        .or_else(|| metadata.get("module_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let safe_id: String = raw_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(64)
+        .collect();
+    if safe_id.is_empty() {
+        None
+    } else {
+        Some(format!("{reason}:{safe_id}"))
+    }
+}
 
 const VALID_SHOP_CATEGORIES: &[&str] = &[
     "titles",
@@ -112,6 +201,7 @@ pub fn reward_rule(reason: &str) -> Option<(i64, u32, bool)> {
         "mistake_review" => Some((15, 20, false)),
         "pomodoro_complete" => Some((25, 12, false)),
         "create_content" => Some((35, 6, false)),
+        "lab_challenge" => Some((25, 10, false)),
         "milestone_claim" => Some((50, 50, true)),
         _ => None,
     }
@@ -271,11 +361,14 @@ pub fn check_cooldown_ms(last_award_ms: Option<i64>, event_ms: i64, cooldown_ms:
     }
 }
 
-/// Resets `daily_caps_used` cleanly when UTC+7 date changes. Returns `true` if reset occurred.
+/// Resets `daily_caps_used`, `daily_mlc_earned` and `daily_target_counts` cleanly when UTC+7 date changes.
+/// Returns `true` if reset occurred.
 pub fn reset_daily_caps_if_new_day(wallet: &mut UserWalletDoc, today: &str) -> bool {
     if wallet.daily_caps_date != today {
         wallet.daily_caps_date = today.to_string();
         wallet.daily_caps_used.clear();
+        wallet.daily_mlc_earned = 0;
+        wallet.daily_target_counts.clear();
         true
     } else {
         false
@@ -657,9 +750,14 @@ pub struct EarnRequest {
 #[derive(Debug, Clone, Serialize)]
 pub struct EarnResponse {
     pub awarded: i64,
+    pub awarded_mlg: i64,
     pub balance: i64,
+    pub mlg_balance: i64,
     pub total_earned: i64,
     pub duplicate: bool,
+    pub diminishing_factor: f64,
+    pub daily_cap_reached: bool,
+    pub daily_mlc_remaining: i64,
     pub streak_multiplier: f64,
     pub ledger_entry: Option<CoinLedgerEntry>,
 }
@@ -674,7 +772,9 @@ pub struct CheckinRequest {
 #[derive(Debug, Clone, Serialize)]
 pub struct CheckinResponse {
     pub awarded: i64,
+    pub awarded_mlg: i64,
     pub balance: i64,
+    pub mlg_balance: i64,
     pub daily_streak: u32,
     pub streak_multiplier: f64,
     pub already_checked_in: bool,
@@ -722,6 +822,8 @@ pub struct EquipRequest {
     pub custom_avatar_url: Option<Option<String>>,
     #[serde(default)]
     pub updated_at_ms: Option<i64>,
+    #[serde(default)]
+    pub explicit_clear: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -808,6 +910,8 @@ pub async fn get_or_init_wallet(db: &Database, user_id: &str) -> AppResult<UserW
             user_id: user_id.to_string(),
             balance: 0,
             total_earned: 0,
+            mlg_balance: 0,
+            mlg_total_earned: 0,
             exp: 0,
             daily_streak: 0,
             last_checkin_date: None,
@@ -819,6 +923,10 @@ pub async fn get_or_init_wallet(db: &Database, user_id: &str) -> AppResult<UserW
             claimed_milestones: Vec::new(),
             daily_caps_date: today.clone(),
             daily_caps_used: HashMap::new(),
+            daily_mlc_earned: 0,
+            daily_target_counts: HashMap::new(),
+            cosmetic_tiers: HashMap::new(),
+            arena_tickets: 0,
             mystery_pity: HashMap::new(),
             streak_freezes: 0,
             double_mlc_until_ms: None,
@@ -828,6 +936,7 @@ pub async fn get_or_init_wallet(db: &Database, user_id: &str) -> AppResult<UserW
             daily_gift_sent_mlc: 0,
             pet_state: None,
             audio_prefs: None,
+            schema_version: 3,
             version: 1,
             updated_at_ms: now_ms,
             created_at: now.clone(),
@@ -856,6 +965,8 @@ pub async fn get_or_init_wallet(db: &Database, user_id: &str) -> AppResult<UserW
                     "$set": {
                         "daily_caps_date": &today,
                         "daily_caps_used": doc! {},
+                        "daily_mlc_earned": 0_i64,
+                        "daily_target_counts": doc! {},
                         "updated_at": &now,
                         "updated_at_ms": now_ms,
                     }
@@ -904,9 +1015,14 @@ async fn process_earn(
             .await?;
         return Ok(EarnResponse {
             awarded: checkin.awarded,
+            awarded_mlg: checkin.awarded_mlg,
             balance: wallet.balance,
+            mlg_balance: wallet.mlg_balance,
             total_earned: wallet.total_earned,
             duplicate: checkin.already_checked_in,
+            diminishing_factor: 1.0,
+            daily_cap_reached: false,
+            daily_mlc_remaining: (DAILY_REPEATABLE_MLC_CAP - wallet.daily_mlc_earned).max(0),
             streak_multiplier: checkin.streak_multiplier,
             ledger_entry,
         });
@@ -914,6 +1030,7 @@ async fn process_earn(
 
     let wallet = get_or_init_wallet(db, user_id).await?;
     let ledger_col = db.collection::<CoinLedgerEntry>("coin_ledger");
+    let reward_ledger_col = db.collection::<RewardLedgerDoc>("reward_ledger");
     let wallets_col = db.collection::<UserWalletDoc>("user_wallets");
 
     // 1. Idempotency check
@@ -926,19 +1043,58 @@ async fn process_earn(
     {
         return Ok(EarnResponse {
             awarded: 0,
+            awarded_mlg: 0,
             balance: wallet.balance,
+            mlg_balance: wallet.mlg_balance,
             total_earned: wallet.total_earned,
             duplicate: true,
+            diminishing_factor: 1.0,
+            daily_cap_reached: false,
+            daily_mlc_remaining: (DAILY_REPEATABLE_MLC_CAP - wallet.daily_mlc_earned).max(0),
             streak_multiplier: 1.0,
             ledger_entry: Some(existing),
         });
     }
 
-    // 2. Authoritative amount & rule validation (+ real equipped Pet MLC buff!)
+    // 2. Authoritative amount & rule validation (+ Pet MLC buff + Anti-Inflation Diminishing Returns & Daily Cap!)
     let (base_awarded, streak_multiplier, milestone_id) =
         compute_authoritative_reward(&reason, req.amount, wallet.daily_streak, &req.metadata)?;
     let pet_buffs = compute_pet_buffs_for_wallet(Some(&wallet));
-    let awarded = apply_bonus_pct_i64(base_awarded, pet_buffs.mlc_bonus_pct);
+    let candidate_award = apply_bonus_pct_i64(base_awarded, pet_buffs.mlc_bonus_pct);
+
+    let dim_target_key = extract_diminishing_target_key(&reason, &req.metadata);
+    let prior_same_target = dim_target_key
+        .as_deref()
+        .and_then(|k| wallet.daily_target_counts.get(k).copied())
+        .unwrap_or(0);
+    let is_repeatable = !is_lifetime_cap && reason != "daily_checkin";
+    let (awarded, diminishing_factor, capped_by_daily) = compute_anti_inflation_award(
+        candidate_award,
+        prior_same_target,
+        wallet.daily_mlc_earned,
+        DAILY_REPEATABLE_MLC_CAP,
+        is_repeatable,
+    );
+    let awarded_mlg = milestone_id
+        .as_deref()
+        .map(mlg_for_achievement_milestone)
+        .unwrap_or(0);
+
+    if awarded == 0 && awarded_mlg == 0 {
+        return Ok(EarnResponse {
+            awarded: 0,
+            awarded_mlg: 0,
+            balance: wallet.balance,
+            mlg_balance: wallet.mlg_balance,
+            total_earned: wallet.total_earned,
+            duplicate: false,
+            diminishing_factor,
+            daily_cap_reached: capped_by_daily,
+            daily_mlc_remaining: (DAILY_REPEATABLE_MLC_CAP - wallet.daily_mlc_earned).max(0),
+            streak_multiplier,
+            ledger_entry: None,
+        });
+    }
 
     // 3. Anti-spam cooldown check (2s between identical reason awards)
     let now_ms = chrono::Utc::now().timestamp_millis();
@@ -968,9 +1124,14 @@ async fn process_earn(
             if wallet.claimed_milestones.iter().any(|m| m == mid) {
                 return Ok(EarnResponse {
                     awarded: 0,
+                    awarded_mlg: 0,
                     balance: wallet.balance,
+                    mlg_balance: wallet.mlg_balance,
                     total_earned: wallet.total_earned,
                     duplicate: true,
+                    diminishing_factor: 1.0,
+                    daily_cap_reached: false,
+                    daily_mlc_remaining: (DAILY_REPEATABLE_MLC_CAP - wallet.daily_mlc_earned).max(0),
                     streak_multiplier: 1.0,
                     ledger_entry: None,
                 });
@@ -996,9 +1157,14 @@ async fn process_earn(
                     if already_rewarded_chapter {
                         return Ok(EarnResponse {
                             awarded: 0,
+                            awarded_mlg: 0,
                             balance: wallet.balance,
+                            mlg_balance: wallet.mlg_balance,
                             total_earned: wallet.total_earned,
                             duplicate: true,
+                            diminishing_factor: 1.0,
+                            daily_cap_reached: false,
+                            daily_mlc_remaining: (DAILY_REPEATABLE_MLC_CAP - wallet.daily_mlc_earned).max(0),
                             streak_multiplier: 1.0,
                             ledger_entry: None,
                         });
@@ -1055,9 +1221,14 @@ async fn process_earn(
             let current = get_or_init_wallet(db, user_id).await?;
             return Ok(EarnResponse {
                 awarded: 0,
+                awarded_mlg: 0,
                 balance: current.balance,
+                mlg_balance: current.mlg_balance,
                 total_earned: current.total_earned,
                 duplicate: true,
+                diminishing_factor: 1.0,
+                daily_cap_reached: false,
+                daily_mlc_remaining: (DAILY_REPEATABLE_MLC_CAP - current.daily_mlc_earned).max(0),
                 streak_multiplier: 1.0,
                 ledger_entry: existing,
             });
@@ -1105,6 +1276,16 @@ async fn process_earn(
         "total_earned": awarded,
         "version": 1_i64,
     };
+    if awarded_mlg > 0 {
+        inc_doc.insert("mlg_balance", awarded_mlg);
+        inc_doc.insert("mlg_total_earned", awarded_mlg);
+    }
+    if is_repeatable {
+        inc_doc.insert("daily_mlc_earned", awarded);
+    }
+    if let Some(ref target_k) = dim_target_key {
+        inc_doc.insert(format!("daily_target_counts.{target_k}"), 1_i32);
+    }
     if !is_lifetime_cap {
         inc_doc.insert(&cap_field, 1_i32);
     }
@@ -1152,9 +1333,14 @@ async fn process_earn(
                 let current = get_or_init_wallet(db, user_id).await?;
                 return Ok(EarnResponse {
                     awarded: 0,
+                    awarded_mlg: 0,
                     balance: current.balance,
+                    mlg_balance: current.mlg_balance,
                     total_earned: current.total_earned,
                     duplicate: true,
+                    diminishing_factor: 1.0,
+                    daily_cap_reached: false,
+                    daily_mlc_remaining: (DAILY_REPEATABLE_MLC_CAP - current.daily_mlc_earned).max(0),
                     streak_multiplier: 1.0,
                     ledger_entry: None,
                 });
@@ -1180,6 +1366,30 @@ async fn process_earn(
             .await;
     }
 
+    // Record in authoritative `reward_ledger` with unique idempotency_key
+    let reward_doc = RewardLedgerDoc {
+        id: Uuid::new_v4().to_string(),
+        user_id: user_id.to_string(),
+        idempotency_key: format!("earn:{user_id}:{idempotency_key}"),
+        currency: if awarded_mlg > 0 {
+            "DUAL".to_string()
+        } else {
+            "MLC".to_string()
+        },
+        delta_mlc: awarded,
+        delta_mlg: awarded_mlg,
+        delta_exp: 0,
+        balance_mlc_after: updated_wallet.balance,
+        balance_mlg_after: updated_wallet.mlg_balance,
+        reason: reason.clone(),
+        flow_type: "faucet".to_string(),
+        diminishing_factor,
+        metadata: req.metadata.clone(),
+        created_at: now.clone(),
+        created_at_ms: now_ms,
+    };
+    let _ = reward_ledger_col.insert_one(&reward_doc).await;
+
     // Record successful award timestamp for anti-spam cooldown (keep map bounded)
     let map = cooldown_map();
     if map.len() > 8192 {
@@ -1189,9 +1399,14 @@ async fn process_earn(
 
     Ok(EarnResponse {
         awarded,
+        awarded_mlg,
         balance: updated_wallet.balance,
+        mlg_balance: updated_wallet.mlg_balance,
         total_earned: updated_wallet.total_earned,
         duplicate: false,
+        diminishing_factor,
+        daily_cap_reached: capped_by_daily,
+        daily_mlc_remaining: (DAILY_REPEATABLE_MLC_CAP - updated_wallet.daily_mlc_earned).max(0),
         streak_multiplier,
         ledger_entry: Some(entry),
     })
@@ -1206,7 +1421,9 @@ async fn process_checkin(db: &Database, user_id: &str) -> AppResult<CheckinRespo
     if already_checked_in {
         return Ok(CheckinResponse {
             awarded: 0,
+            awarded_mlg: 0,
             balance: wallet.balance,
+            mlg_balance: wallet.mlg_balance,
             daily_streak: wallet.daily_streak.max(1),
             streak_multiplier: compute_streak_multiplier(wallet.daily_streak.max(1)),
             already_checked_in: true,
@@ -1216,11 +1433,13 @@ async fn process_checkin(db: &Database, user_id: &str) -> AppResult<CheckinRespo
 
     let mult = compute_streak_multiplier(next_streak);
     let awarded = (DAILY_CHECKIN_BASE_MLC * mult).round() as i64;
+    let awarded_mlg = mlg_for_streak_milestone(next_streak);
     let idempotency_key = format!("checkin:{today}");
     let now = now_iso();
     let now_ms = chrono::Utc::now().timestamp_millis();
 
     let ledger_col = db.collection::<CoinLedgerEntry>("coin_ledger");
+    let reward_ledger_col = db.collection::<RewardLedgerDoc>("reward_ledger");
     let wallets_col = db.collection::<UserWalletDoc>("user_wallets");
 
     let mut entry = CoinLedgerEntry {
@@ -1234,6 +1453,7 @@ async fn process_checkin(db: &Database, user_id: &str) -> AppResult<CheckinRespo
             "checkin_date": &today,
             "daily_streak": next_streak,
             "streak_multiplier": mult,
+            "awarded_mlg": awarded_mlg,
         }),
         created_at: now.clone(),
         created_at_ms: now_ms,
@@ -1244,7 +1464,9 @@ async fn process_checkin(db: &Database, user_id: &str) -> AppResult<CheckinRespo
             let current = get_or_init_wallet(db, user_id).await?;
             return Ok(CheckinResponse {
                 awarded: 0,
+                awarded_mlg: 0,
                 balance: current.balance,
+                mlg_balance: current.mlg_balance,
                 daily_streak: current.daily_streak.max(1),
                 streak_multiplier: compute_streak_multiplier(current.daily_streak.max(1)),
                 already_checked_in: true,
@@ -1254,6 +1476,17 @@ async fn process_checkin(db: &Database, user_id: &str) -> AppResult<CheckinRespo
         return Err(AppError::from(err));
     }
 
+    let mut checkin_inc = doc! {
+        "balance": awarded,
+        "total_earned": awarded,
+        "version": 1_i64,
+        "daily_caps_used.daily_checkin": 1_i32,
+    };
+    if awarded_mlg > 0 {
+        checkin_inc.insert("mlg_balance", awarded_mlg);
+        checkin_inc.insert("mlg_total_earned", awarded_mlg);
+    }
+
     let updated = wallets_col
         .find_one_and_update(
             doc! {
@@ -1261,12 +1494,7 @@ async fn process_checkin(db: &Database, user_id: &str) -> AppResult<CheckinRespo
                 "last_checkin_date": { "$ne": &today },
             },
             doc! {
-                "$inc": {
-                    "balance": awarded,
-                    "total_earned": awarded,
-                    "version": 1_i64,
-                    "daily_caps_used.daily_checkin": 1_i32,
-                },
+                "$inc": checkin_inc,
                 "$set": {
                     "daily_streak": next_streak as i64,
                     "last_checkin_date": &today,
@@ -1286,7 +1514,9 @@ async fn process_checkin(db: &Database, user_id: &str) -> AppResult<CheckinRespo
             let current = get_or_init_wallet(db, user_id).await?;
             return Ok(CheckinResponse {
                 awarded: 0,
+                awarded_mlg: 0,
                 balance: current.balance,
+                mlg_balance: current.mlg_balance,
                 daily_streak: current.daily_streak.max(1),
                 streak_multiplier: compute_streak_multiplier(current.daily_streak.max(1)),
                 already_checked_in: true,
@@ -1309,9 +1539,35 @@ async fn process_checkin(db: &Database, user_id: &str) -> AppResult<CheckinRespo
             .await;
     }
 
+    let _ = reward_ledger_col
+        .insert_one(RewardLedgerDoc {
+            id: Uuid::new_v4().to_string(),
+            user_id: user_id.to_string(),
+            idempotency_key: format!("checkin:{user_id}:{today}"),
+            currency: if awarded_mlg > 0 {
+                "DUAL".to_string()
+            } else {
+                "MLC".to_string()
+            },
+            delta_mlc: awarded,
+            delta_mlg: awarded_mlg,
+            delta_exp: 0,
+            balance_mlc_after: updated_wallet.balance,
+            balance_mlg_after: updated_wallet.mlg_balance,
+            reason: "daily_checkin".to_string(),
+            flow_type: "faucet".to_string(),
+            diminishing_factor: 1.0,
+            metadata: entry.metadata.clone(),
+            created_at: now,
+            created_at_ms: now_ms,
+        })
+        .await;
+
     Ok(CheckinResponse {
         awarded,
+        awarded_mlg,
         balance: updated_wallet.balance,
+        mlg_balance: updated_wallet.mlg_balance,
         daily_streak: next_streak,
         streak_multiplier: mult,
         already_checked_in: false,
@@ -1486,6 +1742,27 @@ async fn process_purchase(
             .await;
     }
 
+    let _ = db
+        .collection::<RewardLedgerDoc>("reward_ledger")
+        .insert_one(RewardLedgerDoc {
+            id: Uuid::new_v4().to_string(),
+            user_id: user_id.to_string(),
+            idempotency_key: format!("purchase:{user_id}:{idempotency_key}"),
+            currency: "MLC".to_string(),
+            delta_mlc: -authoritative_price,
+            delta_mlg: 0,
+            delta_exp: 0,
+            balance_mlc_after: updated_wallet.balance,
+            balance_mlg_after: updated_wallet.mlg_balance,
+            reason: "shop_purchase".to_string(),
+            flow_type: "sink".to_string(),
+            diminishing_factor: 1.0,
+            metadata: entry.metadata.clone(),
+            created_at: now,
+            created_at_ms: now_ms,
+        })
+        .await;
+
     Ok(PurchaseResponse {
         purchased: true,
         balance: updated_wallet.balance,
@@ -1573,19 +1850,40 @@ async fn process_equip(
     };
 
     if apply_lww {
+        // Guard against accidental blank loadout wipe (root cause hardening!)
+        let incoming_is_blank = sanitized_equipped
+            .as_ref()
+            .map(|eq| collect_equipped_ids(eq).is_empty() && eq.custom_avatar_url.is_none())
+            .unwrap_or(false);
+        let server_has_loadout =
+            !collect_equipped_ids(&wallet.equipped).is_empty() || wallet.equipped.custom_avatar_url.is_some();
+        let explicit_clear = req.explicit_clear.unwrap_or(false);
+
+        if server_has_loadout && (sanitized_equipped.is_some() || sanitized_presets.is_some()) {
+            let db_bg = db.clone();
+            let uid_bg = user_id.to_string();
+            tokio::spawn(async move {
+                let _ = capture_profile_snapshot(&db_bg, &uid_bg, "equip_change", Some(uid_bg.clone())).await;
+            });
+        }
+
         if let Some(eq) = sanitized_equipped {
-            set_doc.insert(
-                "equipped",
-                to_bson(&eq)
-                    .map_err(|_| AppError::internal("Không thể mã hóa cấu hình trang bị."))?,
-            );
+            if !(incoming_is_blank && server_has_loadout && !explicit_clear) {
+                set_doc.insert(
+                    "equipped",
+                    to_bson(&eq)
+                        .map_err(|_| AppError::internal("Không thể mã hóa cấu hình trang bị."))?,
+                );
+            }
         }
         if let Some(presets) = sanitized_presets {
-            set_doc.insert(
-                "presets",
-                to_bson(&presets)
-                    .map_err(|_| AppError::internal("Không thể mã hóa danh sách bộ phối."))?,
-            );
+            if !(presets.is_empty() && !wallet.presets.is_empty() && !explicit_clear) {
+                set_doc.insert(
+                    "presets",
+                    to_bson(&presets)
+                        .map_err(|_| AppError::internal("Không thể mã hóa danh sách bộ phối."))?,
+                );
+            }
         }
     }
 
@@ -2273,6 +2571,276 @@ pub async fn sync_outbox(
 }
 
 // =========================================================================
+// v3.0 ULTRA PILLAR 3: ECONOMY TRANSPARENCY INFO, ROTATING SHOP & COSMETIC TIERS
+// =========================================================================
+
+/// `GET /api/economy/info` — Dual-Currency Transparency Modal data + personal `reward_ledger`.
+pub async fn get_economy_info(
+    State(state): State<AppState>,
+    opt_auth: OptionalAuthUser,
+    headers: HeaderMap,
+) -> AppResult<Response> {
+    let db = state.db.get().await?;
+    let mut user_status = serde_json::Value::Null;
+    let mut recent_ledger: Vec<RewardLedgerDoc> = Vec::new();
+
+    if let Some(ref user) = opt_auth.0 {
+        let wallet = get_or_init_wallet(&db, &user.id).await?;
+        let remaining_mlc = (DAILY_REPEATABLE_MLC_CAP - wallet.daily_mlc_earned).max(0);
+        user_status = json!({
+            "mlc_balance": wallet.balance,
+            "mlg_balance": wallet.mlg_balance,
+            "total_earned_mlc": wallet.total_earned,
+            "total_earned_mlg": wallet.mlg_total_earned,
+            "daily_mlc_earned": wallet.daily_mlc_earned,
+            "daily_mlc_cap": DAILY_REPEATABLE_MLC_CAP,
+            "daily_mlc_remaining": remaining_mlc,
+            "daily_streak": wallet.daily_streak,
+            "streak_freezes": wallet.streak_freezes,
+            "arena_tickets": wallet.arena_tickets,
+            "cosmetic_tiers": wallet.cosmetic_tiers,
+        });
+        if let Ok(cur) = db
+            .collection::<RewardLedgerDoc>("reward_ledger")
+            .find(doc! { "user_id": &user.id })
+            .sort(doc! { "created_at_ms": -1 })
+            .limit(40)
+            .await
+        {
+            recent_ledger = cur.try_collect::<Vec<_>>().await.unwrap_or_default();
+        }
+    }
+
+    let payload = json!({
+        "benchmark": MLC_VALUE_BENCHMARK_VI,
+        "currencies": [
+            {
+                "code": "MLC",
+                "name": "Xu Học tập (MetaLearn Coin)",
+                "description": "Đồng tiền chính kiếm được từ nỗ lực học tập hằng ngày. 100 MLC tương đương 1 bài luyện tập/đề thi đạt chuẩn hoặc 1 phiên học tập trung 25 phút.",
+                "daily_cap": DAILY_REPEATABLE_MLC_CAP,
+                "sources": [
+                    { "label": "Điểm danh hằng ngày (nhân chuỗi ×1.0 → ×2.5)", "amount": "20 – 50 MLC/ngày" },
+                    { "label": "Hoàn thành bài thi / bài luyện tập", "amount": "30 MLC (+40 MLC nếu ≥ 80%)" },
+                    { "label": "Hoàn thành bài học / mô phỏng 2D-3D", "amount": "25 – 50 MLC" },
+                    { "label": "Phiên tập trung Pomodoro 25 phút", "amount": "25 MLC" },
+                    { "label": "Ôn tập câu sai theo lịch ngắt quãng", "amount": "15 MLC" },
+                    { "label": "Nhiệm vụ ngày & tuần", "amount": "20 – 160 MLC" }
+                ],
+                "uses": [
+                    "Mở khóa ảnh đại diện, khung, chủ đề giao diện, thú cưng & âm thanh tại Cửa hàng",
+                    "Mua vật phẩm xoay vòng giới hạn theo tuần",
+                    "Nâng cấp bậc hiệu ứng & khung đại diện (Bậc 1 → 2 → 3)",
+                    "Vé vào Đấu trường Học thuật tuần (150 MLC) & Bảo vệ chuỗi ngày học (180 MLC)",
+                    "Đóng góp nâng cấp không gian Nhóm học tập riêng"
+                ]
+            },
+            {
+                "code": "MLG",
+                "name": "Ngọc Tri Thức (Tinh thể Thành tựu)",
+                "description": "Đồng tiền hiếm KHÔNG thể cày lặp vô hạn; ghi nhận các cột mốc học thuật lớn và thành tích nổi bật.",
+                "daily_cap": null,
+                "sources": [
+                    { "label": "Đạt mốc chuỗi 7 / 14 / 30 ngày học liên tiếp", "amount": "+3 / +6 / +15 MLG" },
+                    { "label": "Hoàn thành 100% nhiệm vụ ngày", "amount": "+2 MLG" },
+                    { "label": "Cột mốc thành tựu chuyên đề & Top BXH tuần", "amount": "+2 – +8 MLG" },
+                    { "label": "Thưởng sự kiện từ Giáo viên / Quản trị viên", "amount": "Theo sự kiện" }
+                ],
+                "uses": [
+                    "Nâng cấp bậc hiệu ứng / khung đại diện hiếm (Bậc 2 & Bậc 3)",
+                    "Mở khóa vật phẩm giới hạn mùa trong Cửa hàng Xoay vòng",
+                    "Khẳng định đẳng cấp trên Hồ sơ & Bảng xếp hạng"
+                ]
+            }
+        ],
+        "anti_inflation": {
+            "daily_repeatable_mlc_cap": DAILY_REPEATABLE_MLC_CAP,
+            "diminishing_returns": [
+                { "attempt": 1, "percent": 100, "label": "Lần đầu trong ngày: nhận đủ 100% thưởng" },
+                { "attempt": 2, "percent": 25, "label": "Lần thứ 2 cùng bài/mô phỏng: giảm còn 25%" },
+                { "attempt": 3, "percent": 0, "label": "Từ lần thứ 3 trở đi trong ngày: 0% (vẫn ghi nhận tiến bộ học tập)" }
+            ]
+        },
+        "user_status": user_status,
+        "recent_ledger": recent_ledger,
+    });
+
+    Ok(json_response_with_etag(
+        &headers,
+        &payload,
+        if opt_auth.0.is_some() {
+            CachePolicy::PRIVATE_REVALIDATE
+        } else {
+            CachePolicy::PUBLIC_CATALOG
+        },
+        None,
+    ))
+}
+
+/// `GET /api/economy/rotation` — Weekly Rotating Limited Shop (Hard Sink, deterministic per ISO week).
+pub async fn get_weekly_rotation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> AppResult<Response> {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let (_, week_key, _, next_week_ms) = crate::routes::quests::current_utc7_periods(now_ms);
+    let cache_key = format!("rotation:{week_key}");
+    if let Some(cached) = state.cache.economy_config.get(&cache_key).await {
+        state.cache.record_hit();
+        return Ok(json_response_with_etag(
+            &headers,
+            &cached,
+            CachePolicy::PUBLIC_CATALOG,
+            Some("HIT"),
+        ));
+    }
+    state.cache.record_miss();
+
+    let rare_pool: Vec<&catalog_registry::CatalogItem> = catalog_registry::all_items()
+        .iter()
+        .filter(|it| !it.free && matches!(it.rarity, "epic" | "legendary" | "mythic"))
+        .collect();
+    let week_seed: usize = week_key.bytes().fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
+    let mut featured = Vec::new();
+    if !rare_pool.is_empty() {
+        for slot in 0..6usize {
+            let idx = (week_seed + slot * 17) % rare_pool.len();
+            let it = rare_pool[idx];
+            let mlg_bonus_cost = match it.rarity {
+                "mythic" => 5,
+                "legendary" => 3,
+                _ => 1,
+            };
+            featured.push(json!({
+                "id": it.id,
+                "name": it.name,
+                "category": it.category,
+                "rarity": it.rarity,
+                "original_price_mlc": it.price,
+                "rotation_price_mlc": ((it.price as f64) * 0.85).round() as i64,
+                "mlg_cost": mlg_bonus_cost,
+                "limited_tag": format!("Xoay vòng tuần {week_key}"),
+            }));
+        }
+    }
+
+    let payload = json!({
+        "week_key": week_key,
+        "resets_at_ms": next_week_ms,
+        "items": featured,
+    });
+    state
+        .cache
+        .economy_config
+        .insert(cache_key, payload.clone())
+        .await;
+    Ok(json_response_with_etag(
+        &headers,
+        &payload,
+        CachePolicy::PUBLIC_CATALOG,
+        Some("MISS"),
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct UpgradeCosmeticRequest {
+    pub item_id: String,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+/// `POST /api/economy/upgrade-cosmetic` — Hard Sink: upgrades an owned avatar frame/effect Tier 1 -> 2 -> 3.
+pub async fn upgrade_cosmetic_tier(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(req): Json<UpgradeCosmeticRequest>,
+) -> AppResult<Json<serde_json::Value>> {
+    let item_id = req.item_id.trim();
+    if item_id.is_empty() || item_id.len() > MAX_ITEM_ID_LEN {
+        return Err(AppError::validation("INVALID_ITEM_ID", "Mã vật phẩm không hợp lệ."));
+    }
+    let db = state.db.get().await?;
+    let wallet = get_or_init_wallet(&db, &auth.user.id).await?;
+    if !catalog_registry::is_item_owned(&wallet.owned_items, item_id) {
+        return Err(AppError::item_not_owned(
+            item_id.to_string(),
+            "Bạn cần sở hữu vật phẩm này trước khi nâng cấp bậc hiệu ứng.",
+        ));
+    }
+
+    let current_tier = wallet.cosmetic_tiers.get(item_id).copied().unwrap_or(1);
+    if current_tier >= 3 {
+        return Err(AppError::validation(
+            "MAX_TIER_REACHED",
+            "Vật phẩm này đã đạt bậc nâng cấp tối đa (Bậc 3).",
+        ));
+    }
+    let next_tier = current_tier + 1;
+    let (cost_mlc, cost_mlg) = match next_tier {
+        2 => (300_i64, 2_i64),
+        _ => (700_i64, 5_i64),
+    };
+
+    let idemp = req
+        .idempotency_key
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("upgrade:{}:{}:t{}", auth.user.id, item_id, next_tier));
+
+    let outcome = run_mlc_transaction(
+        &db,
+        MlcTxSpec {
+            user_id: auth.user.id.clone(),
+            idempotency_key: idemp,
+            kind: "cosmetic_upgrade".to_string(),
+            delta_mlc: -cost_mlc,
+            delta_mlg: -cost_mlg,
+            flow_type: Some("sink".to_string()),
+            metadata: json!({
+                "item_id": item_id,
+                "from_tier": current_tier,
+                "to_tier": next_tier,
+            }),
+            ..Default::default()
+        },
+    )
+    .await?;
+
+    let updated = db
+        .collection::<UserWalletDoc>("user_wallets")
+        .find_one_and_update(
+            doc! { "user_id": &auth.user.id },
+            doc! {
+                "$set": {
+                    format!("cosmetic_tiers.{item_id}"): next_tier as i32,
+                    "updated_at": now_iso(),
+                    "updated_at_ms": chrono::Utc::now().timestamp_millis(),
+                }
+            },
+        )
+        .return_document(ReturnDocument::After)
+        .await?
+        .unwrap_or(outcome.wallet);
+
+    state.realtime.push_user(
+        &auth.user.id,
+        crate::realtime::RealtimeEvent::new(
+            "wallet:updated",
+            None,
+            build_wallet_ws_patch(&updated, "cosmetic_upgrade", &[]),
+        ),
+    );
+
+    Ok(Json(json!({
+        "ok": true,
+        "item_id": item_id,
+        "tier": next_tier,
+        "cost_mlc": cost_mlc,
+        "cost_mlg": cost_mlg,
+        "wallet": updated,
+    })))
+}
+
+// =========================================================================
 // COMPREHENSIVE UNIT TESTS
 // =========================================================================
 
@@ -2289,6 +2857,8 @@ mod tests {
             user_id: "u-1".to_string(),
             balance,
             total_earned: balance,
+            mlg_balance: 0,
+            mlg_total_earned: 0,
             exp: 0,
             daily_streak: 2,
             last_checkin_date: Some("2026-12-23".to_string()),
@@ -2300,6 +2870,10 @@ mod tests {
             claimed_milestones: Vec::new(),
             daily_caps_date: "2026-12-23".to_string(),
             daily_caps_used: HashMap::new(),
+            daily_mlc_earned: 0,
+            daily_target_counts: HashMap::new(),
+            cosmetic_tiers: HashMap::new(),
+            arena_tickets: 0,
             mystery_pity: HashMap::new(),
             streak_freezes: 0,
             double_mlc_until_ms: None,
@@ -2309,6 +2883,7 @@ mod tests {
             daily_gift_sent_mlc: 0,
             pet_state: None,
             audio_prefs: None,
+            schema_version: 3,
             version: 3,
             updated_at_ms: 1_700_000_000_000,
             created_at: "2026-12-20T00:00:00Z".to_string(),
@@ -2704,5 +3279,33 @@ mod tests {
         let e_back: CoinLedgerEntry = from_document(e_doc).expect("ledger from bson");
         assert_eq!(e_back.amount, 40);
         assert_eq!(e_back.metadata["daily_streak"], 7);
+    }
+
+    #[test]
+    fn anti_inflation_diminishing_returns_and_daily_cap_enforced() {
+        // 1st attempt on same exam today -> 100%
+        let (a1, f1, cap1) = compute_anti_inflation_award(100, 0, 0, 600, true);
+        assert_eq!((a1, f1, cap1), (100, 1.0, false));
+
+        // 2nd attempt on same exam today -> 25%
+        let (a2, f2, cap2) = compute_anti_inflation_award(100, 1, 100, 600, true);
+        assert_eq!((a2, f2, cap2), (25, 0.25, false));
+
+        // 3rd+ attempt on same exam today -> 0%
+        let (a3, f3, cap3) = compute_anti_inflation_award(100, 2, 125, 600, true);
+        assert_eq!((a3, f3, cap3), (0, 0.0, false));
+
+        // Daily cap clamps partial remaining balance cleanly
+        let (a_clamp, _, cap_partial) = compute_anti_inflation_award(100, 0, 570, 600, true);
+        assert_eq!((a_clamp, cap_partial), (30, true));
+
+        // Daily cap already full -> 0 MLC
+        let (a_full, _, cap_full) = compute_anti_inflation_award(100, 0, 600, 600, true);
+        assert_eq!((a_full, cap_full), (0, true));
+
+        // MLG rare currency only on major milestones
+        assert_eq!(mlg_for_streak_milestone(1), 0);
+        assert_eq!(mlg_for_streak_milestone(7), 3);
+        assert_eq!(mlg_for_streak_milestone(30), 15);
     }
 }

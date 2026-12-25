@@ -305,6 +305,8 @@ function createDefaultWallet(): UserWallet {
   return {
     balance: 0,
     total_earned: 0,
+    mlg_balance: 0,
+    mlg_total_earned: 0,
     exp: 0,
     daily_streak: 0,
     last_checkin_date: null,
@@ -335,9 +337,99 @@ function createDefaultWallet(): UserWallet {
     claimed_milestones: [],
     daily_caps_date: today,
     daily_caps_used: {},
+    daily_mlc_earned: 0,
+    daily_target_counts: {},
+    cosmetic_tiers: {},
+    arena_tickets: 0,
+    streak_freezes: 0,
+    ai_pro_credits: 0,
+    schema_version: 3,
     version: 1,
     updated_at_ms: now,
   };
+}
+
+/**
+ * Safely merges a partial WebSocket or reward API payload onto the current wallet WITHOUT
+ * ever wiping equipped loadout, custom avatar, presets, streak, owned_items, or milestones.
+ * (Pillar 1 Root Cause Fix!)
+ */
+export function mergeWalletPatch(
+  prev: UserWallet,
+  incoming: Partial<UserWallet> & {
+    patch_only?: boolean;
+    items_granted?: string[];
+  }
+): UserWallet {
+  const isPartialPatch =
+    Boolean(incoming.patch_only) ||
+    !Array.isArray(incoming.owned_items) ||
+    !incoming.equipped;
+
+  if (isPartialPatch) {
+    const ownedSet = new Set<string>(prev.owned_items || []);
+    if (Array.isArray(incoming.items_granted)) {
+      for (const id of incoming.items_granted) {
+        if (typeof id === 'string' && id.trim()) ownedSet.add(id.trim());
+      }
+    }
+    if (Array.isArray(incoming.owned_items)) {
+      for (const id of incoming.owned_items) {
+        if (typeof id === 'string' && id.trim()) ownedSet.add(id.trim());
+      }
+    }
+    return {
+      ...prev,
+      balance:
+        typeof incoming.balance === 'number' && Number.isFinite(incoming.balance)
+          ? Math.max(0, Math.round(incoming.balance))
+          : prev.balance,
+      mlg_balance:
+        typeof incoming.mlg_balance === 'number' && Number.isFinite(incoming.mlg_balance)
+          ? Math.max(0, Math.round(incoming.mlg_balance))
+          : prev.mlg_balance ?? 0,
+      total_earned:
+        typeof incoming.total_earned === 'number' && Number.isFinite(incoming.total_earned)
+          ? Math.max(prev.total_earned, Math.round(incoming.total_earned))
+          : prev.total_earned,
+      mlg_total_earned:
+        typeof incoming.mlg_total_earned === 'number' && Number.isFinite(incoming.mlg_total_earned)
+          ? Math.max(prev.mlg_total_earned ?? 0, Math.round(incoming.mlg_total_earned))
+          : prev.mlg_total_earned ?? 0,
+      exp:
+        typeof incoming.exp === 'number' && Number.isFinite(incoming.exp)
+          ? Math.max(0, Math.round(incoming.exp))
+          : prev.exp,
+      daily_streak:
+        typeof incoming.daily_streak === 'number' && Number.isFinite(incoming.daily_streak)
+          ? Math.max(0, Math.round(incoming.daily_streak))
+          : prev.daily_streak,
+      streak_freezes:
+        typeof incoming.streak_freezes === 'number'
+          ? incoming.streak_freezes
+          : prev.streak_freezes,
+      ai_pro_credits:
+        typeof incoming.ai_pro_credits === 'number'
+          ? incoming.ai_pro_credits
+          : prev.ai_pro_credits,
+      arena_tickets:
+        typeof incoming.arena_tickets === 'number'
+          ? incoming.arena_tickets
+          : prev.arena_tickets,
+      daily_mlc_earned:
+        typeof incoming.daily_mlc_earned === 'number'
+          ? incoming.daily_mlc_earned
+          : prev.daily_mlc_earned,
+      owned_items: Array.from(ownedSet),
+      version:
+        typeof incoming.version === 'number'
+          ? Math.max(prev.version, incoming.version)
+          : prev.version,
+      updated_at_ms: Math.max(prev.updated_at_ms, Date.now()),
+    };
+  }
+
+  return normalizeWallet(incoming);
 }
 
 function normalizeWallet(raw: Partial<UserWallet> | null | undefined): UserWallet {
@@ -391,6 +483,8 @@ function normalizeWallet(raw: Partial<UserWallet> | null | undefined): UserWalle
     user_id: raw.user_id,
     balance: Math.max(0, Math.round(Number(raw.balance) || 0)),
     total_earned: Math.max(0, Math.round(Number(raw.total_earned) || 0)),
+    mlg_balance: Math.max(0, Math.round(Number(raw.mlg_balance) || 0)),
+    mlg_total_earned: Math.max(0, Math.round(Number(raw.mlg_total_earned) || 0)),
     exp: Math.max(0, Math.round(Number(raw.exp) || 0)),
     daily_streak: Math.max(0, Math.round(Number(raw.daily_streak) || 0)),
     last_checkin_date: raw.last_checkin_date ?? null,
@@ -406,6 +500,13 @@ function normalizeWallet(raw: Partial<UserWallet> | null | undefined): UserWalle
       : [],
     daily_caps_date: today,
     daily_caps_used: capsReset ? {} : { ...(raw.daily_caps_used || {}) },
+    daily_mlc_earned: capsReset ? 0 : Math.max(0, Math.round(Number(raw.daily_mlc_earned) || 0)),
+    daily_target_counts: capsReset ? {} : { ...(raw.daily_target_counts || {}) },
+    cosmetic_tiers: raw.cosmetic_tiers ? { ...raw.cosmetic_tiers } : {},
+    arena_tickets: Math.max(0, Math.round(Number(raw.arena_tickets) || 0)),
+    streak_freezes: Math.max(0, Math.round(Number(raw.streak_freezes) || 0)),
+    ai_pro_credits: Math.max(0, Math.round(Number(raw.ai_pro_credits) || 0)),
+    schema_version: Math.max(1, Math.round(Number(raw.schema_version) || 3)),
     version: Math.max(1, Math.round(Number(raw.version) || 1)),
     updated_at_ms: Math.max(0, Math.round(Number(raw.updated_at_ms) || Date.now())),
     created_at: raw.created_at,
@@ -653,6 +754,7 @@ export function EconomyProvider({ children }: { children: React.ReactNode }) {
   ledgerRef.current = ledger;
   const seenIdempotencyKeysRef = useRef<Set<string>>(new Set());
   const prevUserIdRef = useRef<string | null>(null);
+  const [serverHydrated, setServerHydrated] = useState<boolean>(() => !getAuthToken());
 
   // Persist effects & audio preferences and sync with Web Audio synth engine
   useEffect(() => {
@@ -748,17 +850,21 @@ export function EconomyProvider({ children }: { children: React.ReactNode }) {
   }, [stopThemePreview, toast]);
 
   const refreshWallet = useCallback(async () => {
-    if (!getAuthToken()) return;
+    if (!getAuthToken()) {
+      setServerHydrated(true);
+      return;
+    }
     try {
       await flushOutbox();
       const [remoteWallet, remoteLedger] = await Promise.all([
         getEconomyWallet(),
         getEconomyLedger({ page: 1, limit: 50 }).catch(() => null),
       ]);
-      const normalized = normalizeWallet(remoteWallet);
-      walletRef.current = normalized;
-      setWallet(normalized);
-      await saveLocalWalletState(normalized, 'current');
+      const merged = mergeWalletPatch(walletRef.current, remoteWallet);
+      walletRef.current = merged;
+      setWallet(merged);
+      setServerHydrated(true);
+      await saveLocalWalletState(merged, 'current');
 
       if (remoteLedger && Array.isArray(remoteLedger.items)) {
         setLedger(remoteLedger.items);
@@ -771,6 +877,7 @@ export function EconomyProvider({ children }: { children: React.ReactNode }) {
       }
     } catch {
       // Keep local snapshot cleanly when offline or server temporarily unreachable
+      setServerHydrated(true);
     }
   }, []);
 
@@ -780,19 +887,27 @@ export function EconomyProvider({ children }: { children: React.ReactNode }) {
     if (isAuthenticated && nextUserId) {
       if (prevUserIdRef.current && prevUserIdRef.current !== nextUserId) {
         seenIdempotencyKeysRef.current.clear();
+        setServerHydrated(false);
       }
       prevUserIdRef.current = nextUserId;
       void refreshWallet();
     } else if (!isAuthenticated && prevUserIdRef.current) {
       prevUserIdRef.current = null;
+      setServerHydrated(true);
     }
 
-    const unsubWalletWs = realtimeWs.on<Partial<UserWallet>>('wallet:updated', (payload) => {
-      if (payload && typeof payload.balance === 'number') {
-        const normalized = normalizeWallet(payload);
-        walletRef.current = normalized;
-        setWallet(normalized);
-        void saveLocalWalletState(normalized, 'current');
+    const unsubWalletWs = realtimeWs.on<
+      Partial<UserWallet> & { patch_only?: boolean; items_granted?: string[] }
+    >('wallet:updated', (payload) => {
+      if (payload && (typeof payload.balance === 'number' || typeof payload.mlg_balance === 'number')) {
+        // CRITICAL PILLAR 1 FIX: Partial merge ONLY! NEVER overwrite equipped/presets/streak with defaults!
+        const merged = mergeWalletPatch(walletRef.current, payload);
+        walletRef.current = merged;
+        setWallet(merged);
+        void saveLocalWalletState(merged, 'current');
+        if (Array.isArray(payload.items_granted) && payload.items_granted.length > 0) {
+          void refreshWallet();
+        }
       } else {
         void refreshWallet();
       }
@@ -839,15 +954,16 @@ export function EconomyProvider({ children }: { children: React.ReactNode }) {
   );
 
   // Register ownership guard in ThemeContext and auto-revert any unowned persisted theme
+  // ONLY AFTER server wallet hydration completes so paid themes are never prematurely reverted!
   useEffect(() => {
     registerOwnershipChecker(isThemeOwned);
-    if (!loading) {
+    if (!loading && serverHydrated) {
       reconcileThemeOwnership(isThemeOwned);
     }
     return () => {
       registerOwnershipChecker(null);
     };
-  }, [isThemeOwned, loading, registerOwnershipChecker, reconcileThemeOwnership]);
+  }, [isThemeOwned, loading, serverHydrated, registerOwnershipChecker, reconcileThemeOwnership]);
 
   const isOwned = useCallback(
     (itemId: string): boolean => {
