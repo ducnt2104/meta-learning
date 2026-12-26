@@ -7,6 +7,7 @@ use argon2::Argon2;
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use axum::http::HeaderMap;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use mongodb::bson::doc;
 use rand::Rng;
@@ -526,6 +527,120 @@ pub fn constant_time_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
+// =========================================================================
+// HMAC-SHA256 GUEST EXAM SESSION TOKENS (for `exam.require_login == false`)
+// =========================================================================
+
+pub const GUEST_SESSION_TTL_SECONDS: i64 = 24 * 60 * 60;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GuestSessionClaims {
+    pub sid: String,
+    #[serde(rename = "examId", alias = "exam_id")]
+    pub exam_id: String,
+    #[serde(rename = "guestName", alias = "guest_name")]
+    pub guest_name: String,
+    #[serde(rename = "guestClass", alias = "guest_class", default)]
+    pub guest_class: String,
+    pub exp: i64,
+}
+
+/// Pure RFC 2104 HMAC-SHA256 computed with `sha2::Sha256`.
+pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    const BLOCK_SIZE: usize = 64;
+    let mut key_block = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let digest = Sha256::digest(key);
+        key_block[..32].copy_from_slice(&digest);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = [0x36u8; BLOCK_SIZE];
+    let mut opad = [0x5cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(message);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&outer.finalize());
+    out
+}
+
+/// Signs a guest exam session payload using HMAC-SHA256 (`<b64url_json>.<hex_mac>`).
+pub fn sign_guest_session(claims: &GuestSessionClaims, secret: &str) -> AppResult<String> {
+    if secret.trim().is_empty() {
+        return Err(AppError::internal("Thiếu khóa bí mật cho phiên khách."));
+    }
+    let payload_bytes = serde_json::to_vec(claims)
+        .map_err(|_| AppError::internal("Không thể mã hóa phiên làm bài."))?;
+    let payload_b64 = URL_SAFE_NO_PAD.encode(&payload_bytes);
+    let mac = hmac_sha256(secret.as_bytes(), payload_b64.as_bytes());
+    Ok(format!("{}.{}", payload_b64, hex::encode(mac)))
+}
+
+/// Verifies an HMAC-SHA256 signed guest exam session token in constant time,
+/// enforcing expiry (`exp >= now_ts`) and optional `expected_exam_id` binding.
+pub fn verify_guest_session(
+    token: &str,
+    expected_exam_id: Option<&str>,
+    now_ts: i64,
+    secret: &str,
+) -> AppResult<GuestSessionClaims> {
+    let trimmed = token.trim();
+    let Some((payload_b64, sig_hex)) = trimmed.split_once('.') else {
+        return Err(AppError::unauthorized("Phiên làm bài khách không hợp lệ."));
+    };
+    if payload_b64.is_empty() || sig_hex.len() != 64 || !sig_hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(AppError::unauthorized("Chữ ký phiên làm bài khách không hợp lệ."));
+    }
+
+    let expected_mac = hex::encode(hmac_sha256(secret.as_bytes(), payload_b64.as_bytes()));
+    if !constant_time_eq(&expected_mac, &sig_hex.to_ascii_lowercase()) {
+        return Err(AppError::unauthorized("Phiên làm bài khách đã bị thay đổi hoặc không hợp lệ."));
+    }
+
+    let payload_bytes = URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .map_err(|_| AppError::unauthorized("Không thể giải mã phiên làm bài khách."))?;
+    let claims: GuestSessionClaims = serde_json::from_slice(&payload_bytes)
+        .map_err(|_| AppError::unauthorized("Dữ liệu phiên làm bài khách không đúng định dạng."))?;
+
+    if claims.sid.trim().is_empty() || claims.exam_id.trim().is_empty() {
+        return Err(AppError::unauthorized("Thiếu mã phiên làm bài khách."));
+    }
+    if claims.exp < now_ts {
+        return Err(AppError::unauthorized("Phiên làm bài khách đã hết hạn."));
+    }
+    if let Some(exp_eid) = expected_exam_id {
+        if claims.exam_id != exp_eid {
+            return Err(AppError::forbidden(
+                "GUEST_EXAM_MISMATCH",
+                "Phiên làm bài này không thuộc về đề thi hiện tại.",
+            ));
+        }
+    }
+    Ok(claims)
+}
+
+pub fn extract_guest_token(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-exam-guest-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -601,5 +716,52 @@ mod tests {
         let h3 = hash_otp("user@example.com", "reset_password", &otp, "sec");
         assert!(constant_time_eq(&h1, &h2));
         assert!(!constant_time_eq(&h1, &h3));
+    }
+
+    #[test]
+    fn guest_session_hmac_sign_verify_expiry_exam_mismatch_and_tamper() {
+        let secret = "test-guest-session-secret-hmac-sha256-2026-key";
+        let now = 1_750_000_000_i64;
+        let claims = GuestSessionClaims {
+            sid: "gs_test_001".to_string(),
+            exam_id: "exam_sinh_12".to_string(),
+            guest_name: "Nguyễn Minh Anh".to_string(),
+            guest_class: "12A2".to_string(),
+            exp: now + 3600,
+        };
+
+        // 1. Valid token passes
+        let token = sign_guest_session(&claims, secret).expect("sign guest session");
+        let verified =
+            verify_guest_session(&token, Some("exam_sinh_12"), now + 100, secret).expect("valid");
+        assert_eq!(verified, claims);
+
+        // 2. Expired token fails
+        let expired_err = verify_guest_session(&token, Some("exam_sinh_12"), now + 3601, secret);
+        assert!(expired_err.is_err());
+
+        // 3. Mismatched exam_id fails
+        let wrong_exam = verify_guest_session(&token, Some("exam_other"), now + 100, secret);
+        assert!(wrong_exam.is_err());
+
+        // 4. Tampered signature fails
+        let mut tampered_sig = token.clone();
+        let last_ch = if tampered_sig.ends_with('a') { 'b' } else { 'a' };
+        tampered_sig.pop();
+        tampered_sig.push(last_ch);
+        assert!(verify_guest_session(&tampered_sig, Some("exam_sinh_12"), now + 100, secret).is_err());
+
+        // 5. Tampered payload with original signature fails
+        let (_orig_payload, orig_sig) = token.split_once('.').unwrap();
+        let forged_claims = GuestSessionClaims {
+            exam_id: "exam_other".to_string(),
+            ..claims.clone()
+        };
+        let forged_payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&forged_claims).unwrap());
+        let forged_token = format!("{forged_payload}.{orig_sig}");
+        assert!(verify_guest_session(&forged_token, Some("exam_other"), now + 100, secret).is_err());
+
+        // 6. Wrong secret fails
+        assert!(verify_guest_session(&token, Some("exam_sinh_12"), now + 100, "wrong-secret").is_err());
     }
 }

@@ -11,12 +11,16 @@ pub struct AppConfig {
     pub mongodb_db_name: String,
     pub mongodb_min_pool_size: u32,
     pub mongodb_max_pool_size: u32,
+    pub mongodb_max_idle_secs: u64,
     pub gemini_api_keys: Vec<String>,
     pub gemini_model: String,
     pub gemini_fast_model: String,
     pub gemini_deep_model: String,
     pub jwt_secret: String,
     pub jwt_ephemeral: bool,
+    pub guest_session_secret: String,
+    pub mlc_daily_cap: i64,
+    pub mlc_min_submit_duration_sec: u64,
     pub admin_init_username: Option<String>,
     pub admin_init_password: Option<String>,
     pub admin_init_email: Option<String>,
@@ -83,6 +87,12 @@ impl AppConfig {
             .unwrap_or(20)
             .clamp(mongodb_min_pool_size, 200);
 
+        let mongodb_max_idle_secs = env::var("MONGODB_MAX_IDLE_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(60)
+            .clamp(10, 600);
+
         let gemini_api_keys = env::var("GEMINI_API_KEYS")
             .unwrap_or_default()
             .split(';')
@@ -104,6 +114,28 @@ impl AppConfig {
                 (URL_SAFE_NO_PAD.encode(bytes), true)
             }
         };
+
+        let guest_session_secret = opt_env("GUEST_SESSION_SECRET")
+            .filter(|v| v.len() >= 16)
+            .unwrap_or_else(|| {
+                use sha2::{Digest, Sha256};
+                let mut h = Sha256::new();
+                h.update(b"metalearn-guest-session-secret-v1:");
+                h.update(jwt_secret.as_bytes());
+                hex::encode(h.finalize())
+            });
+
+        let mlc_daily_cap = env::var("MLC_DAILY_CAP")
+            .ok()
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .unwrap_or(500)
+            .clamp(50, 100_000);
+
+        let mlc_min_submit_duration_sec = env::var("MLC_MIN_SUBMIT_DURATION_SEC")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(10)
+            .clamp(1, 300);
 
         // Zero hardcoded default admin credentials — bootstrap ONLY when explicitly provided via env!
         let admin_init_username = opt_env("ADMIN_INIT_USERNAME");
@@ -147,12 +179,16 @@ impl AppConfig {
             mongodb_db_name,
             mongodb_min_pool_size,
             mongodb_max_pool_size,
+            mongodb_max_idle_secs,
             gemini_api_keys,
             gemini_model,
             gemini_fast_model,
             gemini_deep_model,
             jwt_secret,
             jwt_ephemeral,
+            guest_session_secret,
+            mlc_daily_cap,
+            mlc_min_submit_duration_sec,
             admin_init_username,
             admin_init_password,
             admin_init_email,

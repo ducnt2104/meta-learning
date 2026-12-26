@@ -6,6 +6,9 @@ use crate::models::{
     SubExamConfig, SubExamMode,
 };
 use argon2::password_hash::rand_core::{OsRng, RngCore};
+use rand::rngs::StdRng;
+use rand::seq::SliceRandom;
+use rand::SeedableRng;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use uuid::Uuid;
@@ -482,6 +485,291 @@ fn compute_section_order(
     }
 }
 
+/// Creates a reproducible `StdRng` from a session `attempt_seed` via 256-bit BLAKE3 hash.
+pub fn std_rng_from_attempt_seed(attempt_seed: &str) -> StdRng {
+    let hash = blake3::hash(attempt_seed.as_bytes());
+    StdRng::from_seed(*hash.as_bytes())
+}
+
+/// Draws sub-exam questions reproducibly using standard Fisher-Yates (`rand::seq::SliceRandom`)
+/// seeded by `attempt_seed`, guaranteeing zero duplicates and exact section counts.
+pub fn draw_sub_exam_questions_seeded(
+    pool: &[Question],
+    cfg: &SubExamConfig,
+    attempt_seed: &str,
+) -> AppResult<(Vec<Question>, Option<Vec<String>>)> {
+    if !cfg.enabled {
+        return Ok((pool.to_vec(), None));
+    }
+
+    if cfg.fixed_questions && !cfg.fixed_question_ids.is_empty() {
+        return draw_sub_exam_questions(pool, cfg);
+    }
+
+    validate_sub_exam_config(pool, cfg)?;
+    let mut rng = std_rng_from_attempt_seed(&format!("subdraw:{attempt_seed}"));
+    let mut drawn: Vec<Question> = Vec::new();
+
+    match cfg.mode {
+        SubExamMode::Total => {
+            let mut indices: Vec<usize> = (0..pool.len()).collect();
+            indices.shuffle(&mut rng);
+            for i in indices.into_iter().take(cfg.question_count) {
+                drawn.push(pool[i].clone());
+            }
+        }
+        SubExamMode::ByGroup => {
+            let mut used: HashSet<String> = HashSet::new();
+            for rule in &cfg.group_counts {
+                if rule.count == 0 {
+                    continue;
+                }
+                let Some(sec) = parse_group_id(&rule.group_id) else {
+                    continue;
+                };
+                let mut candidates: Vec<&Question> = pool
+                    .iter()
+                    .filter(|q| q.effective_section() == sec && !used.contains(&q.id))
+                    .collect();
+                if candidates.len() < rule.count {
+                    return Err(AppError::validation(
+                        "SUB_EXAM_GROUP_OVERFLOW",
+                        format!(
+                            "{} chỉ có {} câu khả dụng, không thể rút {} câu.",
+                            sec.label_vi(),
+                            candidates.len(),
+                            rule.count
+                        ),
+                    ));
+                }
+                candidates.shuffle(&mut rng);
+                for q in candidates.into_iter().take(rule.count) {
+                    used.insert(q.id.clone());
+                    drawn.push(q.clone());
+                }
+            }
+        }
+    }
+
+    if let Some(ref sc) = cfg.section_scoring {
+        crate::scoring::apply_section_scoring(&mut drawn, sc)?;
+    } else {
+        let target_centi = (cfg.total_score * 100.0).round() as i64;
+        redistribute_points_exact(&mut drawn, target_centi);
+    }
+
+    let new_fixed = if cfg.fixed_questions {
+        Some(drawn.iter().map(|q| q.id.clone()).collect())
+    } else {
+        None
+    };
+    Ok((drawn, new_fixed))
+}
+
+/// Builds an immutable `AttemptSnapshot` using standard Fisher-Yates (`rand::seq::SliceRandom`)
+/// seeded deterministically by `attempt_seed`:
+/// - Shuffles section order (if configured) & question blocks preserving `passage_id` contiguity
+/// - Shuffles MCQ options while keeping pinned/composite options fixed
+/// - Shuffles 4 True/False statements a/b/c/d (`sub_item_order`) preserving exact answer mapping
+pub fn build_attempt_snapshot_seeded(
+    attempt_id: &str,
+    exam: &Exam,
+    questions_pool: &[Question],
+    sub_exam_code: Option<String>,
+    available_to_ms: Option<i64>,
+    now_ms: i64,
+    attempt_seed: &str,
+) -> AttemptSnapshot {
+    let sub_cfg = exam.effective_sub_exam_config();
+    let mut rng = std_rng_from_attempt_seed(attempt_seed);
+
+    let mut grouped: HashMap<ExamSection, Vec<&Question>> = HashMap::new();
+    for q in questions_pool {
+        grouped.entry(q.effective_section()).or_default().push(q);
+    }
+
+    let canonical = [
+        ExamSection::PartI,
+        ExamSection::PartIi,
+        ExamSection::PartIii,
+        ExamSection::PartIv,
+    ];
+    let mut chosen_order: Vec<ExamSection> = canonical
+        .into_iter()
+        .filter(|s| grouped.contains_key(s))
+        .collect();
+    match sub_cfg.shuffle_groups {
+        ShuffleGroupsMode::None => {}
+        ShuffleGroupsMode::All => chosen_order.shuffle(&mut rng),
+        ShuffleGroupsMode::BySet => {
+            let mut objective: Vec<ExamSection> = chosen_order
+                .iter()
+                .copied()
+                .filter(|&s| s != ExamSection::PartIv)
+                .collect();
+            let has_essay = chosen_order.contains(&ExamSection::PartIv);
+            objective.shuffle(&mut rng);
+            if has_essay {
+                objective.push(ExamSection::PartIv);
+            }
+            chosen_order = objective;
+        }
+    }
+
+    let mut ordered_questions: Vec<&Question> = Vec::with_capacity(questions_pool.len());
+    for &section in &chosen_order {
+        let Some(qs) = grouped.remove(&section) else {
+            continue;
+        };
+        if exam.shuffle_questions && qs.len() > 1 {
+            let mut blocks: Vec<Vec<&Question>> = Vec::new();
+            let mut passage_block_pos: HashMap<&str, usize> = HashMap::new();
+            for q in qs {
+                let pid = q
+                    .passage_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(p) = pid {
+                    if let Some(&b_pos) = passage_block_pos.get(p) {
+                        blocks[b_pos].push(q);
+                    } else {
+                        let b_pos = blocks.len();
+                        passage_block_pos.insert(p, b_pos);
+                        blocks.push(vec![q]);
+                    }
+                } else {
+                    blocks.push(vec![q]);
+                }
+            }
+            blocks.shuffle(&mut rng);
+            for blk in blocks {
+                ordered_questions.extend(blk);
+            }
+        } else {
+            ordered_questions.extend(qs);
+        }
+    }
+
+    let mut snapshots = Vec::with_capacity(ordered_questions.len());
+    let mut total_score_centi: i64 = 0;
+    for q in ordered_questions {
+        let opt_order = if q.question_type == QuestionType::McqSingle {
+            let n = q.options.len();
+            let mut order: Vec<usize> = (0..n).collect();
+            if exam.shuffle_options && n > 1 {
+                let mut movable_slots = Vec::with_capacity(n);
+                let mut movable_vals = Vec::with_capacity(n);
+                for (i, opt_txt) in q.options.iter().enumerate() {
+                    let pinned = q.pinned_option_indices.contains(&i) || is_auto_pinned_option(opt_txt);
+                    if !pinned {
+                        movable_slots.push(i);
+                        movable_vals.push(i);
+                    }
+                }
+                movable_vals.shuffle(&mut rng);
+                for (slot, val) in movable_slots.into_iter().zip(movable_vals.into_iter()) {
+                    order[slot] = val;
+                }
+            }
+            order
+        } else {
+            Vec::new()
+        };
+
+        let mut sub_order: Vec<usize> = (0..q.true_false_items.len()).collect();
+        if q.question_type == QuestionType::TrueFalseGroup
+            && exam.shuffle_true_false_items
+            && sub_order.len() > 1
+        {
+            sub_order.shuffle(&mut rng);
+        }
+
+        let rule = q
+            .scoring_rule
+            .clone()
+            .unwrap_or_else(|| exam.scoring_rule.clone());
+        let pts = q.effective_points_centi();
+        total_score_centi += pts;
+        snapshots.push(QuestionSnapshot {
+            id: q.id.clone(),
+            section: q.effective_section(),
+            question_type: q.question_type,
+            content: q.content.clone(),
+            options: q.options.clone(),
+            option_order: opt_order,
+            correct_index: q.correct_index,
+            pinned_option_indices: q.pinned_option_indices.clone(),
+            true_false_items: q.true_false_items.clone(),
+            sub_item_order: sub_order,
+            accepted_answers: q.accepted_answers.clone(),
+            numeric_tolerance: q.numeric_tolerance,
+            unit: q.unit.clone(),
+            sample_answer: q.sample_answer.clone(),
+            rubric_criteria: q.rubric_criteria.clone(),
+            rounding_step_centi: q.rounding_step_centi,
+            allow_essay_images: q.allow_essay_images,
+            points_centi: pts,
+            scoring_rule: rule,
+            explanation: q.explanation.clone(),
+            hint: q.hint.clone(),
+            topic_tag: q.topic_tag.clone(),
+            chapter: q.chapter.clone(),
+            cognitive_level: q.cognitive_level,
+            difficulty: q.difficulty.clone(),
+            image_url: q.image_url.clone(),
+            media_urls: q.media_urls.clone(),
+            passage_id: q.passage_id.clone(),
+            mermaid_diagram: q.mermaid_diagram.clone(),
+            interactive_graph: q.interactive_graph.clone(),
+            media_blocks: q.media_blocks.clone(),
+            explanation_media_blocks: q.explanation_media_blocks.clone(),
+        });
+    }
+
+    let mut remapped_passages: Vec<ReadingPassage> = exam
+        .passages
+        .iter()
+        .map(|p| ReadingPassage {
+            id: p.id.clone(),
+            title: p.title.clone(),
+            content: p.content.clone(),
+            media_urls: p.media_urls.clone(),
+            question_indices: Vec::new(),
+        })
+        .collect();
+    for (idx, q) in snapshots.iter().enumerate() {
+        if let Some(ref pid) = q.passage_id {
+            if let Some(p) = remapped_passages.iter_mut().find(|rp| &rp.id == pid) {
+                p.question_indices.push(idx);
+            }
+        }
+    }
+
+    AttemptSnapshot {
+        attempt_id: attempt_id.to_string(),
+        exam_id: exam.id.clone(),
+        schema_version: exam.schema_version,
+        attempt_seed: attempt_seed.to_string(),
+        sub_exam_code,
+        exam_mode: exam.exam_mode,
+        review_policy: exam.review_policy,
+        available_to_ms,
+        scoring_rule: exam.scoring_rule.clone(),
+        section_scoring: exam
+            .section_scoring
+            .clone()
+            .or_else(|| sub_cfg.section_scoring.clone()),
+        section_order: chosen_order,
+        hide_group_titles: sub_cfg.hide_group_titles,
+        restart_numbering_per_part: sub_cfg.restart_numbering_per_part,
+        total_score_centi: Some(total_score_centi),
+        passages: remapped_passages,
+        questions: snapshots,
+        created_at_ms: now_ms,
+    }
+}
+
 /// Builds an immutable `AttemptSnapshot` with OS-random shuffling (legacy/anonymous path).
 #[allow(dead_code)]
 pub fn build_attempt_snapshot(
@@ -651,6 +939,9 @@ pub fn build_attempt_snapshot_for_user(
         attempt_id: attempt_id.to_string(),
         exam_id: exam.id.clone(),
         schema_version: exam.schema_version,
+        attempt_seed: user_id
+            .map(|u| format!("{}:{u}", exam.id))
+            .unwrap_or_else(|| attempt_id.to_string()),
         sub_exam_code,
         exam_mode: exam.exam_mode,
         review_policy: exam.review_policy,
@@ -1180,6 +1471,7 @@ mod tests {
             parent_exam_id: None,
             sub_exam_code: None,
             dynamic_matrix_enabled: false,
+            bounty_pool: None,
             created_at: now_iso(),
             updated_at: now_iso(),
         };
@@ -1375,6 +1667,7 @@ mod tests {
             parent_exam_id: None,
             sub_exam_code: None,
             dynamic_matrix_enabled: false,
+            bounty_pool: None,
             created_at: now_iso(),
             updated_at: now_iso(),
         };
@@ -1501,6 +1794,7 @@ mod tests {
             parent_exam_id: None,
             sub_exam_code: None,
             dynamic_matrix_enabled: false,
+            bounty_pool: None,
             created_at: now_iso(),
             updated_at: now_iso(),
         }
@@ -1598,6 +1892,94 @@ mod tests {
         assert_eq!(
             out.master_answer_key_matrix[0].answers_by_code,
             out2.master_answer_key_matrix[0].answers_by_code
+        );
+    }
+
+    #[test]
+    fn fisher_yates_seeded_shuffle_preserves_all_questions_and_maps_4_tf_statements_accurately() {
+        let mut exam = make_passage_test_exam();
+        exam.shuffle_true_false_items = true;
+        // Add a second 4-statement Đ-S question to verify multi-question shuffle + zero duplicates
+        let mut tf2 = Question::mcq_simple(
+            "q8".into(),
+            "Câu Đúng/Sai 2".into(),
+            vec![],
+            0,
+            String::new(),
+            "Tích phân".into(),
+            "medium".into(),
+            None,
+        );
+        tf2.section = ExamSection::PartIi;
+        tf2.question_type = QuestionType::TrueFalseGroup;
+        tf2.true_false_items = vec![
+            TrueFalseSubItem { id: "a".into(), content: "Ý 1 Đúng".into(), is_true: true },
+            TrueFalseSubItem { id: "b".into(), content: "Ý 2 Đúng".into(), is_true: true },
+            TrueFalseSubItem { id: "c".into(), content: "Ý 3 Sai".into(), is_true: false },
+            TrueFalseSubItem { id: "d".into(), content: "Ý 4 Sai".into(), is_true: false },
+        ];
+        exam.questions.push(tf2);
+
+        // 1. Seed reproducibility & zero missing/duplicate question IDs across 25 seeds
+        let mut expected_ids: Vec<String> = exam.questions.iter().map(|q| q.id.clone()).collect();
+        expected_ids.sort();
+        let mut observed_tf_orders: std::collections::HashSet<Vec<usize>> = std::collections::HashSet::new();
+
+        for i in 0..25 {
+            let seed = format!("exam-1:student-{i}:attempt-{i}");
+            let s1 = build_attempt_snapshot_seeded("att-1", &exam, &exam.questions, None, None, 1000, &seed);
+            let s2 = build_attempt_snapshot_seeded("att-2", &exam, &exam.questions, None, None, 2000, &seed);
+            assert_eq!(s1.attempt_seed, seed);
+            let ids1: Vec<String> = s1.questions.iter().map(|q| q.id.clone()).collect();
+            let ids2: Vec<String> = s2.questions.iter().map(|q| q.id.clone()).collect();
+            assert_eq!(ids1, ids2, "identical seed must reproduce exact question order");
+
+            let mut sorted_ids = ids1.clone();
+            sorted_ids.sort();
+            assert_eq!(sorted_ids, expected_ids, "no lost or duplicate questions allowed");
+
+            // Check 4-statement True/False sub_item_order is a valid bijection of 0..4 and grades 100% accurately!
+            let q7 = s1.questions.iter().find(|q| q.id == "q7").unwrap();
+            let mut sub_sorted = q7.sub_item_order.clone();
+            sub_sorted.sort();
+            assert_eq!(sub_sorted, vec![0, 1, 2, 3]);
+            observed_tf_orders.insert(q7.sub_item_order.clone());
+
+            // Simulate student answering according to the SHUFFLED display order using item.id!
+            let mut tf_ans = HashMap::new();
+            for &orig_idx in &q7.sub_item_order {
+                let item = &q7.true_false_items[orig_idx];
+                tf_ans.insert(item.id.clone(), item.is_true);
+            }
+            let graded = crate::scoring::grade_snapshot(
+                &s1,
+                &[crate::models::AnswerEntry {
+                    question_id: "q7".into(),
+                    selected_index: None,
+                    tf_answers: Some(tf_ans),
+                    short_answer: None,
+                    essay_text: None,
+                    essay_media_ids: vec![],
+                }],
+                &HashMap::new(),
+                false,
+            );
+            let d7 = graded.details.iter().find(|d| d.question_id == "q7").unwrap();
+            assert!(d7.is_correct, "4-statement shuffled TF must grade 100% correct");
+            assert_eq!(d7.tf_correct_count, Some(4));
+            assert_eq!(d7.awarded_points_centi, q7.points_centi);
+            // Review true_false_items must match the shuffled display order!
+            let review_ids: Vec<&str> = d7.true_false_items.iter().map(|it| it.id.as_str()).collect();
+            let display_ids: Vec<&str> = q7
+                .sub_item_order
+                .iter()
+                .map(|&idx| q7.true_false_items[idx].id.as_str())
+                .collect();
+            assert_eq!(review_ids, display_ids);
+        }
+        assert!(
+            observed_tf_orders.len() > 1,
+            "Fisher-Yates over 25 distinct seeds must produce distinct 4-statement permutations"
         );
     }
 }

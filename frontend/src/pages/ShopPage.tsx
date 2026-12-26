@@ -65,6 +65,7 @@ import { Layout } from '@/components/Layout';
 import { PaginationBar } from '@/components/PaginationBar';
 import { GlobalAudioPlayer } from '@/components/audio/GlobalAudioPlayer';
 import { ShopExtrasPanel } from '@/components/shop/ShopExtrasPanel';
+import { ExamRoomShopAndLedgerPanel } from '@/components/shop/ExamRoomShopAndLedgerPanel';
 import { StudyPetWidget } from '@/components/shop/StudyPetWidget';
 import { V3ShopItemCard } from '@/components/shop/V3ShopItemCard';
 import { Phase2ExpansionCard } from '@/components/shop/Phase2ExpansionCard';
@@ -1165,6 +1166,9 @@ export function ShopPage() {
             )}
           </div>
         </section>
+
+        {/* DB-Backed Exam Room Skins, Effects & Unified Cursor MLC Ledger */}
+        <ExamRoomShopAndLedgerPanel />
 
         {/* Weekly Rotating Limited Shop (Anti-Inflation Seasonal Sink) */}
         {rotation && rotation.items.length > 0 && !isSpecialMode && (

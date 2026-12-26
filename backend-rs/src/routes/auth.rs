@@ -66,6 +66,7 @@ pub struct UpdateProfileRequest {
     pub education_level: Option<String>,
     pub grade_level: Option<String>,
     pub school_name: Option<String>,
+    pub default_graphics_tier: Option<u8>,
 }
 
 #[derive(Deserialize)]
@@ -427,6 +428,7 @@ pub async fn register(
         school_name,
         muted_until_ms: None,
         dashboard_layout: Vec::new(),
+        default_graphics_tier: None,
         token_version: 0,
         created_at: now.clone(),
         updated_at: now,
@@ -547,6 +549,16 @@ pub async fn update_profile(
         } else {
             set_doc.insert("school_name", trimmed);
         }
+    }
+
+    if let Some(tier) = req.default_graphics_tier {
+        if !(1..=5).contains(&tier) {
+            return Err(AppError::validation(
+                "INVALID_GRAPHICS_TIER",
+                "Mức đồ họa phải từ 1 đến 5.",
+            ));
+        }
+        set_doc.insert("default_graphics_tier", tier as i32);
     }
 
     let db = state.db.get().await?;

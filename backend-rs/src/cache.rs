@@ -1,10 +1,11 @@
 use crate::analytics::LeaderboardEntry;
-use crate::models::{Exam, SharedLabItem, SharedLabManifestItem, User};
+use crate::models::{Exam, SharedLabItem, SharedLabManifestItem, Submission, User};
 use crate::models_v3::MailDoc;
 use crate::routes::exams::PublicExamMeta;
 use moka::future::Cache;
 use serde::Serialize;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize)]
@@ -24,6 +25,7 @@ pub struct AppCache {
     pub global_search: Cache<String, serde_json::Value>,
     pub exams_by_code: Cache<String, Exam>,
     pub leaderboards: Cache<String, Vec<LeaderboardEntry>>,
+    pub exam_submissions_lb: Cache<String, Arc<Vec<Submission>>>,
     pub public_banks: Cache<String, serde_json::Value>,
     pub public_matrices: Cache<String, serde_json::Value>,
     pub shared_library_manifest: Cache<String, Vec<SharedLabManifestItem>>,
@@ -75,6 +77,10 @@ impl AppCache {
                 .time_to_live(Duration::from_secs(120))
                 .build(),
             leaderboards: Cache::builder()
+                .max_capacity(200)
+                .time_to_live(Duration::from_secs(15))
+                .build(),
+            exam_submissions_lb: Cache::builder()
                 .max_capacity(200)
                 .time_to_live(Duration::from_secs(15))
                 .build(),
@@ -186,6 +192,7 @@ impl AppCache {
         self.exams_by_code.invalidate(&upper).await;
         self.exams_by_code.invalidate(&lower).await;
         self.leaderboards.invalidate(exam_id).await;
+        self.exam_submissions_lb.invalidate(exam_id).await;
         self.invalidate_public_exams().await;
     }
 
@@ -208,6 +215,7 @@ impl AppCache {
 
     pub async fn invalidate_leaderboard(&self, exam_id: &str) {
         self.leaderboards.invalidate(exam_id).await;
+        self.exam_submissions_lb.invalidate(exam_id).await;
     }
 
     #[allow(dead_code)]
@@ -244,6 +252,7 @@ impl AppCache {
         self.global_search.invalidate_all();
         self.exams_by_code.invalidate_all();
         self.leaderboards.invalidate_all();
+        self.exam_submissions_lb.invalidate_all();
         self.public_banks.invalidate_all();
         self.public_matrices.invalidate_all();
         self.shared_library_manifest.invalidate_all();

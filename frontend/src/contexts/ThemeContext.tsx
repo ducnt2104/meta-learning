@@ -476,6 +476,8 @@ export interface ThemeContextValue {
   /** Backwards-compatible helpers */
   theme: ThemeId;
   isDark: boolean;
+  isSystemTheme: boolean;
+  setColorMode: (mode: ColorMode) => void;
   toggleTheme: () => void;
   setTheme: (theme: ThemeMode) => void;
   /** Unified performance mode & reduced-motion effect budgets */
@@ -513,6 +515,22 @@ function pxToFontScale(px: number): FontScaleLevel {
   return 'xl';
 }
 
+function getSystemPrefersDark(): boolean {
+  try {
+    return Boolean(
+      typeof window !== 'undefined' &&
+        window.matchMedia &&
+        window.matchMedia('(prefers-color-scheme: dark)').matches
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function resolveSystemThemeId(prefersDark: boolean): 'light' | 'dark' {
+  return prefersDark ? 'dark' : 'light';
+}
+
 function getSystemReduceMotion(): boolean {
   try {
     return Boolean(typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
@@ -525,8 +543,15 @@ export function normalizeSettings(raw: Partial<AppearanceSettings>): AppearanceS
   const inferredFestiveVariant: FestiveVariant =
     raw.festiveVariant === 'xmas' || raw.themePack === 'xmas' || raw.theme === 'xmas' ? 'xmas' : 'tet';
 
+  const wantsSystem =
+    raw.colorMode === 'system' &&
+    (!raw.theme || raw.theme === 'light' || raw.theme === 'dark') &&
+    !raw.customThemeId;
+
   let canonicalTheme: CanonicalThemeId;
-  if (raw.theme === 'festive') {
+  if (wantsSystem) {
+    canonicalTheme = resolveSystemThemeId(getSystemPrefersDark());
+  } else if (raw.theme === 'festive') {
     canonicalTheme = inferredFestiveVariant;
   } else if (typeof raw.theme === 'string' && CANONICAL_THEME_SET.has(raw.theme)) {
     canonicalTheme = raw.theme as CanonicalThemeId;
@@ -565,7 +590,7 @@ export function normalizeSettings(raw: Partial<AppearanceSettings>): AppearanceS
   const themePack: ThemePack =
     canonicalTheme === 'tet' ? 'tet' : canonicalTheme === 'xmas' ? 'xmas' : 'default';
   const darkActive = isThemeDark(canonicalTheme, highContrastDark, festiveVariant);
-  const colorMode: ColorMode = darkActive ? 'dark' : 'light';
+  const colorMode: ColorMode = wantsSystem ? 'system' : darkActive ? 'dark' : 'light';
   const lineHeight: LineHeightOption =
     raw.lineHeight === 'compact' || raw.lineHeight === 'relaxed' ? raw.lineHeight : 'normal';
 
@@ -596,7 +621,8 @@ export function normalizeSettings(raw: Partial<AppearanceSettings>): AppearanceS
 
 function defaultSettings(): AppearanceSettings {
   return normalizeSettings({
-    theme: 'light',
+    colorMode: 'system',
+    theme: resolveSystemThemeId(getSystemPrefersDark()),
     festiveVariant: 'tet',
     highContrastDark: false,
     borderRadius: 'rounded',
@@ -616,6 +642,9 @@ function loadInitialSettings(): AppearanceSettings {
       return normalizeSettings(JSON.parse(raw) as Partial<AppearanceSettings>);
     }
     const legacy = localStorage.getItem(LEGACY_THEME_KEY);
+    if (legacy === 'system') {
+      return defaultSettings();
+    }
     if (legacy && (CANONICAL_THEME_SET.has(legacy) || legacy === 'festive')) {
       return normalizeSettings({ theme: legacy as ThemeId });
     }
@@ -666,6 +695,7 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     bootState.perfInit.mode
   );
   const [osReducedMotion, setOsReducedMotion] = useState<boolean>(getSystemReduceMotion);
+  const [osPrefersDark, setOsPrefersDark] = useState<boolean>(getSystemPrefersDark);
   const [previewTheme, setPreviewTheme] = useState<CanonicalThemeId | null>(null);
   const [previewCustomTheme, setPreviewCustomTheme] = useState<{
     id: string;
@@ -682,6 +712,28 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
   performanceModeRef.current = performanceMode;
 
   useEffect(() => subscribePhase2Expansion(() => setExpansionRev((r) => r + 1)), []);
+
+  // React to live OS prefers-color-scheme changes while in `system` mode
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mql = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = (e: MediaQueryListEvent) => {
+      setOsPrefersDark(e.matches);
+      setSettings((prev) => {
+        if (prev.colorMode !== 'system' || prev.customThemeId) return prev;
+        return normalizeSettings({
+          ...prev,
+          colorMode: 'system',
+          theme: resolveSystemThemeId(e.matches),
+        });
+      });
+    };
+    if (typeof mql.addEventListener === 'function') {
+      mql.addEventListener('change', onChange);
+      return () => mql.removeEventListener('change', onChange);
+    }
+    return undefined;
+  }, []);
 
   // React to live OS prefers-reduced-motion changes when user has not overridden perf mode
   useEffect(() => {
@@ -742,7 +794,10 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     return null;
   }, [previewCustomTheme, previewTheme, persistedCustomThemeId]);
 
-  const persistedTheme = resolveCanonicalThemeId(settings.theme, settings.festiveVariant);
+  const isSystemTheme = settings.colorMode === 'system' && !persistedCustomThemeId;
+  const persistedTheme: CanonicalThemeId = isSystemTheme
+    ? resolveSystemThemeId(osPrefersDark)
+    : resolveCanonicalThemeId(settings.theme, settings.festiveVariant);
   const activeTheme: CanonicalThemeId = previewCustomTheme
     ? previewCustomTheme.isDark
       ? 'dark'
@@ -892,11 +947,15 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     try {
       localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
-      localStorage.setItem(LEGACY_THEME_KEY, persistedTheme);
+      if (isSystemTheme) {
+        localStorage.setItem(LEGACY_THEME_KEY, 'system');
+      } else {
+        localStorage.setItem(LEGACY_THEME_KEY, persistedTheme);
+      }
     } catch {
       // ignore quota errors
     }
-  }, [settings, persistedTheme]);
+  }, [settings, persistedTheme, isSystemTheme]);
 
   const updateSettings = useCallback(
     (partial: Partial<AppearanceSettings>) => {
@@ -937,10 +996,18 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
           next.theme = 'light';
         }
 
-        if (partial.colorMode === 'dark' && !partial.theme) {
+        if (partial.colorMode === 'system' && !partial.theme) {
+          next.theme = resolveSystemThemeId(getSystemPrefersDark());
+          next.colorMode = 'system';
+          next.customThemeId = null;
+        } else if (partial.colorMode === 'dark' && !partial.theme) {
           next.theme = 'dark';
+          next.colorMode = 'dark';
         } else if (partial.colorMode === 'light' && !partial.theme) {
           next.theme = 'light';
+          next.colorMode = 'light';
+        } else if (partial.theme && partial.colorMode !== 'system') {
+          next.colorMode = undefined;
         }
 
         if (next.theme) {
@@ -1002,12 +1069,33 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
         return normalizeSettings({
           ...prev,
           theme: requested,
+          colorMode: undefined,
           customThemeId: null,
         });
       });
     },
     [canPersistTheme]
   );
+
+  const setColorMode = useCallback((mode: ColorMode) => {
+    stopThemePreview();
+    setSettings((prev) => {
+      if (mode === 'system') {
+        return normalizeSettings({
+          ...prev,
+          colorMode: 'system',
+          theme: resolveSystemThemeId(getSystemPrefersDark()),
+          customThemeId: null,
+        });
+      }
+      return normalizeSettings({
+        ...prev,
+        colorMode: mode,
+        theme: mode === 'dark' ? 'dark' : 'light',
+        customThemeId: null,
+      });
+    });
+  }, [stopThemePreview]);
 
   const setBorderRadius = useCallback((radius: BorderRadiusMode) => {
     setSettings((prev) => normalizeSettings({ ...prev, borderRadius: radius }));
@@ -1027,6 +1115,7 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
         return normalizeSettings({
           ...prev,
           theme: requested,
+          colorMode: undefined,
           festiveVariant: nextVariant,
         });
       });
@@ -1038,7 +1127,11 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     stopThemePreview();
     setSettings((prev) => {
       const currentlyDark = isThemeDark(prev.theme, prev.highContrastDark, prev.festiveVariant);
-      return normalizeSettings({ ...prev, theme: currentlyDark ? 'light' : 'dark' });
+      return normalizeSettings({
+        ...prev,
+        colorMode: currentlyDark ? 'light' : 'dark',
+        theme: currentlyDark ? 'light' : 'dark',
+      });
     });
   }, [stopThemePreview]);
 
@@ -1064,6 +1157,8 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
       reconcileThemeOwnership,
       theme: activeTheme,
       isDark,
+      isSystemTheme,
+      setColorMode,
       toggleTheme,
       setTheme,
       performanceMode,
@@ -1094,6 +1189,8 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
       registerOwnershipChecker,
       reconcileThemeOwnership,
       isDark,
+      isSystemTheme,
+      setColorMode,
       toggleTheme,
       setTheme,
       performanceMode,

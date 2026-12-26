@@ -12,8 +12,10 @@ pub struct CachePolicy;
 impl CachePolicy {
     /// Static/semi-static catalog data (e.g. Shop Catalog, Unified Labs, Economy Config).
     pub const PUBLIC_CATALOG: &'static str = "public, max-age=60, stale-while-revalidate=300";
+    /// Fast public exam & leaderboard endpoints (low TTL + stale-while-revalidate).
+    pub const PUBLIC_FAST: &'static str = "public, max-age=10, stale-while-revalidate=60";
     /// Frequently updated public discovery feeds (Exams, Banks, Matrices, Library, Public Profile).
-    pub const PUBLIC_DISCOVERY: &'static str = "public, max-age=60, stale-while-revalidate=300";
+    pub const PUBLIC_DISCOVERY: &'static str = "public, max-age=10, stale-while-revalidate=60";
     /// Public profile cards & 180-day heatmaps.
     pub const PUBLIC_PROFILE: &'static str = "public, max-age=60, stale-while-revalidate=300";
     /// Authenticated per-user payloads (Wallet, Profile, Personalized Library) that benefit from ETag 304.

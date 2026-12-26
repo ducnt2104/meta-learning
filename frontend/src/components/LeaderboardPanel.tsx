@@ -1,7 +1,10 @@
-import { useCallback, useEffect, useState } from 'react';
-import { Medal, RotateCcw, Search, ShieldAlert, Trophy } from 'lucide-react';
-import { api } from '@/lib/api';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
+import { Coins, Crown, Loader2, Medal, RotateCcw, Search, ShieldAlert, Trophy } from 'lucide-react';
+import { useGraphics } from '@/contexts/GraphicsContext';
+import { api, buildExamGuestHeaders, loadGuestExamToken } from '@/lib/api';
 import { formatDurationSeconds, formatScore } from '@/lib/format';
+import type { ExamBountyPool } from '@/types';
 import type {
   ExamLeaderboardEntry,
   ExamLeaderboardResponse,
@@ -20,6 +23,7 @@ interface LeaderboardPanelProps {
   shareCode: string;
   initialMode?: LeaderboardMode;
   allowModeSwitch?: boolean;
+  bountyPool?: ExamBountyPool | null;
 }
 
 function getMetricScore(row: ExamLeaderboardEntry, criterion: LeaderboardCriterion): number {
@@ -38,47 +42,238 @@ export function LeaderboardPanel({
   shareCode,
   initialMode,
   allowModeSwitch = true,
+  bountyPool,
 }: LeaderboardPanelProps) {
+  const { tier } = useGraphics();
   const [data, setData] = useState<ExamLeaderboardResponse | null>(null);
+  const [entries, setEntries] = useState<ExamLeaderboardEntry[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState('');
   const [overrideMode, setOverrideMode] = useState<LeaderboardMode | ''>('');
   const [classFilter, setClassFilter] = useState('');
   const [search, setSearch] = useState('');
 
-  const load = useCallback(async () => {
-    if (!shareCode) return;
-    setLoading(true);
-    setError('');
-    try {
-      const qs = new URLSearchParams();
-      if (overrideMode) qs.set('mode', overrideMode);
-      if (classFilter) qs.set('class', classFilter);
-      if (search.trim()) qs.set('q', search.trim());
-      const res = await api.get<ExamLeaderboardResponse>(
-        `/api/public/exams/${encodeURIComponent(shareCode)}/leaderboard?${qs.toString()}`
-      );
-      setData(res);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Không tải được bảng xếp hạng.');
-      setData(null);
-    } finally {
-      setLoading(false);
-    }
-  }, [shareCode, overrideMode, classFilter, search]);
+  const scrollParentRef = useRef<HTMLDivElement | null>(null);
+
+  const fetchPage = useCallback(
+    async (cursor?: string | null) => {
+      if (!shareCode) return;
+      if (cursor) {
+        setLoadingMore(true);
+      } else {
+        setLoading(true);
+        setError('');
+      }
+      try {
+        const qs = new URLSearchParams();
+        if (overrideMode) qs.set('mode', overrideMode);
+        if (classFilter) qs.set('class', classFilter);
+        if (search.trim()) qs.set('q', search.trim());
+        qs.set('limit', '100');
+        if (cursor) qs.set('cursor', cursor);
+
+        const guestToken = loadGuestExamToken(shareCode);
+        const res = await api.get<ExamLeaderboardResponse>(
+          `/api/public/exams/${encodeURIComponent(shareCode)}/leaderboard?${qs.toString()}`,
+          { headers: buildExamGuestHeaders(guestToken) }
+        );
+        setData(res);
+        setEntries((prev) => (cursor ? [...prev, ...(res.entries || [])] : res.entries || []));
+      } catch (err) {
+        if (!cursor) {
+          setError(err instanceof Error ? err.message : 'Không tải được bảng xếp hạng.');
+          setData(null);
+          setEntries([]);
+        }
+      } finally {
+        setLoading(false);
+        setLoadingMore(false);
+      }
+    },
+    [shareCode, overrideMode, classFilter, search]
+  );
 
   useEffect(() => {
-    const t = setTimeout(load, 200);
+    const t = setTimeout(() => void fetchPage(null), 180);
     return () => clearTimeout(t);
-  }, [load]);
+  }, [fetchPage]);
 
   const effectiveOrder = normalizePriorityOrder(data?.priority_order);
   const tieLabel =
     LEADERBOARD_TIE_BREAKER_LABELS[data?.tie_breaker || 'duration_asc'] ||
     'Thời gian làm ngắn hơn';
+  const useVirtual = entries.length >= 50;
+
+  const rowVirtualizer = useVirtualizer({
+    count: useVirtual ? entries.length : 0,
+    getScrollElement: () => scrollParentRef.current,
+    estimateSize: () => 46,
+    overscan: 8,
+  });
+
+  const renderRankBadge = (rank: number) => {
+    if (rank === 1) {
+      return (
+        <span
+          className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono text-xs font-bold ${
+            tier === 1
+              ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+              : 'bg-amber-500/20 text-amber-600 ring-1 ring-amber-400/60 dark:text-amber-300'
+          }`}
+        >
+          {tier >= 2 ? <Crown className="h-3.5 w-3.5 text-amber-500" /> : null}
+          #1
+        </span>
+      );
+    }
+    if (rank === 2) {
+      return (
+        <span
+          className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono text-xs font-bold ${
+            tier === 1
+              ? 'bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-200'
+              : 'bg-slate-400/20 text-slate-600 ring-1 ring-slate-400/50 dark:text-slate-300'
+          }`}
+        >
+          {tier >= 2 ? <Medal className="h-3.5 w-3.5 text-slate-400" /> : null}
+          #2
+        </span>
+      );
+    }
+    if (rank === 3) {
+      return (
+        <span
+          className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono text-xs font-bold ${
+            tier === 1
+              ? 'bg-orange-100 text-orange-800 dark:bg-orange-950/60 dark:text-orange-300'
+              : 'bg-orange-500/20 text-orange-600 ring-1 ring-orange-400/50 dark:text-orange-300'
+          }`}
+        >
+          {tier >= 2 ? <Medal className="h-3.5 w-3.5 text-orange-500" /> : null}
+          #3
+        </span>
+      );
+    }
+    return <span className="font-mono font-bold tabular-nums text-ink">#{rank}</span>;
+  };
+
+  const getRowClassName = (row: ExamLeaderboardEntry) => {
+    const base = row.is_viewer ? 'bg-accent-50/50 font-semibold dark:bg-accent-950/30' : '';
+    if (tier === 1) return base;
+    if (row.rank === 1) return `ml-rank-top1 ${base}`;
+    if (row.rank === 2) return `ml-rank-top2 ${base}`;
+    if (row.rank === 3) return `ml-rank-top3 ${base}`;
+    return base;
+  };
+
+  const renderRowCells = (row: ExamLeaderboardEntry) => (
+    <>
+      <td className="py-2.5 pr-3">{renderRankBadge(row.rank)}</td>
+      <td className="py-2.5 pr-3 text-ink">
+        <span className="font-medium">{row.name}</span>
+        {row.is_viewer && <span className="badge-accent ml-1.5 py-0 text-[10px]">Bạn</span>}
+        {row.is_guest && (
+          <span className="ml-1.5 rounded-full border border-line bg-surface-muted px-1.5 py-0.5 text-[10px] font-medium text-ink-muted">
+            Khách
+          </span>
+        )}
+        {row.sub_exam_code && (
+          <span className="ml-1.5 font-mono text-[10px] text-ink-muted">
+            #{row.sub_exam_code}
+          </span>
+        )}
+      </td>
+      <td className="py-2.5 pr-3 text-ink-muted">{row.class_name || '—'}</td>
+      {effectiveOrder.map((crit, idx) => {
+        const isPrimary = idx === 0;
+        const metricScore = getMetricScore(row, crit);
+        const metricDur = getMetricDuration(row, crit);
+        return (
+          <td
+            key={crit}
+            className={`px-2.5 py-2.5 text-right font-mono tabular-nums ${
+              isPrimary
+                ? 'bg-accent-50/60 font-bold text-accent-700 dark:bg-accent-950/40 dark:text-accent-300'
+                : 'text-ink-secondary'
+            }`}
+            title={`Thời gian lượt ${LEADERBOARD_CRITERION_LABELS[crit]}: ${formatDurationSeconds(metricDur)}`}
+          >
+            {formatScore(metricScore)}
+            {isPrimary && (
+              <span className="text-[10px] font-normal text-ink-muted">
+                /{formatScore((row.max_score_centi || 1000) / 100)}
+              </span>
+            )}
+          </td>
+        );
+      })}
+      <td className="px-2 py-2.5 text-right font-mono tabular-nums text-ink-muted">
+        {formatDurationSeconds(row.time_spent_seconds)}
+      </td>
+      <td className="px-2 py-2.5 text-right font-mono tabular-nums text-ink-muted">
+        {row.attempt_count || 1}
+      </td>
+      <td className="px-2 py-2.5 text-right">
+        {row.status === 'PENDING_MANUAL_REVIEW' ? (
+          <span className="badge-warning text-[10px]">Chờ chấm</span>
+        ) : row.status === 'GRADING_AI' || row.status === 'PENDING_AI' ? (
+          <span className="badge-accent text-[10px]">Đang chấm</span>
+        ) : (
+          <span className="badge-success text-[10px]">Đã chấm</span>
+        )}
+      </td>
+      <td className="py-2.5 pl-2 text-right">
+        {row.tab_switch_count > 0 ? (
+          <span className="badge-warning font-mono text-[10px]">
+            <ShieldAlert className="h-3 w-3" /> {row.tab_switch_count}
+          </span>
+        ) : (
+          <span className="font-mono text-emerald-600 dark:text-emerald-400">0</span>
+        )}
+      </td>
+    </>
+  );
 
   return (
     <div className="card space-y-4 p-5">
+      {bountyPool && (bountyPool.enabled || bountyPool.total_funded > 0) && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-400/50 bg-amber-50/75 px-3.5 py-2.5 text-xs dark:border-amber-700/60 dark:bg-amber-950/35">
+          <div className="flex items-center gap-2 text-amber-900 dark:text-amber-200">
+            <Coins className="h-4 w-4 shrink-0 text-amber-500" />
+            <span>
+              <strong>Quỹ thưởng đề thi:</strong>{' '}
+              <span className="font-mono font-bold">
+                {bountyPool.remaining_balance.toLocaleString('vi-VN')} /{' '}
+                {bountyPool.total_funded.toLocaleString('vi-VN')} MLC
+              </span>
+              {bountyPool.top1_milestone_reward > 0 && bountyPool.status === 'ACTIVE' && (
+                <>
+                  {' '}
+                  · Chạm Top 1 nhận ngay{' '}
+                  <strong className="font-mono">
+                    +{bountyPool.top1_milestone_reward.toLocaleString('vi-VN')} MLC
+                  </strong>
+                </>
+              )}
+            </span>
+          </div>
+          <span
+            className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+              bountyPool.status === 'ACTIVE'
+                ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                : 'bg-surface-muted text-ink-muted'
+            }`}
+          >
+            {bountyPool.status === 'ACTIVE'
+              ? 'Đang mở thưởng'
+              : bountyPool.status === 'SETTLED'
+              ? 'Đã chốt thưởng'
+              : 'Đã hoàn quỹ'}
+          </span>
+        </div>
+      )}
+
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2">
           <Trophy className="h-5 w-5 text-amber-500" />
@@ -166,14 +361,17 @@ export function LeaderboardPanel({
         <p className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-300">
           {error}
         </p>
-      ) : !data || !Array.isArray(data.entries) || data.entries.length === 0 ? (
+      ) : entries.length === 0 ? (
         <p className="py-6 text-center text-xs text-ink-muted">
           Chưa có thí sinh phù hợp trên bảng xếp hạng.
         </p>
       ) : (
-        <div className="overflow-x-auto">
+        <div
+          ref={scrollParentRef}
+          className={`overflow-x-auto ${useVirtual ? 'max-h-[480px] overflow-y-auto' : ''}`}
+        >
           <table className="w-full text-left text-xs">
-            <thead>
+            <thead className={useVirtual ? 'sticky top-0 z-10 bg-surface' : ''}>
               <tr className="border-b border-line text-ink-muted">
                 <th className="pb-2.5 pr-3">Hạng</th>
                 <th className="pb-2.5 pr-3">Thí sinh</th>
@@ -211,89 +409,74 @@ export function LeaderboardPanel({
               </tr>
             </thead>
             <tbody className="divide-y divide-line">
-              {data.entries.map((row) => (
-                <tr
-                  key={`${row.submission_id}-${row.rank}`}
-                  className={row.is_viewer ? 'bg-accent-50/50 font-semibold dark:bg-accent-950/30' : ''}
-                >
-                  <td className="py-2.5 pr-3 font-mono font-bold tabular-nums text-ink">
-                    {row.rank <= 3 ? (
-                      <span
-                        className={`inline-flex items-center gap-1 ${
-                          row.rank === 1
-                            ? 'text-amber-500'
-                            : row.rank === 2
-                            ? 'text-ink-muted'
-                            : 'text-orange-600'
-                        }`}
-                      >
-                        <Medal className="h-4 w-4" /> #{row.rank}
-                      </span>
-                    ) : (
-                      `#${row.rank}`
+              {useVirtual ? (
+                <>
+                  {rowVirtualizer.getVirtualItems().length > 0 &&
+                    rowVirtualizer.getVirtualItems()[0].start > 0 && (
+                      <tr>
+                        <td
+                          colSpan={10}
+                          style={{ height: rowVirtualizer.getVirtualItems()[0].start }}
+                        />
+                      </tr>
                     )}
-                  </td>
-                  <td className="py-2.5 pr-3 text-ink">
-                    {row.name}
-                    {row.is_viewer && <span className="badge-accent ml-1.5 py-0 text-[10px]">Bạn</span>}
-                    {row.sub_exam_code && (
-                      <span className="ml-1.5 font-mono text-[10px] text-ink-muted">
-                        #{row.sub_exam_code}
-                      </span>
-                    )}
-                  </td>
-                  <td className="py-2.5 pr-3 text-ink-muted">{row.class_name || '—'}</td>
-                  {effectiveOrder.map((crit, idx) => {
-                    const isPrimary = idx === 0;
-                    const metricScore = getMetricScore(row, crit);
-                    const metricDur = getMetricDuration(row, crit);
+                  {rowVirtualizer.getVirtualItems().map((vRow) => {
+                    const row = entries[vRow.index];
+                    if (!row) return null;
                     return (
-                      <td
-                        key={crit}
-                        className={`px-2.5 py-2.5 text-right font-mono tabular-nums ${
-                          isPrimary
-                            ? 'bg-accent-50/60 font-bold text-accent-700 dark:bg-accent-950/40 dark:text-accent-300'
-                            : 'text-ink-secondary'
-                        }`}
-                        title={`Thời gian lượt ${LEADERBOARD_CRITERION_LABELS[crit]}: ${formatDurationSeconds(metricDur)}`}
+                      <tr
+                        key={`${row.submission_id}-${row.rank}-${vRow.index}`}
+                        className={getRowClassName(row)}
                       >
-                        {formatScore(metricScore)}
-                        {isPrimary && (
-                          <span className="text-[10px] font-normal text-ink-muted">
-                            /{formatScore((row.max_score_centi || 1000) / 100)}
-                          </span>
-                        )}
-                      </td>
+                        {renderRowCells(row)}
+                      </tr>
                     );
                   })}
-                  <td className="px-2 py-2.5 text-right font-mono tabular-nums text-ink-muted">
-                    {formatDurationSeconds(row.time_spent_seconds)}
-                  </td>
-                  <td className="px-2 py-2.5 text-right font-mono tabular-nums text-ink-muted">
-                    {row.attempt_count || 1}
-                  </td>
-                  <td className="px-2 py-2.5 text-right">
-                    {row.status === 'PENDING_MANUAL_REVIEW' ? (
-                      <span className="badge-warning text-[10px]">Chờ chấm</span>
-                    ) : row.status === 'GRADING_AI' || row.status === 'PENDING_AI' ? (
-                      <span className="badge-accent text-[10px]">Đang chấm</span>
-                    ) : (
-                      <span className="badge-success text-[10px]">Đã chấm</span>
-                    )}
-                  </td>
-                  <td className="py-2.5 pl-2 text-right">
-                    {row.tab_switch_count > 0 ? (
-                      <span className="badge-warning font-mono text-[10px]">
-                        <ShieldAlert className="h-3 w-3" /> {row.tab_switch_count}
-                      </span>
-                    ) : (
-                      <span className="font-mono text-emerald-600 dark:text-emerald-400">0</span>
-                    )}
-                  </td>
-                </tr>
-              ))}
+                  {rowVirtualizer.getVirtualItems().length > 0 && (
+                    <tr>
+                      <td
+                        colSpan={10}
+                        style={{
+                          height: Math.max(
+                            0,
+                            rowVirtualizer.getTotalSize() -
+                              rowVirtualizer.getVirtualItems()[
+                                rowVirtualizer.getVirtualItems().length - 1
+                              ].end
+                          ),
+                        }}
+                      />
+                    </tr>
+                  )}
+                </>
+              ) : (
+                entries.map((row) => (
+                  <tr
+                    key={`${row.submission_id}-${row.rank}`}
+                    className={getRowClassName(row)}
+                  >
+                    {renderRowCells(row)}
+                  </tr>
+                ))
+              )}
             </tbody>
           </table>
+
+          {data?.has_more && data.next_cursor && (
+            <div className="mt-3 flex justify-center">
+              <button
+                type="button"
+                disabled={loadingMore}
+                onClick={() => void fetchPage(data.next_cursor)}
+                className="btn-secondary text-xs"
+              >
+                {loadingMore ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : null}
+                Tải thêm thí sinh ({entries.length}/{data.total_participants})
+              </button>
+            </div>
+          )}
         </div>
       )}
     </div>

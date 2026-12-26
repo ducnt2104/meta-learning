@@ -23,6 +23,8 @@ export interface PublicExamCard {
   rating_count: number;
   bookmark_count: number;
   is_bookmarked: boolean;
+  has_password?: boolean;
+  bounty_pool?: import('./index').ExamBountyPool | null;
   created_at: string;
   visibility: CanonicalExamVisibility | string;
 }

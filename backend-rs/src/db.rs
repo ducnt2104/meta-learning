@@ -5,6 +5,7 @@ use crate::models::{now_iso, Role, User};
 use mongodb::bson::doc;
 use mongodb::options::{ClientOptions, IndexOptions};
 use mongodb::{Client, Database, IndexModel};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
@@ -19,6 +20,7 @@ struct DbInner {
 pub struct DbManager {
     config: Arc<AppConfig>,
     inner: Arc<RwLock<DbInner>>,
+    healthy: Arc<AtomicBool>,
 }
 
 impl DbManager {
@@ -29,7 +31,26 @@ impl DbManager {
                 db: None,
                 last_attempt: None,
             })),
+            healthy: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Lock-free O(1) health status for `< 5ms` `/healthz` responses (updated in background).
+    pub fn is_connected_fast(&self) -> bool {
+        self.healthy.load(Ordering::Relaxed)
+    }
+
+    /// Starts a lightweight background MongoDB ping task every 15s so `/healthz` never blocks on I/O.
+    pub fn spawn_health_monitor(&self) {
+        let manager = self.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(15));
+            loop {
+                interval.tick().await;
+                let ok = manager.is_connected().await;
+                manager.healthy.store(ok, Ordering::Relaxed);
+            }
+        });
     }
 
     pub async fn connect_initial(&self) -> bool {
@@ -38,6 +59,7 @@ impl DbManager {
                 let mut inner = self.inner.write().await;
                 inner.db = Some(db);
                 inner.last_attempt = Some(Instant::now());
+                self.healthy.store(true, Ordering::Relaxed);
                 true
             }
             Err(msg) => {
@@ -45,6 +67,7 @@ impl DbManager {
                 let mut inner = self.inner.write().await;
                 inner.db = None;
                 inner.last_attempt = Some(Instant::now());
+                self.healthy.store(false, Ordering::Relaxed);
                 false
             }
         }
@@ -85,9 +108,11 @@ impl DbManager {
         match self.try_connect().await {
             Ok(db) => {
                 guard.db = Some(db.clone());
+                self.healthy.store(true, Ordering::Relaxed);
                 Ok(db)
             }
             Err(msg) => {
+                self.healthy.store(false, Ordering::Relaxed);
                 tracing::warn!("Lazy MongoDB reconnect failed: {msg}");
                 Err(AppError::db_unavailable())
             }
@@ -104,8 +129,9 @@ impl DbManager {
             .map_err(|e| format!("Invalid MONGODB_URI: {e}"))?;
         opts.max_pool_size = Some(self.config.mongodb_max_pool_size);
         opts.min_pool_size = Some(self.config.mongodb_min_pool_size);
-        opts.connect_timeout = Some(Duration::from_secs(5));
-        opts.server_selection_timeout = Some(Duration::from_secs(5));
+        opts.max_idle_time = Some(Duration::from_secs(self.config.mongodb_max_idle_secs));
+        opts.connect_timeout = Some(Duration::from_secs(4));
+        opts.server_selection_timeout = Some(Duration::from_secs(4));
         opts.app_name = Some("metalearn-ai-backend".to_string());
 
         let client = Client::with_options(opts)
@@ -118,6 +144,9 @@ impl DbManager {
 
         // Resilient per-index creation: one index conflict NEVER aborts remaining collections
         ensure_indexes(&db).await;
+
+        // Idempotently seed real DB-backed Exam Room Shop items
+        crate::bounty::seed_exam_shop_items(&db).await;
 
         // Zero mock/demo seeding! Bootstrap Super Admin ONLY when explicitly configured via env.
         if let Err(e) = bootstrap_admin_if_configured(&db, &self.config).await {
@@ -260,6 +289,16 @@ async fn ensure_indexes(db: &Database) {
             IndexModel::builder()
                 .keys(doc! { "creator_id": 1, "deleted_at": 1, "created_at": -1, "id": -1 })
                 .build(),
+            IndexModel::builder()
+                .keys(doc! { "code": 1 })
+                .options(IndexOptions::builder().unique(true).sparse(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "status": 1, "created_at": -1 })
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "bounty_pool.status": 1, "available_to": 1 })
+                .build(),
         ],
     )
     .await;
@@ -295,6 +334,17 @@ async fn ensure_indexes(db: &Database) {
                     "duration_ms": 1,
                     "submitted_at_ms": 1
                 })
+                .build(),
+            IndexModel::builder()
+                .keys(doc! {
+                    "exam_id": 1,
+                    "total_score_centi": -1,
+                    "duration_ms": 1,
+                    "submitted_at_ms": 1
+                })
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "exam_id": 1, "guest_session_id": 1 })
                 .build(),
         ],
     )
@@ -1210,6 +1260,79 @@ async fn ensure_indexes(db: &Database) {
         ],
     )
     .await;
+
+    // mlc_ledger (Unified financial-grade transaction ledger with unique idempotency_key)
+    create_indexes_resilient(
+        db,
+        "mlc_ledger",
+        vec![
+            IndexModel::builder()
+                .keys(doc! { "id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "idempotency_key": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "user_id": 1, "created_at_ms": -1, "id": -1 })
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "exam_id": 1, "created_at_ms": -1 })
+                .build(),
+        ],
+    )
+    .await;
+
+    // bounty_claims (Unique guard preventing double-claim of Top 1 Milestone or Jackpot)
+    create_indexes_resilient(
+        db,
+        "bounty_claims",
+        vec![
+            IndexModel::builder()
+                .keys(doc! { "id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "exam_id": 1, "user_id": 1, "claim_type": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+        ],
+    )
+    .await;
+
+    // exam_reward_records (Per-user per-exam personal best unlocked MLC tracker)
+    create_indexes_resilient(
+        db,
+        "exam_reward_records",
+        vec![
+            IndexModel::builder()
+                .keys(doc! { "id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "exam_id": 1, "user_id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+        ],
+    )
+    .await;
+
+    // exam_shop_items (DB-backed Exam Room Themes & Effects catalog)
+    create_indexes_resilient(
+        db,
+        "exam_shop_items",
+        vec![
+            IndexModel::builder()
+                .keys(doc! { "id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! { "category": 1, "sort_order": 1 })
+                .build(),
+        ],
+    )
+    .await;
 }
 
 /// Bootstraps an initial Super Admin ONLY when both `ADMIN_INIT_USERNAME` and `ADMIN_INIT_PASSWORD`
@@ -1274,6 +1397,7 @@ async fn bootstrap_admin_if_configured(db: &Database, config: &AppConfig) -> App
         school_name: Some("Đội ngũ DNT".to_string()),
         muted_until_ms: None,
         dashboard_layout: Vec::new(),
+        default_graphics_tier: None,
         token_version: 0,
         created_at: now.clone(),
         updated_at: now,

@@ -79,8 +79,18 @@ export function Layout({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     const onZen = () => setZenMode((z) => !z);
+    const onExamFocus = (ev: Event) => {
+      const custom = ev as CustomEvent<{ active?: boolean }>;
+      if (typeof custom.detail?.active === 'boolean') {
+        setZenMode(custom.detail.active);
+      }
+    };
     window.addEventListener('metalearn:toggle-zen', onZen);
-    return () => window.removeEventListener('metalearn:toggle-zen', onZen);
+    window.addEventListener('metalearn:set-exam-focus', onExamFocus);
+    return () => {
+      window.removeEventListener('metalearn:toggle-zen', onZen);
+      window.removeEventListener('metalearn:set-exam-focus', onExamFocus);
+    };
   }, []);
 
   const isExamRoom = location.pathname.startsWith('/exam/');
@@ -539,6 +549,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
         )}
 
         {/* Mobile Topbar */}
+        {!(zenMode && isExamRoom) && (
         <header className="no-print sticky top-0 z-30 flex h-14 items-center justify-between gap-1.5 border-b border-line bg-surface/95 px-2.5 sm:gap-2 sm:px-4 lg:hidden">
           <Link to="/" className="flex min-w-0 items-center gap-2">
             <BrandLogo className="h-6 w-6 shrink-0" />
@@ -580,6 +591,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
             )}
           </div>
         </header>
+        )}
 
         {/* Mobile Sticky Scrollable Sub-Navigation Pill Bar — ensures every sub-page is 1-tap reachable on mobile */}
         {!isExamRoom && !zenMode && activeGroup?.subLinks && activeGroup.subLinks.length > 1 && (

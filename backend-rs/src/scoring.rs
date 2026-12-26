@@ -443,7 +443,14 @@ pub fn grade_snapshot(
                 d.tf_answers = Some(tf_map);
                 d.tf_correct_map = Some(tf_correct_map);
                 d.tf_correct_count = Some(sub_correct);
-                d.true_false_items = q.true_false_items.clone();
+                d.true_false_items = if q.sub_item_order.len() == q.true_false_items.len() {
+                    q.sub_item_order
+                        .iter()
+                        .filter_map(|&idx| q.true_false_items.get(idx).cloned())
+                        .collect()
+                } else {
+                    q.true_false_items.clone()
+                };
                 (d, awarded, full_ok)
             }
             QuestionType::ShortAnswer => {
@@ -873,6 +880,7 @@ mod tests {
         let snap = AttemptSnapshot {
             attempt_id: "att-1".into(),
             exam_id: "ex-1".into(),
+            attempt_seed: "seed-1".into(),
             schema_version: 2,
             sub_exam_code: Some("101".into()),
             exam_mode: ExamMode::Exam,

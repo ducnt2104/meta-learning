@@ -29,6 +29,76 @@ pub fn default_true_v2() -> bool {
     true
 }
 
+pub fn default_jackpot_splits_pct() -> [i64; 3] {
+    [100, 0, 0]
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum BountyPoolStatus {
+    #[default]
+    None,
+    Active,
+    Settling,
+    Settled,
+    Refunded,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BountyPayoutRecord {
+    pub user_id: String,
+    pub display_name: String,
+    pub rank: usize,
+    pub payout_type: String, // "TOP1_MILESTONE" | "FINAL_JACKPOT" | "CREATOR_REFUND"
+    pub amount_mlc: i64,
+    pub idempotency_key: String,
+    pub paid_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExamBountyPool {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub total_funded: i64,
+    #[serde(default)]
+    pub remaining_balance: i64,
+    #[serde(default)]
+    pub status: BountyPoolStatus,
+    /// Instant reward when a logged-in student reaches Rank #1 (0 = disabled).
+    #[serde(default)]
+    pub top1_milestone_reward: i64,
+    /// Default true: each user can claim Top 1 milestone at most once per exam.
+    #[serde(default = "default_true_v2")]
+    pub one_time_per_user: bool,
+    /// Final jackpot distribution percentages for Top 1 / Top 2 / Top 3 (must sum to 100 when enabled).
+    #[serde(default = "default_jackpot_splits_pct")]
+    pub jackpot_splits_pct: [i64; 3],
+    #[serde(default)]
+    pub funded_by: Option<String>,
+    #[serde(default)]
+    pub settled_at: Option<String>,
+    #[serde(default)]
+    pub settlement_summary: Vec<BountyPayoutRecord>,
+}
+
+impl Default for ExamBountyPool {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            total_funded: 0,
+            remaining_balance: 0,
+            status: BountyPoolStatus::None,
+            top1_milestone_reward: 0,
+            one_time_per_user: true,
+            jackpot_splits_pct: default_jackpot_splits_pct(),
+            funded_by: None,
+            settled_at: None,
+            settlement_summary: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum QuestionType {
@@ -651,6 +721,8 @@ pub struct AttemptSnapshot {
     pub attempt_id: String,
     pub exam_id: String,
     pub schema_version: u32,
+    #[serde(default)]
+    pub attempt_seed: String,
     #[serde(default)]
     pub sub_exam_code: Option<String>,
     #[serde(default)]

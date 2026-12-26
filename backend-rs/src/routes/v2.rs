@@ -4,9 +4,10 @@ use crate::access::{
     ReviewAccessLevel,
 };
 use crate::auth::{
-    generate_share_code_8_12, generate_short_code, normalize_custom_code, AuthUser,
-    OptionalAuthUser,
+    extract_guest_token, generate_share_code_8_12, generate_short_code, normalize_custom_code,
+    verify_guest_session, AuthUser, OptionalAuthUser,
 };
+use crate::bounty::maybe_lazy_settle_exam_bounty;
 use crate::docx_parser::{
     convert_doc_to_docx_if_available, finalize_preview_metrics, inspect_zip_kind, is_legacy_doc,
     parse_docx_smart, parse_image_with_vision, parse_json_exam_smart, parse_plain_text_smart,
@@ -17,7 +18,7 @@ use crate::error::{AppError, AppResult};
 use crate::extract::{extract_document, MAX_UPLOAD_BYTES};
 use crate::gemini::{strip_json_fences, wrap_untrusted_input};
 use crate::http_cache::{json_response_with_etag, CachePolicy};
-use crate::leaderboard::{build_azota_leaderboard_v2, AzotaLeaderboardResponse};
+use crate::leaderboard::{build_azota_leaderboard_v3, AzotaLeaderboardResponse};
 use crate::matrix::{generate_static_sub_exams, sample_questions_by_matrix};
 use crate::media::{
     decode_exam_media_data_url, load_media, save_media, validate_exam_image_bytes,
@@ -125,7 +126,7 @@ pub async fn get_exam_take(
 
 pub async fn start_exam_by_id(
     State(state): State<AppState>,
-    auth: AuthUser,
+    opt_auth: OptionalAuthUser,
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<StartExamRequest>,
@@ -149,7 +150,7 @@ pub async fn start_exam_by_id(
     if exam.deleted_at.is_some() {
         return Err(AppError::gone("EXAM_DELETED", "Đề thi này đã bị xóa."));
     }
-    start_exam_inner(&state, &db, exam, auth, headers, req).await
+    start_exam_inner(&state, &db, exam, opt_auth, headers, req).await
 }
 
 #[derive(Deserialize)]
@@ -164,7 +165,8 @@ pub struct AutosaveRequest {
 
 pub async fn autosave_attempt(
     State(state): State<AppState>,
-    auth: AuthUser,
+    opt_auth: OptionalAuthUser,
+    headers: axum::http::HeaderMap,
     Path(attempt_id): Path<String>,
     Json(req): Json<AutosaveRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
@@ -174,7 +176,12 @@ pub async fn autosave_attempt(
         .find_one(doc! { "attempt_id": attempt_id.trim() })
         .await?
         .ok_or_else(|| AppError::not_found("Không tìm thấy phiên làm bài."))?;
-    ensure_attempt_owner(&attempt, &auth.user)?;
+    ensure_attempt_access(
+        &attempt,
+        opt_auth.0.as_ref(),
+        &headers,
+        &state.config.guest_session_secret,
+    )?;
     if attempt.submitted {
         return Err(AppError::conflict("Phiên làm bài đã được nộp."));
     }
@@ -205,22 +212,39 @@ pub async fn autosave_attempt(
     Ok(Json(json!({ "ok": true, "saved_at_ms": now_ms })))
 }
 
-fn ensure_attempt_owner(attempt: &ExamAttempt, user: &crate::models::User) -> AppResult<()> {
-    if user.role == Role::Admin {
-        return Ok(());
+fn ensure_attempt_access(
+    attempt: &ExamAttempt,
+    user: Option<&crate::models::User>,
+    headers: &axum::http::HeaderMap,
+    guest_secret: &str,
+) -> AppResult<()> {
+    if let Some(u) = user {
+        if u.role == Role::Admin || attempt.student_id.as_deref() == Some(u.id.as_str()) {
+            return Ok(());
+        }
     }
-    if attempt.student_id.as_deref() == Some(user.id.as_str()) {
-        return Ok(());
+    if let Some(tok) = extract_guest_token(headers) {
+        if let Ok(claims) = verify_guest_session(
+            &tok,
+            Some(&attempt.exam_id),
+            chrono::Utc::now().timestamp(),
+            guest_secret,
+        ) {
+            if attempt.guest_session_id.as_deref() == Some(claims.sid.as_str()) {
+                return Ok(());
+            }
+        }
     }
     Err(AppError::forbidden(
         "ATTEMPT_FORBIDDEN",
-        "Bạn không có quyền truy cập phiên làm bài của người khác.",
+        "Bạn không có quyền truy cập phiên làm bài này.",
     ))
 }
 
 pub async fn resume_attempt(
     State(state): State<AppState>,
-    auth: AuthUser,
+    opt_auth: OptionalAuthUser,
+    headers: axum::http::HeaderMap,
     Path(attempt_id): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
     let db = state.db.get().await?;
@@ -229,7 +253,12 @@ pub async fn resume_attempt(
         .find_one(doc! { "attempt_id": attempt_id.trim() })
         .await?
         .ok_or_else(|| AppError::not_found("Không tìm thấy phiên làm bài."))?;
-    ensure_attempt_owner(&attempt, &auth.user)?;
+    ensure_attempt_access(
+        &attempt,
+        opt_auth.0.as_ref(),
+        &headers,
+        &state.config.guest_session_secret,
+    )?;
     if attempt.submitted {
         return Err(AppError::conflict("Phiên làm bài đã được nộp trước đó."));
     }
@@ -296,7 +325,8 @@ pub struct CheatLogRequest {
 
 pub async fn log_cheat_event(
     State(state): State<AppState>,
-    auth: AuthUser,
+    opt_auth: OptionalAuthUser,
+    headers: axum::http::HeaderMap,
     Path(attempt_id): Path<String>,
     Json(req): Json<CheatLogRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
@@ -306,7 +336,12 @@ pub async fn log_cheat_event(
         .find_one(doc! { "attempt_id": attempt_id.trim() })
         .await?
         .ok_or_else(|| AppError::not_found("Không tìm thấy phiên làm bài."))?;
-    ensure_attempt_owner(&attempt, &auth.user)?;
+    ensure_attempt_access(
+        &attempt,
+        opt_auth.0.as_ref(),
+        &headers,
+        &state.config.guest_session_secret,
+    )?;
     let exam = db
         .collection::<Exam>("exams")
         .find_one(doc! { "id": &attempt.exam_id })
@@ -384,7 +419,8 @@ pub struct CheckPracticeRequest {
 
 pub async fn check_practice_question(
     State(state): State<AppState>,
-    auth: AuthUser,
+    opt_auth: OptionalAuthUser,
+    headers: axum::http::HeaderMap,
     Path(attempt_id): Path<String>,
     Json(req): Json<CheckPracticeRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
@@ -394,7 +430,12 @@ pub async fn check_practice_question(
         .find_one(doc! { "attempt_id": attempt_id.trim() })
         .await?
         .ok_or_else(|| AppError::not_found("Không tìm thấy phiên làm bài."))?;
-    ensure_attempt_owner(&attempt, &auth.user)?;
+    ensure_attempt_access(
+        &attempt,
+        opt_auth.0.as_ref(),
+        &headers,
+        &state.config.guest_session_secret,
+    )?;
     let snap = db
         .collection::<AttemptSnapshot>("attempt_snapshots")
         .find_one(doc! { "attempt_id": attempt_id.trim() })
@@ -460,7 +501,8 @@ pub async fn check_practice_question(
 
 pub async fn get_submission_review(
     State(state): State<AppState>,
-    auth: AuthUser,
+    opt_auth: OptionalAuthUser,
+    headers: axum::http::HeaderMap,
     Path(submission_id): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
     let db = state.db.get().await?;
@@ -485,15 +527,42 @@ pub async fn get_submission_review(
         None
     };
 
-    let is_owner_or_admin = auth.user.role == Role::Admin
-        || exam_opt
-            .as_ref()
-            .map(|e| can_manage_exam(e, &auth.user))
-            .unwrap_or(false);
+    let is_owner_or_admin = opt_auth
+        .0
+        .as_ref()
+        .map(|u| {
+            u.role == Role::Admin
+                || exam_opt
+                    .as_ref()
+                    .map(|e| can_manage_exam(e, u))
+                    .unwrap_or(false)
+        })
+        .unwrap_or(false);
 
-    // Strict RBAC: Submission student owner OR Exam owner OR Admin ONLY
-    // (Historical legacy submissions without student_id remain accessible to Exam owner/Admin).
-    if !is_owner_or_admin && sub.student_id.as_deref() != Some(auth.user.id.as_str()) {
+    let is_student_owner = opt_auth
+        .0
+        .as_ref()
+        .map(|u| sub.student_id.as_deref() == Some(u.id.as_str()))
+        .unwrap_or(false);
+
+    let is_guest_owner = if !is_owner_or_admin && !is_student_owner {
+        extract_guest_token(&headers)
+            .and_then(|tok| {
+                verify_guest_session(
+                    &tok,
+                    Some(&sub.exam_id),
+                    chrono::Utc::now().timestamp(),
+                    &state.config.guest_session_secret,
+                )
+                .ok()
+            })
+            .map(|claims| sub.guest_session_id.as_deref() == Some(claims.sid.as_str()))
+            .unwrap_or(false)
+    } else {
+        false
+    };
+
+    if !is_owner_or_admin && !is_student_owner && !is_guest_owner {
         return Err(AppError::forbidden(
             "FORBIDDEN",
             "Bạn chỉ có quyền xem lại bài làm của chính mình.",
@@ -508,20 +577,22 @@ pub async fn get_submission_review(
         .map(|r| r.question_id.clone())
         .filter(|s| !s.is_empty())
         .collect();
-    if !qids.is_empty() {
-        if let Ok(cur) = db
-            .collection::<Document>("mistake_notebook")
-            .find(doc! {
-                "user_id": &auth.user.id,
-                "question_id": { "$in": &qids },
-            })
-            .projection(doc! { "question_id": 1, "_id": 0 })
-            .await
-        {
-            if let Ok(docs) = cur.try_collect::<Vec<Document>>().await {
-                for d in docs {
-                    if let Ok(qid) = d.get_str("question_id") {
-                        in_mistake_qids.insert(qid.to_string());
+    if let Some(ref viewer) = opt_auth.0 {
+        if !qids.is_empty() {
+            if let Ok(cur) = db
+                .collection::<Document>("mistake_notebook")
+                .find(doc! {
+                    "user_id": &viewer.id,
+                    "question_id": { "$in": &qids },
+                })
+                .projection(doc! { "question_id": 1, "_id": 0 })
+                .await
+            {
+                if let Ok(docs) = cur.try_collect::<Vec<Document>>().await {
+                    for d in docs {
+                        if let Ok(qid) = d.get_str("question_id") {
+                            in_mistake_qids.insert(qid.to_string());
+                        }
                     }
                 }
             }
@@ -1022,7 +1093,7 @@ pub async fn override_essay_grade(
         )
         .await?;
 
-    state.cache.invalidate_leaderboard(&exam.id).await;
+    state.cache.invalidate_exam(&exam.share_code, &exam.id).await;
 
     Ok(Json(json!({
         "ok": true,
@@ -1047,16 +1118,24 @@ pub struct LeaderboardQuery {
     pub q: Option<String>,
     #[serde(default)]
     pub mode: Option<LeaderboardMode>,
+    #[serde(default)]
+    pub cursor: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
 }
 
 pub async fn get_public_leaderboard(
     State(state): State<AppState>,
     opt_auth: OptionalAuthUser,
+    headers: axum::http::HeaderMap,
     Path(share_code): Path<String>,
     Query(query): Query<LeaderboardQuery>,
-) -> AppResult<Json<AzotaLeaderboardResponse>> {
+) -> AppResult<Response> {
     let db = state.db.get().await?;
     let exam = load_exam_by_code_cached(&state, &db, share_code.trim()).await?;
+
+    // Lazy settlement trigger if closeAt already passed
+    let _ = maybe_lazy_settle_exam_bounty(&state, &db, &exam).await;
 
     let is_owner = opt_auth
         .0
@@ -1071,13 +1150,34 @@ pub async fn get_public_leaderboard(
         ));
     }
 
-    let subs = db
-        .collection::<Submission>("submissions")
-        .find(doc! { "exam_id": &exam.id })
-        .sort(doc! { "total_score_centi": -1, "duration_ms": 1, "submitted_at_ms": 1 })
-        .await?
-        .try_collect::<Vec<_>>()
-        .await?;
+    // Moka-cached projected submissions (explicitly invalidated on every submit/override/settle!)
+    let (subs_arc, cache_status) =
+        if let Some(cached) = state.cache.exam_submissions_lb.get(&exam.id).await {
+            state.cache.record_hit();
+            (cached, "HIT")
+        } else {
+            state.cache.record_miss();
+            let subs = db
+                .collection::<Submission>("submissions")
+                .find(doc! { "exam_id": &exam.id })
+                .projection(doc! {
+                    "answers": 0,
+                    "question_results": 0,
+                    "question_timings": 0,
+                    "cheat_logs": 0,
+                })
+                .sort(doc! { "total_score_centi": -1, "duration_ms": 1, "submitted_at_ms": 1 })
+                .await?
+                .try_collect::<Vec<_>>()
+                .await?;
+            let arc = std::sync::Arc::new(subs);
+            state
+                .cache
+                .exam_submissions_lb
+                .insert(exam.id.clone(), arc.clone())
+                .await;
+            (arc, "MISS")
+        };
 
     if let Some(override_mode) = query.mode {
         let primary = crate::models::LeaderboardCriterion::from_legacy_mode(override_mode);
@@ -1090,13 +1190,35 @@ pub async fn get_public_leaderboard(
         lb_cfg.priority_order = order;
     }
     let viewer_id = opt_auth.0.as_ref().map(|u| u.id.as_str());
-    Ok(Json(build_azota_leaderboard_v2(
-        &subs,
+    let viewer_guest_sid = extract_guest_token(&headers)
+        .and_then(|tok| {
+            verify_guest_session(
+                &tok,
+                Some(&exam.id),
+                chrono::Utc::now().timestamp(),
+                &state.config.guest_session_secret,
+            )
+            .ok()
+        })
+        .map(|c| c.sid);
+
+    let resp: AzotaLeaderboardResponse = build_azota_leaderboard_v3(
+        &subs_arc,
         &lb_cfg,
         query.class.as_deref(),
         query.q.as_deref(),
         viewer_id,
-    )))
+        viewer_guest_sid.as_deref(),
+        query.cursor.as_deref(),
+        query.limit,
+    );
+
+    let policy = if viewer_id.is_some() || viewer_guest_sid.is_some() {
+        CachePolicy::PRIVATE_REVALIDATE
+    } else {
+        CachePolicy::PUBLIC_FAST
+    };
+    Ok(json_response_with_etag(&headers, &resp, policy, Some(cache_status)))
 }
 
 // =========================================================================
@@ -3151,6 +3273,7 @@ pub async fn create_exam_from_public_matrix(
         parent_exam_id: None,
         sub_exam_code: None,
         dynamic_matrix_enabled: false,
+        bounty_pool: None,
         created_at: now.clone(),
         updated_at: now,
     };
@@ -3713,6 +3836,7 @@ pub async fn create_mistake_review_exam(
         parent_exam_id: None,
         sub_exam_code: None,
         dynamic_matrix_enabled: false,
+        bounty_pool: None,
         created_at: now.clone(),
         updated_at: now,
     };
@@ -4328,6 +4452,7 @@ mod tests {
             school_name: None,
             muted_until_ms: None,
             dashboard_layout: vec![],
+            default_graphics_tier: None,
             token_version: 0,
             created_at: now_iso(),
             updated_at: now_iso(),

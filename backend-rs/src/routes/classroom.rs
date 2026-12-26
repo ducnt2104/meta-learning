@@ -791,6 +791,7 @@ pub async fn import_students_file(
             school_name: None,
             muted_until_ms: None,
             dashboard_layout: Vec::new(),
+            default_graphics_tier: None,
             token_version: 0,
             created_at: now.clone(),
             updated_at: now.clone(),
@@ -2776,6 +2777,7 @@ mod tests {
             school_name: None,
             muted_until_ms: None,
             dashboard_layout: Vec::new(),
+            default_graphics_tier: None,
             token_version: 0,
             created_at: now_iso(),
             updated_at: now_iso(),
@@ -2927,6 +2929,7 @@ mod tests {
             parent_exam_id: None,
             sub_exam_code: None,
             dynamic_matrix_enabled: false,
+            bounty_pool: None,
             created_at: now_iso(),
             updated_at: now_iso(),
         };

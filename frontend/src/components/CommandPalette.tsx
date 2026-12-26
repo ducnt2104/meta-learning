@@ -39,7 +39,7 @@ import { useEconomy } from '@/contexts/EconomyContext';
 import { FONT_SCALE_OPTIONS, THEME_CATALOG, useTheme } from '@/contexts/ThemeContext';
 import { getLoadedManifestEntries } from '@/labs-catalog/manifest';
 import { isAbortError } from '@/lib/aiLocalCache';
-import { globalSearch, type GlobalSearchResponse } from '@/lib/api';
+import { getPublicExams, globalSearch, type GlobalSearchResponse } from '@/lib/api';
 import {
   buildGlobalSearchGroups,
   filterQuickNavItems,
@@ -52,7 +52,7 @@ import { getCachedLibraryManifest } from '@/lib/indexedDb';
 import { searchIndexBuild, searchIndexQuery } from '@/lib/wasm';
 import { launchOnboardingTour } from './OnboardingTour';
 import { openHandbook } from './HandbookCornerWidget';
-import type { LibraryManifestItem } from '@/types';
+import type { LibraryManifestItem, PublicExamCard } from '@/types';
 
 interface CommandPaletteProps {
   open: boolean;
@@ -124,6 +124,7 @@ export function CommandPalette({ open, onClose, onOpenSettings }: CommandPalette
   const [query, setQuery] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [cachedManifest, setCachedManifest] = useState<LibraryManifestItem[]>([]);
+  const [cachedPublicExams, setCachedPublicExams] = useState<PublicExamCard[]>([]);
   const [serverSearch, setServerSearch] = useState<GlobalSearchResponse | null>(null);
   const [localBm25Hits, setLocalBm25Hits] = useState<
     Array<{ id: string; label: string; meta?: string; url: string }>
@@ -155,6 +156,11 @@ export function CommandPalette({ open, onClose, onOpenSettings }: CommandPalette
       .catch((err) => {
         console.warn('CommandPalette cache warm skipped:', err);
       });
+    void getPublicExams({ limit: 50, page: 1, sort: 'popular' })
+      .then((res) => {
+        if (alive && res.items.length > 0) setCachedPublicExams(res.items);
+      })
+      .catch(() => {});
 
     return () => {
       alive = false;
@@ -219,8 +225,16 @@ export function CommandPalette({ open, onClose, onOpenSettings }: CommandPalette
         url: normalizeLabUrl(`/library?lab=${encodeURIComponent(item.slug || item.id)}`),
       });
     }
+    for (const ex of cachedPublicExams) {
+      const id = `exam:${ex.id}`;
+      map.set(id, {
+        label: ex.title,
+        meta: [ex.subject, ex.grade, `Mã: ${ex.code}`].filter(Boolean).join(' · '),
+        url: `/exam/${encodeURIComponent(ex.code)}`,
+      });
+    }
     return map;
-  }, [localLabs, cachedManifest]);
+  }, [localLabs, cachedManifest, cachedPublicExams]);
 
   useEffect(() => {
     if (!open) return;
@@ -241,11 +255,19 @@ export function CommandPalette({ open, onClose, onOpenSettings }: CommandPalette
         description: item.description || '',
         keywords: item.keywords || [],
       })),
+      ...cachedPublicExams.map((ex) => ({
+        id: `exam:${ex.id}`,
+        title: ex.title,
+        subject: ex.subject,
+        grade: ex.grade || '',
+        description: `${ex.chapter || ''} ${ex.code} ${ex.creator_name}`,
+        keywords: [ex.code, ex.subject, ex.grade].filter(Boolean),
+      })),
     ];
     if (docs.length > 0) {
       void searchIndexBuild('palette_local', docs);
     }
-  }, [open, localLabs, cachedManifest]);
+  }, [open, localLabs, cachedManifest, cachedPublicExams]);
 
   // Instant (<10ms) local BM25 query on every keystroke (works seamlessly offline & before server returns)
   useEffect(() => {

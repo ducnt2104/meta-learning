@@ -273,6 +273,7 @@ export interface ExamLeaderboardEntry {
   status: GradingStatus;
   sub_exam_code?: string | null;
   is_viewer: boolean;
+  is_guest?: boolean;
   highest_score: number;
   highest_score_centi: number;
   highest_duration_seconds: number;
@@ -297,6 +298,8 @@ export interface ExamLeaderboardResponse {
   viewer_rank?: number | null;
   entries: ExamLeaderboardEntry[];
   available_classes: string[];
+  next_cursor?: string | null;
+  has_more?: boolean;
 }
 
 export interface ExtractedMediaRef {
@@ -482,6 +485,7 @@ export interface UpdateProfilePayload {
   education_level?: EducationLevel;
   grade_level?: string;
   school_name?: string;
+  default_graphics_tier?: number;
 }
 
 export interface CodeAvailabilityResponse {
@@ -1078,6 +1082,7 @@ export interface UserWallet {
   last_checkin_date?: string | null;
   owned_items: string[];
   equipped: EquippedLoadout;
+  exam_equipped?: import('./index').ExamEquippedLoadout;
   presets: LoadoutPreset[];
   onboarding_completed_v1: boolean;
   read_handbook_chapters: string[];
@@ -1167,6 +1172,7 @@ export interface ProfileSnapshotItem {
   daily_streak: number;
   owned_items: string[];
   equipped: EquippedLoadout;
+  exam_equipped?: import('./index').ExamEquippedLoadout;
   presets: LoadoutPreset[];
   wallet_version: number;
   created_at: string;
