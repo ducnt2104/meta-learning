@@ -15,6 +15,84 @@ where
 // =========================================================================
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExamEquippedLoadout {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub exam_theme: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub answer_effect: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub transition_effect: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub timer_skin: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub celebration_effect: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExamShopItemDoc {
+    pub id: String,
+    /// "exam_theme" | "answer_effect" | "transition_effect" | "timer_skin" | "celebration_effect"
+    pub category: String,
+    pub name: String,
+    pub description: String,
+    pub price_mlc: i64,
+    pub rarity: String,
+    pub skin_key: String,
+    #[serde(default)]
+    pub preview_colors: Vec<String>,
+    #[serde(default)]
+    pub sort_order: i32,
+    #[serde(default = "default_true_v3")]
+    pub is_active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MlcLedgerDoc {
+    pub id: String,
+    pub idempotency_key: String,
+    pub user_id: String,
+    #[serde(default)]
+    pub exam_id: Option<String>,
+    /// "EXAM_SCORE_REWARD" | "BOUNTY_FUND_ESCROW" | "BOUNTY_TOP1_MILESTONE" | "BOUNTY_FINAL_JACKPOT" | "BOUNTY_REFUND" | "SHOP_PURCHASE" | "OTHER"
+    pub tx_type: String,
+    /// "CREDIT" | "DEBIT"
+    pub direction: String,
+    pub amount: i64,
+    pub balance_after: i64,
+    pub title_vi: String,
+    #[serde(default)]
+    pub metadata: serde_json::Value,
+    pub created_at: String,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BountyClaimDoc {
+    pub id: String,
+    pub exam_id: String,
+    pub user_id: String,
+    /// "TOP1_MILESTONE" | "FINAL_JACKPOT"
+    pub claim_type: String,
+    pub amount_mlc: i64,
+    pub submission_id: Option<String>,
+    pub idempotency_key: String,
+    pub created_at: String,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExamRewardRecordDoc {
+    pub id: String,
+    pub exam_id: String,
+    pub user_id: String,
+    pub best_score_centi: i64,
+    pub best_mlc_unlocked: i64,
+    pub attempts_rewarded: u32,
+    pub updated_at: String,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EquippedLoadout {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub title: String,
@@ -149,6 +227,8 @@ pub struct UserWalletDoc {
     pub owned_items: Vec<String>,
     #[serde(default)]
     pub equipped: EquippedLoadout,
+    #[serde(default)]
+    pub exam_equipped: ExamEquippedLoadout,
     #[serde(default)]
     pub presets: Vec<LoadoutPreset>,
     #[serde(default)]
@@ -734,6 +814,8 @@ pub struct ProfileSnapshotDoc {
     pub owned_items: Vec<String>,
     #[serde(default)]
     pub equipped: EquippedLoadout,
+    #[serde(default)]
+    pub exam_equipped: ExamEquippedLoadout,
     #[serde(default)]
     pub presets: Vec<LoadoutPreset>,
     pub wallet_version: u64,

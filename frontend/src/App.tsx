@@ -3,6 +3,7 @@ import { BrowserRouter, Route, Routes, useLocation, useSearchParams } from 'reac
 import { getLesson } from '@/lib/api';
 import type { InteractiveLesson } from '@/types';
 import { ThemeProvider } from '@/contexts/ThemeContext';
+import { GraphicsProvider } from '@/contexts/GraphicsContext';
 import { ToastProvider } from '@/contexts/ToastContext';
 import { AuthProvider } from '@/contexts/AuthContext';
 import { NotificationProvider } from '@/contexts/NotificationContext';
@@ -216,7 +217,8 @@ export function App() {
       <ThemeProvider>
         <ToastProvider>
           <AuthProvider>
-            <NotificationProvider>
+            <GraphicsProvider>
+              <NotificationProvider>
               <EconomyProvider>
                 <AudioProvider>
                   <BrowserRouter>
@@ -404,6 +406,7 @@ export function App() {
                 </AudioProvider>
               </EconomyProvider>
             </NotificationProvider>
+            </GraphicsProvider>
           </AuthProvider>
         </ToastProvider>
       </ThemeProvider>

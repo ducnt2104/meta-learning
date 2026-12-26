@@ -38,6 +38,10 @@ import {
 } from '@/components/exams/ExamSplitViewInspector';
 import { ExamPublishSuccessModal } from '@/components/exams/ExamPublishSuccessModal';
 import { ExamVariantExportModal } from '@/components/exams/ExamVariantExportModal';
+import {
+  DEFAULT_EXAM_BOUNTY_POOL,
+  ExamBountyPoolPanel,
+} from '@/components/exams/ExamBountyPoolPanel';
 import { LoadingSpinner } from '@/components/EmptyState';
 import { useAuth } from '@/contexts/AuthContext';
 import { useToast } from '@/contexts/ToastContext';
@@ -63,6 +67,7 @@ import type {
   CodeAvailabilityResponse,
   Difficulty,
   Exam,
+  ExamBountyPool,
   ExamParseV2Metadata,
   Question,
   QuestionType,
@@ -179,6 +184,8 @@ export function ExamCreatorPage() {
   const [questions, setQuestions] = useState<Question[]>([]);
   const [passages, setPassages] = useState<ReadingPassage[]>([]);
   const [banks, setBanks] = useState<QuestionBank[]>([]);
+  const [bountyPool, setBountyPool] = useState<ExamBountyPool>(DEFAULT_EXAM_BOUNTY_POOL);
+  const [lockedBountyFunded, setLockedBountyFunded] = useState<number>(0);
 
   // Batch point setter per Part
   const [batchPoints, setBatchPoints] = useState<Record<ExamSection, string>>({
@@ -291,6 +298,16 @@ export function ExamCreatorPage() {
         }
         setAvailableFrom(res.available_from ? res.available_from.slice(0, 16) : '');
         setAvailableTo(res.available_to ? res.available_to.slice(0, 16) : '');
+        if (res.bounty_pool) {
+          setBountyPool({
+            ...DEFAULT_EXAM_BOUNTY_POOL,
+            ...res.bounty_pool,
+          });
+          setLockedBountyFunded(res.bounty_pool.total_funded || 0);
+        } else {
+          setBountyPool(DEFAULT_EXAM_BOUNTY_POOL);
+          setLockedBountyFunded(0);
+        }
         if (res.anti_cheat_config) setAntiCheat(res.anti_cheat_config);
         if (res.scoring_rule) setScoringRule(res.scoring_rule);
         if (res.section_scoring) {
@@ -894,6 +911,18 @@ export function ExamCreatorPage() {
       }
       if (accessPassword.trim()) {
         payload.access_password = accessPassword.trim();
+      }
+      if (bountyPool.enabled || lockedBountyFunded > 0) {
+        const splitSum =
+          bountyPool.jackpot_splits_pct[0] +
+          bountyPool.jackpot_splits_pct[1] +
+          bountyPool.jackpot_splits_pct[2];
+        if (splitSum !== 100) {
+          toast.warning('Tổng tỷ lệ chia thưởng chung cuộc Top 1/2/3 phải đúng bằng 100%.');
+          setSaving(false);
+          return;
+        }
+        payload.bounty_pool = bountyPool;
       }
 
       if (isEditing && id) {
@@ -1687,6 +1716,14 @@ export function ExamCreatorPage() {
               </div>
             </div>
           </div>
+
+          {/* Creator Bounty Pool Escrow & Settlement Configuration */}
+          <ExamBountyPoolPanel
+            examId={isEditing ? id : undefined}
+            value={bountyPool}
+            lockedFunded={lockedBountyFunded}
+            onChange={setBountyPool}
+          />
         </div>
 
         {/* 3-Way Creator Tabs */}

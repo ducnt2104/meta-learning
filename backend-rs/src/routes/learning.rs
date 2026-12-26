@@ -2653,6 +2653,7 @@ mod tests {
             school_name: None,
             muted_until_ms: None,
             dashboard_layout: vec![],
+            default_graphics_tier: None,
             token_version: 0,
             created_at: now_iso(),
             updated_at: now_iso(),

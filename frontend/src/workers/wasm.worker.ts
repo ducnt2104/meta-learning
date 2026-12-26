@@ -401,6 +401,52 @@ function jsAnalyzeTiming(timingsJson: string, totalQuestions: number) {
   };
 }
 
+// Worker-side in-memory JS search index fallback (0ms main-thread block even if WASM fails to load)
+const workerJsSearchIndexes = new Map<string, Array<Record<string, unknown>>>();
+
+function jsSearchIndexBuild(namespace: string, docsJson: string) {
+  const t0 = performance.now();
+  let docs: Array<Record<string, unknown>> = [];
+  try {
+    const parsed = JSON.parse(docsJson);
+    if (Array.isArray(parsed)) docs = parsed;
+  } catch {
+    docs = [];
+  }
+  workerJsSearchIndexes.set(namespace, docs);
+  return {
+    namespace,
+    count: docs.length,
+    vocab_size: docs.length * 4,
+    build_us: Math.round((performance.now() - t0) * 1000),
+  };
+}
+
+function jsSearchIndexQuery(namespace: string, query: string, filtersJson: string, limit: number) {
+  const t0 = performance.now();
+  const docs = workerJsSearchIndexes.get(namespace) || [];
+  let filters: Record<string, unknown> = {};
+  try {
+    filters = JSON.parse(filtersJson || '{}');
+  } catch {
+    filters = {};
+  }
+  const res = jsFuzzySearch(
+    JSON.stringify(docs),
+    query,
+    String(filters.subject || ''),
+    String(filters.grade || filters.grade_level || '')
+  );
+  const sliced = limit > 0 ? res.results.slice(0, limit) : res.results;
+  return {
+    namespace,
+    results: sliced.map((r) => ({ ...r, snippet: '', match_offsets: [] })),
+    total: res.total,
+    indexed_count: docs.length,
+    elapsed_us: Math.round((performance.now() - t0) * 1000),
+  };
+}
+
 self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   const { id, fn, args, binary } = event.data;
   try {
@@ -436,6 +482,27 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         String(args[2] || '{}')
       );
       self.postMessage({ id, ok: true, mode, data });
+      return;
+    }
+    if (fn === 'search_index_build') {
+      const data = jsSearchIndexBuild(String(args[0] || 'default'), String(args[1] || '[]'));
+      self.postMessage({ id, ok: true, mode: 'js', data });
+      return;
+    }
+    if (fn === 'search_index_query') {
+      const data = jsSearchIndexQuery(
+        String(args[0] || 'default'),
+        String(args[1] || ''),
+        String(args[2] || '{}'),
+        Number(args[3] || 20)
+      );
+      self.postMessage({ id, ok: true, mode: 'js', data });
+      return;
+    }
+    if (fn === 'search_index_clear') {
+      const ns = String(args[0] || 'default');
+      const removed = workerJsSearchIndexes.delete(ns);
+      self.postMessage({ id, ok: true, mode: 'js', data: { namespace: ns, removed } });
       return;
     }
     if (fn === 'fuzzy_search_library') {

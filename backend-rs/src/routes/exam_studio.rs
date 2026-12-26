@@ -71,6 +71,8 @@ pub struct PublicExamCard {
     pub bookmark_count: u64,
     pub is_bookmarked: bool,
     pub has_password: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounty_pool: Option<crate::models::ExamBountyPool>,
     pub created_at: String,
     pub visibility: Visibility,
 }
@@ -651,6 +653,8 @@ pub struct PublicExamsQuery {
     #[serde(default)]
     pub sort: Option<String>,
     #[serde(default)]
+    pub cursor: Option<String>,
+    #[serde(default)]
     pub page: Option<u64>,
     #[serde(default)]
     pub limit: Option<u64>,
@@ -685,9 +689,10 @@ pub async fn list_public_exams(
         .map(|s| s.trim().to_ascii_lowercase())
         .unwrap_or_default();
 
+    let cursor_str = q.cursor.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let cache_key = format!(
-        "q={norm_q}|s={norm_sub}|g={norm_grade}|ch={norm_chapter}|d={norm_diff}|dmin={:?}|dmax={:?}|sort={sort_mode}|p={page}|l={limit}",
-        q.duration_min, q.duration_max
+        "q={norm_q}|s={norm_sub}|g={norm_grade}|ch={norm_chapter}|d={norm_diff}|dmin={:?}|dmax={:?}|sort={sort_mode}|c={:?}|p={page}|l={limit}",
+        q.duration_min, q.duration_max, cursor_str
     );
 
     if opt_auth.0.is_none() && !bookmarked_only {
@@ -696,7 +701,7 @@ pub async fn list_public_exams(
             return Ok(json_response_with_etag(
                 &headers,
                 &cached,
-                CachePolicy::PUBLIC_DISCOVERY,
+                CachePolicy::PUBLIC_FAST,
                 Some("HIT"),
             ));
         }
@@ -808,6 +813,32 @@ pub async fn list_public_exams(
     let exams_col = db.collection::<Document>("exams");
     let total = exams_col.count_documents(filter.clone()).await?;
 
+    // Optional cursor-based pagination (created_at|id) for newest/default feed
+    let mut use_cursor = false;
+    if let Some((cursor_ts, cursor_id)) = cursor_str.and_then(|c| {
+        let (ts, id) = c.split_once('|')?;
+        if ts.trim().is_empty() || id.trim().is_empty() {
+            None
+        } else {
+            Some((ts.trim().to_string(), id.trim().to_string()))
+        }
+    }) {
+        if sort_mode == "newest" || sort_mode.is_empty() {
+            use_cursor = true;
+            let cursor_cond = doc! {
+                "$or": [
+                    { "created_at": { "$lt": &cursor_ts } },
+                    { "created_at": &cursor_ts, "id": { "$lt": &cursor_id } },
+                ]
+            };
+            if let Ok(existing_and) = filter.get_array_mut("$and") {
+                existing_and.push(Bson::Document(cursor_cond));
+            } else {
+                filter.insert("$and", vec![cursor_cond]);
+            }
+        }
+    }
+
     let mut pipeline = vec![
         doc! { "$match": filter },
         doc! {
@@ -863,14 +894,20 @@ pub async fn list_public_exams(
         pipeline.push(doc! { "$sort": sort_doc });
     }
 
-    pipeline.push(doc! { "$skip": skip as i64 });
-    pipeline.push(doc! { "$limit": limit as i64 });
+    if !use_cursor {
+        pipeline.push(doc! { "$skip": skip as i64 });
+    }
+    pipeline.push(doc! { "$limit": (limit + 1) as i64 });
 
-    let raw_docs = exams_col
+    let mut raw_docs = exams_col
         .aggregate(pipeline)
         .await?
         .try_collect::<Vec<Document>>()
         .await?;
+    let has_more_cursor = raw_docs.len() > limit as usize;
+    if has_more_cursor {
+        raw_docs.truncate(limit as usize);
+    }
 
     let page_exam_ids: Vec<String> = raw_docs
         .iter()
@@ -938,6 +975,11 @@ pub async fn list_public_exams(
             } else {
                 attempts_map.get(&id).copied().unwrap_or(0)
             };
+            let bounty_pool = d
+                .get_document("bounty_pool")
+                .ok()
+                .and_then(|bp_doc| mongodb::bson::from_document::<crate::models::ExamBountyPool>(bp_doc.clone()).ok())
+                .filter(|bp| bp.enabled || bp.total_funded > 0);
             PublicExamCard {
                 is_bookmarked: viewer_bookmarked.contains(&id),
                 id,
@@ -957,14 +999,26 @@ pub async fn list_public_exams(
                 rating_count: doc_u64(&d, "rating_count"),
                 bookmark_count: doc_u64(&d, "bookmark_count"),
                 has_password: doc_bool(&d, "has_password", false),
+                bounty_pool,
                 created_at: doc_str(&d, "created_at"),
                 visibility: doc_visibility(&d),
             }
         })
         .collect();
 
+    let next_cursor = if has_more_cursor {
+        items
+            .last()
+            .map(|last| format!("{}|{}", last.created_at, last.id))
+    } else {
+        None
+    };
     let resp = PageResponse::new(items, page, limit, total);
-    let resp_json = serde_json::to_value(&resp).unwrap_or_else(|_| json!({}));
+    let mut resp_json = serde_json::to_value(&resp).unwrap_or_else(|_| json!({}));
+    if let Some(map) = resp_json.as_object_mut() {
+        map.insert("next_cursor".to_string(), json!(next_cursor));
+        map.insert("has_more".to_string(), json!(has_more_cursor));
+    }
 
     if opt_auth.0.is_none() && !bookmarked_only {
         state
@@ -975,7 +1029,7 @@ pub async fn list_public_exams(
         Ok(json_response_with_etag(
             &headers,
             &resp_json,
-            CachePolicy::PUBLIC_DISCOVERY,
+            CachePolicy::PUBLIC_FAST,
             Some("MISS"),
         ))
     } else {
@@ -2594,6 +2648,7 @@ mod tests {
             parent_exam_id: None,
             sub_exam_code: None,
             dynamic_matrix_enabled: false,
+            bounty_pool: None,
             created_at: now.clone(),
             updated_at: now,
         }

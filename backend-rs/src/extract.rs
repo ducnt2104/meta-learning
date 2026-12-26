@@ -2329,6 +2329,7 @@ BẢNG ĐÁP ÁN
             parent_exam_id: None,
             sub_exam_code: None,
             dynamic_matrix_enabled: false,
+            bounty_pool: None,
             created_at: now_iso(),
             updated_at: now_iso(),
         };

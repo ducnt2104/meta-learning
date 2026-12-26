@@ -8,8 +8,13 @@ use crate::analytics::{
     DiagnosticGapReport,
 };
 use crate::auth::{
-    generate_share_code_8_12, generate_short_code, normalize_custom_code, verify_jwt, AuthUser,
-    OptionalAuthUser,
+    extract_guest_token, generate_share_code_8_12, generate_short_code, normalize_custom_code,
+    sign_guest_session, verify_guest_session, verify_jwt, AuthUser, GuestSessionClaims,
+    OptionalAuthUser, GUEST_SESSION_TTL_SECONDS,
+};
+use crate::bounty::{
+    fund_exam_bounty_escrow, handle_bounty_on_exam_delete, maybe_lazy_settle_exam_bounty,
+    process_exam_submission_rewards, SubmitMlcOutcome,
 };
 use crate::error::{AppError, AppResult};
 use crate::extract::{
@@ -24,14 +29,15 @@ use crate::gemini::{
 use crate::http_cache::{json_response_with_etag, CachePolicy};
 use crate::leaderboard::build_azota_leaderboard_v2;
 use crate::matrix::{
-    build_attempt_snapshot_for_user, draw_fresh_sub_exam_questions, draw_sub_exam_questions,
-    generate_exam_variants_blake3, parse_group_id, sample_questions_by_matrix,
-    validate_sub_exam_config,
+    build_attempt_snapshot_for_user, build_attempt_snapshot_seeded, draw_fresh_sub_exam_questions,
+    draw_sub_exam_questions_seeded, generate_exam_variants_blake3, parse_group_id,
+    sample_questions_by_matrix, validate_sub_exam_config,
 };
 use crate::models::{
     default_duration, default_max_attempts, default_schema_v1, default_true, now_iso, AnswerEntry,
     AntiCheatConfig,
-    AttemptSnapshot, Exam, ExamAttempt, ExamMatrix, ExamMode, ExamSection, InteractiveGraphSpec,
+    AttemptSnapshot, Exam, ExamAttempt, ExamBountyPool, ExamMatrix, ExamMode, ExamSection,
+    InteractiveGraphSpec,
     LeaderboardConfig, LeaderboardMode, LiveParticipant, ProctorEvent, PublicQuestion,
     PublicTrueFalseSubItem, Question, QuestionBankItem, QuestionTiming, QuestionType,
     ReadingPassage, ReviewPolicy, Role, ScoringRule, SectionScoreSummary, SubExamConfig,
@@ -152,6 +158,8 @@ pub struct ExamListItem {
     pub sub_exam_code: Option<String>,
     #[serde(default)]
     pub dynamic_matrix_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounty_pool: Option<ExamBountyPool>,
     #[serde(default)]
     pub has_password: bool,
     #[serde(default)]
@@ -244,6 +252,7 @@ pub fn exam_to_list_item(exam: &Exam, submission_count: u64, include_questions: 
         parent_exam_id: exam.parent_exam_id.clone(),
         sub_exam_code: exam.sub_exam_code.clone(),
         dynamic_matrix_enabled: exam.dynamic_matrix_enabled,
+        bounty_pool: exam.bounty_pool.clone(),
         has_password: exam
             .access_password_hash
             .as_deref()
@@ -350,6 +359,8 @@ pub struct CreateExamRequest {
     pub matrix_id: Option<String>,
     #[serde(default)]
     pub dynamic_matrix_enabled: Option<bool>,
+    #[serde(default)]
+    pub bounty_pool: Option<ExamBountyPool>,
 }
 
 #[derive(Deserialize)]
@@ -398,6 +409,7 @@ pub struct UpdateExamRequest {
     pub section_scoring: Option<crate::models::SectionScoringConfig>,
     pub matrix_id: Option<String>,
     pub dynamic_matrix_enabled: Option<bool>,
+    pub bounty_pool: Option<ExamBountyPool>,
 }
 
 #[derive(Deserialize)]
@@ -472,6 +484,8 @@ pub struct PublicExamMeta {
     pub anti_cheat_config: AntiCheatConfig,
     pub scoring_rule: ScoringRule,
     pub dynamic_matrix_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bounty_pool: Option<ExamBountyPool>,
     pub creator_name: String,
 }
 
@@ -533,6 +547,9 @@ pub struct StartExamResponse {
     pub anti_cheat_config: AntiCheatConfig,
     pub passages: Vec<ReadingPassage>,
     pub questions: Vec<StartedQuestion>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guest_session_id: Option<String>,
+    pub attempt_seed: String,
 }
 
 #[derive(Deserialize)]
@@ -572,6 +589,9 @@ pub struct SubmitExamResponse {
     pub details: Option<Vec<serde_json::Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diagnostic_report: Option<DiagnosticGapReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mlc_reward: Option<SubmitMlcOutcome>,
+    pub is_guest_submission: bool,
 }
 
 /// Serializes a `SubmissionDetail` into a rich JSON object containing ALL standard fields
@@ -1044,6 +1064,7 @@ pub async fn create_exam(
         parent_exam_id: None,
         sub_exam_code: None,
         dynamic_matrix_enabled: req.dynamic_matrix_enabled.unwrap_or(false),
+        bounty_pool: None,
         created_at: now.clone(),
         updated_at: now,
     };
@@ -1058,8 +1079,25 @@ pub async fn create_exam(
             AppError::from(e)
         }
     })?;
+
+    let mut final_exam = exam;
+    if let Some(ref pool_req) = req.bounty_pool {
+        if pool_req.enabled || pool_req.total_funded > 0 {
+            match fund_exam_bounty_escrow(&state, &db, &auth.user.id, &final_exam, pool_req).await {
+                Ok(pool) => {
+                    final_exam.bounty_pool = Some(pool);
+                }
+                Err(err) => {
+                    // Rollback exam creation cleanly if escrow funding fails (e.g. insufficient MLC)
+                    let _ = col.delete_one(doc! { "id": &final_exam.id }).await;
+                    return Err(err);
+                }
+            }
+        }
+    }
+
     state.cache.invalidate_public_exams().await;
-    Ok(Json(ExamWriteResponse::from(exam)))
+    Ok(Json(ExamWriteResponse::from(final_exam)))
 }
 
 pub async fn parse_exam_file(
@@ -1582,10 +1620,20 @@ pub async fn update_exam(
                 AppError::from(e)
             }
         })?;
-    let updated = col
+    let mut updated = col
         .find_one(doc! { "id": &id })
         .await?
         .ok_or_else(|| AppError::not_found("Không tìm thấy đề thi."))?;
+
+    if let Some(ref pool_req) = req.bounty_pool {
+        let pool = fund_exam_bounty_escrow(&state, &db, &auth.user.id, &updated, pool_req).await?;
+        updated.bounty_pool = if pool.enabled || pool.total_funded > 0 {
+            Some(pool)
+        } else {
+            updated.bounty_pool
+        };
+    }
+
     state.cache.invalidate_exam(&existing.share_code, &existing.id).await;
     state.cache.invalidate_exam(&updated.share_code, &updated.id).await;
     Ok(Json(ExamWriteResponse::from(updated)))
@@ -1688,6 +1736,7 @@ pub async fn delete_exam(
 
     match action {
         ExamDeleteAction::SoftDelete => {
+            let refunded_mlc = handle_bounty_on_exam_delete(&state, &db, &existing).await?;
             let now = now_iso();
             db.collection::<Exam>("exams")
                 .update_one(
@@ -1709,6 +1758,7 @@ pub async fn delete_exam(
                 "ok": true,
                 "soft_deleted": true,
                 "deleted_at": now,
+                "refunded_mlc": refunded_mlc,
             })))
         }
         ExamDeleteAction::AlreadySoftDeleted => Ok(Json(json!({
@@ -1717,6 +1767,7 @@ pub async fn delete_exam(
             "deleted_at": existing.deleted_at,
         }))),
         ExamDeleteAction::HardDelete => {
+            let refunded_mlc = handle_bounty_on_exam_delete(&state, &db, &existing).await?;
             db.collection::<Exam>("exams")
                 .delete_one(doc! { "id": &id })
                 .await?;
@@ -1742,6 +1793,7 @@ pub async fn delete_exam(
                 "ok": true,
                 "permanent": true,
                 "deleted": true,
+                "refunded_mlc": refunded_mlc,
             })))
         }
     }
@@ -1778,6 +1830,7 @@ pub async fn duplicate_exam(
     copy.rating_count = 0;
     copy.rating_avg = 0.0;
     copy.bookmark_count = 0;
+    copy.bounty_pool = None;
     copy.created_at = now.clone();
     copy.updated_at = now;
     copy.questions = copy
@@ -1915,6 +1968,7 @@ pub async fn featured_exams(
                 anti_cheat_config: item.anti_cheat_config,
                 scoring_rule: item.scoring_rule,
                 dynamic_matrix_enabled: item.dynamic_matrix_enabled,
+                bounty_pool: item.bounty_pool,
                 creator_name: item.creator_name,
             });
         }
@@ -2036,6 +2090,9 @@ pub fn exam_to_public_meta(exam: Exam) -> PublicExamMeta {
         anti_cheat_config: exam.anti_cheat_config,
         scoring_rule: exam.scoring_rule,
         dynamic_matrix_enabled: exam.dynamic_matrix_enabled,
+        bounty_pool: exam
+            .bounty_pool
+            .filter(|bp| bp.enabled || bp.total_funded > 0),
         creator_name: exam.creator_name,
     }
 }
@@ -2096,7 +2153,13 @@ pub async fn get_public_exam(
     let raw = share_code.trim();
     let cache_key = normalize_custom_code(raw).unwrap_or_else(|_| raw.to_ascii_lowercase());
     let db = state.db.get().await?;
-    let exam = load_exam_by_code_cached(&state, &db, raw).await?;
+    let mut exam = load_exam_by_code_cached(&state, &db, raw).await?;
+    // Lazy settlement trigger if exam closeAt passed with an active bounty pool
+    if maybe_lazy_settle_exam_bounty(&state, &db, &exam).await {
+        if let Ok(reloaded) = load_exam_by_code_cached(&state, &db, raw).await {
+            exam = reloaded;
+        }
+    }
     if exam.visibility == Visibility::Private {
         let allowed = opt_auth
             .0
@@ -2122,7 +2185,7 @@ pub async fn get_public_exam(
         return Ok(json_response_with_etag(
             &headers,
             &cached,
-            CachePolicy::PUBLIC_DISCOVERY,
+            CachePolicy::PUBLIC_FAST,
             Some("HIT"),
         ));
     }
@@ -2134,28 +2197,28 @@ pub async fn get_public_exam(
     Ok(json_response_with_etag(
         &headers,
         &meta,
-        CachePolicy::PUBLIC_DISCOVERY,
+        CachePolicy::PUBLIC_FAST,
         Some("MISS"),
     ))
 }
 
 pub async fn start_public_exam(
     State(state): State<AppState>,
-    auth: AuthUser,
+    opt_auth: OptionalAuthUser,
     headers: axum::http::HeaderMap,
     Path(share_code): Path<String>,
     Json(req): Json<StartExamRequest>,
 ) -> AppResult<Json<StartExamResponse>> {
     let db = state.db.get().await?;
     let exam = load_exam_by_code_cached(&state, &db, share_code.trim()).await?;
-    start_exam_inner(&state, &db, exam, auth, headers, req).await
+    start_exam_inner(&state, &db, exam, opt_auth, headers, req).await
 }
 
 pub async fn start_exam_inner(
     state: &AppState,
     db: &mongodb::Database,
     exam: Exam,
-    auth: AuthUser,
+    opt_auth: OptionalAuthUser,
     headers: axum::http::HeaderMap,
     req: StartExamRequest,
 ) -> AppResult<Json<StartExamResponse>> {
@@ -2172,11 +2235,25 @@ pub async fn start_exam_inner(
         ));
     }
 
-    if exam.visibility == Visibility::Private && !crate::access::can_manage_exam(&exam, &auth.user) {
-        return Err(AppError::forbidden(
-            "EXAM_PRIVATE",
-            "Đề thi này đang ở chế độ riêng tư.",
+    // Strict login enforcement ONLY when `exam.require_login == true`!
+    if exam.require_login && opt_auth.0.is_none() {
+        return Err(AppError::unauthorized(
+            "Đề thi này yêu cầu đăng nhập tài khoản học tập để bắt đầu làm bài.",
         ));
+    }
+
+    if exam.visibility == Visibility::Private {
+        let allowed = opt_auth
+            .0
+            .as_ref()
+            .map(|u| crate::access::can_manage_exam(&exam, u))
+            .unwrap_or(false);
+        if !allowed {
+            return Err(AppError::forbidden(
+                "EXAM_PRIVATE",
+                "Đề thi này đang ở chế độ riêng tư.",
+            ));
+        }
     }
 
     // Password protection check (zero leakage; verified via room token JWT)
@@ -2207,21 +2284,80 @@ pub async fn start_exam_inner(
         false,
     )?;
 
-    let student_id = Some(auth.user.id.clone());
-    let student_name = if !req.student_name.trim().is_empty() {
-        req.student_name.trim().to_string()
-    } else {
-        auth.user.full_name.clone()
-    };
+    let class_name = req.class_name.trim().to_string();
+    if exam.ask_class_name && class_name.is_empty() {
+        return Err(AppError::validation(
+            "CLASS_REQUIRED",
+            "Vui lòng nhập tên lớp trước khi bắt đầu làm bài.",
+        ));
+    }
 
-    // Enforce max_attempts (0 = Unlimited!)
+    let (student_id, guest_sid, guest_signed_token, student_name, actor_key) =
+        if let Some(ref user) = opt_auth.0 {
+            let sname = if !req.student_name.trim().is_empty() {
+                req.student_name.trim().to_string()
+            } else {
+                user.full_name.clone()
+            };
+            (
+                Some(user.id.clone()),
+                None,
+                None,
+                sname,
+                user.id.clone(),
+            )
+        } else {
+            let sname = req.student_name.trim().to_string();
+            if sname.is_empty() {
+                return Err(AppError::validation(
+                    "GUEST_NAME_REQUIRED",
+                    "Vui lòng nhập Họ và tên để bắt đầu làm bài.",
+                ));
+            }
+            // Reuse verified existing guest session for this exam if present, or mint fresh HMAC-SHA256 token
+            let existing_sid = extract_guest_token(&headers)
+                .and_then(|tok| {
+                    verify_guest_session(
+                        &tok,
+                        Some(&exam.id),
+                        chrono::Utc::now().timestamp(),
+                        &state.config.guest_session_secret,
+                    )
+                    .ok()
+                })
+                .map(|c| c.sid);
+            let sid = existing_sid.unwrap_or_else(|| format!("gs_{}", Uuid::new_v4()));
+            let now_sec = chrono::Utc::now().timestamp();
+            let claims = GuestSessionClaims {
+                sid: sid.clone(),
+                exam_id: exam.id.clone(),
+                guest_name: sname.clone(),
+                guest_class: class_name.clone(),
+                exp: now_sec + GUEST_SESSION_TTL_SECONDS,
+            };
+            let signed = sign_guest_session(&claims, &state.config.guest_session_secret)?;
+            (None, Some(sid.clone()), Some(signed), sname, sid)
+        };
+
+    // Enforce max_attempts (0 = Unlimited!) for both logged-in users and guests
     let subs_col = db.collection::<Submission>("submissions");
-    let prior_attempts = subs_col
-        .count_documents(doc! { "exam_id": &exam.id, "student_id": &auth.user.id })
-        .await?;
+    let prior_attempts = if let Some(ref uid) = student_id {
+        subs_col
+            .count_documents(doc! { "exam_id": &exam.id, "student_id": uid })
+            .await?
+    } else if let Some(ref gsid) = guest_sid {
+        subs_col
+            .count_documents(doc! { "exam_id": &exam.id, "guest_session_id": gsid })
+            .await?
+    } else {
+        0
+    };
     check_max_attempts(exam.max_attempts, prior_attempts)?;
 
-    // Resolve question pool: Dynamic Matrix OR Azota Sub-Exam OR full parent exam
+    let attempt_id = Uuid::new_v4().to_string();
+    let attempt_seed = format!("{}:{}:{}", exam.id, actor_key, attempt_id);
+
+    // Resolve question pool: Dynamic Matrix OR Seeded Fisher-Yates Sub-Exam OR full parent exam
     let mut sub_exam_code = exam.sub_exam_code.clone();
     let sub_cfg = exam.effective_sub_exam_config();
     let pool_questions: Vec<Question> = if exam.dynamic_matrix_enabled {
@@ -2250,7 +2386,8 @@ pub async fn start_exam_inner(
             exam.questions.clone()
         }
     } else if sub_cfg.enabled {
-        let (drawn, newly_fixed_ids) = draw_sub_exam_questions(&exam.questions, &sub_cfg)?;
+        let (drawn, newly_fixed_ids) =
+            draw_sub_exam_questions_seeded(&exam.questions, &sub_cfg, &attempt_seed)?;
         if let Some(new_ids) = newly_fixed_ids {
             // Atomically persist newly drawn fixed IDs only if still empty
             let _ = db
@@ -2270,16 +2407,15 @@ pub async fn start_exam_inner(
         exam.questions.clone()
     };
 
-    let attempt_id = Uuid::new_v4().to_string();
     let available_to_ms = parse_iso_ms(exam.available_to.as_deref());
-    let snapshot = build_attempt_snapshot_for_user(
+    let snapshot = build_attempt_snapshot_seeded(
         &attempt_id,
         &exam,
         &pool_questions,
         sub_exam_code.clone(),
         available_to_ms,
         now_ms,
-        Some(&auth.user.id),
+        &attempt_seed,
     );
 
     // Persist non-expiring immutable snapshot FIRST
@@ -2310,9 +2446,10 @@ pub async fn start_exam_inner(
         exam_id: exam.id.clone(),
         share_code: exam.share_code.clone(),
         student_id,
-        guest_session_id: None,
+        guest_session_id: guest_sid,
+        attempt_seed: attempt_seed.clone(),
         student_name,
-        class_name: req.class_name.trim().to_string(),
+        class_name,
         question_order: q_order,
         option_orders,
         started_at_ms: now_ms,
@@ -2351,6 +2488,8 @@ pub async fn start_exam_inner(
         anti_cheat_config: exam.anti_cheat_config,
         passages: snapshot.passages,
         questions: started_questions,
+        guest_session_id: guest_signed_token,
+        attempt_seed,
     }))
 }
 
@@ -2446,14 +2585,15 @@ pub fn bank_item_to_question(b: QuestionBankItem) -> Question {
 
 pub async fn submit_public_exam(
     State(state): State<AppState>,
-    auth: AuthUser,
+    opt_auth: OptionalAuthUser,
+    headers: axum::http::HeaderMap,
     Path(share_code): Path<String>,
     Json(req): Json<SubmitExamRequest>,
 ) -> AppResult<Json<SubmitExamResponse>> {
     let db = state.db.get().await?;
     let exam = load_exam_by_code_cached(&state, &db, share_code.trim()).await?;
 
-    // Verify ownership BEFORE locking attempt so another user cannot lock/hijack this attempt
+    // Verify ownership BEFORE locking attempt (supports BOTH authenticated users and HMAC-verified guests!)
     let attempts_col = db.collection::<ExamAttempt>("exam_attempts");
     let pre_attempt = attempts_col
         .find_one(doc! {
@@ -2462,12 +2602,35 @@ pub async fn submit_public_exam(
         })
         .await?
         .ok_or_else(|| AppError::not_found("Không tìm thấy phiên làm bài."))?;
-    if auth.user.role != Role::Admin
-        && pre_attempt.student_id.as_deref() != Some(auth.user.id.as_str())
-    {
+
+    let is_authorized = if let Some(ref user) = opt_auth.0 {
+        user.role == Role::Admin || pre_attempt.student_id.as_deref() == Some(user.id.as_str())
+    } else {
+        false
+    };
+    let verified_guest_sid = if !is_authorized {
+        extract_guest_token(&headers)
+            .and_then(|tok| {
+                verify_guest_session(
+                    &tok,
+                    Some(&exam.id),
+                    chrono::Utc::now().timestamp(),
+                    &state.config.guest_session_secret,
+                )
+                .ok()
+            })
+            .filter(|claims| {
+                pre_attempt.guest_session_id.as_deref() == Some(claims.sid.as_str())
+            })
+            .map(|claims| claims.sid)
+    } else {
+        None
+    };
+
+    if !is_authorized && verified_guest_sid.is_none() {
         return Err(AppError::forbidden(
             "ATTEMPT_FORBIDDEN",
-            "Bạn không có quyền nộp phiên làm bài của người khác.",
+            "Bạn không có quyền nộp phiên làm bài này.",
         ));
     }
 
@@ -2520,7 +2683,7 @@ pub async fn submit_public_exam(
             attempt.sub_exam_code.clone(),
             parse_iso_ms(exam.available_to.as_deref()),
             attempt.started_at_ms,
-            Some(&auth.user.id),
+            opt_auth.0.as_ref().map(|u| u.id.as_str()),
         ),
     };
 
@@ -2542,14 +2705,25 @@ pub async fn submit_public_exam(
         .await
         .unwrap_or_default();
 
-    let student_id = Some(auth.user.id.clone());
+    let student_id = attempt
+        .student_id
+        .clone()
+        .or_else(|| opt_auth.0.as_ref().map(|u| u.id.clone()));
+    let guest_session_id = if student_id.is_none() {
+        attempt.guest_session_id.clone().or(verified_guest_sid)
+    } else {
+        None
+    };
+    let is_guest_submission = student_id.is_none();
 
     let student_name = if !req.student_name.trim().is_empty() {
         req.student_name.trim().to_string()
     } else if !attempt.student_name.trim().is_empty() {
         attempt.student_name.clone()
+    } else if let Some(ref user) = opt_auth.0 {
+        user.full_name.clone()
     } else {
-        auth.user.full_name.clone()
+        "Thí sinh".to_string()
     };
     let class_name = if !req.class_name.trim().is_empty() {
         req.class_name.trim().to_string()
@@ -2566,8 +2740,8 @@ pub async fn submit_public_exam(
         subject: exam.subject.clone(),
         share_code: exam.share_code.clone(),
         student_id: student_id.clone(),
-        guest_session_id: None,
-        student_name,
+        guest_session_id: guest_session_id.clone(),
+        student_name: student_name.clone(),
         class_name,
         answers: effective_answers,
         question_timings: req.question_timings,
@@ -2599,6 +2773,45 @@ pub async fn submit_public_exam(
     db.collection::<Submission>("submissions")
         .insert_one(&submission)
         .await?;
+
+    // IMMEDIATE synchronous cache invalidation so freshly submitted scores appear instantly on Leaderboard!
+    state.cache.invalidate_exam(&exam.share_code, &exam.id).await;
+
+    // Authoritative server-side MLC Score Reward + Top-1 Milestone Bounty (logged-in accounts ONLY)
+    let mlc_reward = if let Some(ref sid) = student_id {
+        match process_exam_submission_rewards(
+            &state,
+            &db,
+            &exam,
+            sid,
+            &student_name,
+            &submission_id,
+            graded.total_score_centi,
+            graded.max_score_centi,
+            time_spent_seconds,
+            graded.total_questions,
+        )
+        .await
+        {
+            Ok(outcome) => Some(outcome),
+            Err(err) => {
+                tracing::warn!(error = ?err, exam_id = %exam.id, user_id = %sid, "Exam MLC reward processing failed");
+                None
+            }
+        }
+    } else {
+        Some(SubmitMlcOutcome {
+            score_awarded_mlc: 0,
+            top1_bounty_mlc: 0,
+            total_awarded_mlc: 0,
+            is_personal_best: false,
+            reached_rank: None,
+            daily_cap: state.config.mlc_daily_cap,
+            daily_remaining: state.config.mlc_daily_cap,
+            reason: "GUEST_NO_REWARD".to_string(),
+            wallet_balance: None,
+        })
+    };
 
     // Non-blocking background AI essay grading (only when healthy Gemini key exists!)
     if has_healthy_ai {
@@ -2674,7 +2887,7 @@ pub async fn submit_public_exam(
                     "Đã nộp bài! Các câu tự luận đang được AI chấm ngầm theo rubric."
                         .to_string()
                 } else {
-                    "Đã nộp bài! Câu tự luận đang chờ giáo viên chấm tay (chưa cấu hình GEMINI_API_KEYS)."
+                    "Đã nộp bài! Câu tự luận đang chờ giáo viên chấm tay."
                         .to_string()
                 }
             } else if is_late {
@@ -2695,6 +2908,8 @@ pub async fn submit_public_exam(
                 &submission.question_timings,
                 duration_ms,
             )),
+            mlc_reward,
+            is_guest_submission,
         })),
         ReviewAccessLevel::ScoreOnly => Ok(Json(SubmitExamResponse {
             submission_id,
@@ -2720,6 +2935,8 @@ pub async fn submit_public_exam(
             section_scores: Some(graded.section_scores),
             details: None,
             diagnostic_report: None,
+            mlc_reward,
+            is_guest_submission,
         })),
         ReviewAccessLevel::Disabled => Ok(Json(SubmitExamResponse {
             submission_id,
@@ -2741,6 +2958,8 @@ pub async fn submit_public_exam(
             section_scores: None,
             details: None,
             diagnostic_report: None,
+            mlc_reward,
+            is_guest_submission,
         })),
     }
 }
@@ -3124,9 +3343,15 @@ fn build_explain_prompt_and_cache_key(req: &ExplainQuestionRequest) -> (String, 
 
 pub async fn explain_question(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    opt_auth: OptionalAuthUser,
+    headers: axum::http::HeaderMap,
     Json(req): Json<ExplainQuestionRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if opt_auth.0.is_none() && extract_guest_token(&headers).is_none() {
+        return Err(AppError::unauthorized(
+            "Vui lòng đăng nhập hoặc bắt đầu phiên thi để xem giải thích chi tiết.",
+        ));
+    }
     if req.question_content.trim().is_empty() {
         return Err(AppError::bad_request("Thiếu nội dung câu hỏi cần giải thích."));
     }
@@ -3178,9 +3403,15 @@ pub async fn explain_question(
 /// supporting ALL 4 question types via `state.gemini.stream_generate_sse`.
 pub async fn explain_question_stream(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    opt_auth: OptionalAuthUser,
+    headers: axum::http::HeaderMap,
     Json(req): Json<ExplainQuestionRequest>,
 ) -> AppResult<impl IntoResponse> {
+    if opt_auth.0.is_none() && extract_guest_token(&headers).is_none() {
+        return Err(AppError::unauthorized(
+            "Vui lòng đăng nhập hoặc bắt đầu phiên thi để xem giải thích chi tiết.",
+        ));
+    }
     if req.question_content.trim().is_empty() {
         return Err(AppError::bad_request("Thiếu nội dung câu hỏi cần giải thích."));
     }
@@ -3888,6 +4119,7 @@ pub fn build_remedial_practice_exam(
         parent_exam_id,
         sub_exam_code: None,
         dynamic_matrix_enabled: false,
+        bounty_pool: None,
         created_at: now.clone(),
         updated_at: now,
     }
@@ -4798,6 +5030,7 @@ mod tests {
             parent_exam_id: None,
             sub_exam_code: None,
             dynamic_matrix_enabled: false,
+            bounty_pool: None,
             created_at: now.clone(),
             updated_at: now,
         }
@@ -4880,6 +5113,8 @@ mod tests {
             anti_cheat_config: exam.anti_cheat_config,
             passages: snap.passages,
             questions: started_qs,
+            guest_session_id: None,
+            attempt_seed: "seed-1".into(),
         };
         let json_str = serde_json::to_string(&resp).expect("serialize start resp");
         assert_no_secret_keys_or_values(&json_str);
@@ -5186,6 +5421,7 @@ mod tests {
             school_name: None,
             muted_until_ms: None,
             dashboard_layout: vec![],
+            default_graphics_tier: None,
             token_version: 0,
             created_at: now_iso(),
             updated_at: now_iso(),

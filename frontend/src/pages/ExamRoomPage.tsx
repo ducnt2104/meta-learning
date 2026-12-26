@@ -12,6 +12,9 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
+  Coins,
+  Eye,
+  EyeOff,
   ImagePlus,
   Infinity as InfinityIcon,
   Lightbulb,
@@ -26,6 +29,7 @@ import {
   Sparkles,
   Trash2,
   WifiOff,
+  X,
   XCircle,
   Zap,
 } from 'lucide-react';
@@ -38,21 +42,32 @@ import { A50AnswerSheet, isQuestionAnswered } from '@/components/A50AnswerSheet'
 import { A50ShortAnswerInput } from '@/components/A50ShortAnswerInput';
 import { LeaderboardPanel } from '@/components/LeaderboardPanel';
 import { DiagnosticGapReportCard } from '@/components/exams/DiagnosticGapReportCard';
+import { PostExamSectionAnalytics } from '@/components/exams/PostExamSectionAnalytics';
 import { EmptyState, LoadingSpinner } from '@/components/EmptyState';
 import { ConfirmModal } from '@/components/ConfirmModal';
 import { useAuth } from '@/contexts/AuthContext';
-import { awardMetaLearnCoin } from '@/contexts/EconomyContext';
+import { awardMetaLearnCoin, useEconomy } from '@/contexts/EconomyContext';
+import { useGraphics } from '@/contexts/GraphicsContext';
 import { useTheme } from '@/contexts/ThemeContext';
 import { useToast } from '@/contexts/ToastContext';
 import {
   api,
   ApiError,
+  buildExamGuestHeaders,
   buildProctorWsUrl,
   explainQuestion,
   explainQuestionStream,
   getSocraticHint,
+  loadGuestExamToken,
+  saveGuestExamToken,
   syncSubmissionMistakes,
 } from '@/lib/api';
+import { primeExamPrefetchCache, readExamFromInstantCache } from '@/lib/examPrefetch';
+import {
+  shouldIgnoreExamShortcut,
+  shouldRequireExamLogin,
+  shouldShowRequiredClassField,
+} from '@/lib/examShortcuts';
 import {
   appendPendingCheatLogToSession,
   deleteExamDraft,
@@ -201,12 +216,51 @@ export function ExamRoomPage() {
 
   const { user, isAuthenticated } = useAuth();
   const { settings } = useTheme();
+  const { tier: graphicsTier, spec: graphicsSpec } = useGraphics();
+  const { wallet, syncNow } = useEconomy();
   const toast = useToast();
 
   const [phase, setPhase] = useState<RoomPhase>('lobby');
   const [loading, setLoading] = useState(true);
   const [exam, setExam] = useState<PublicExamResponse | null>(null);
   const [loadError, setLoadError] = useState('');
+
+  const [focusMode, setFocusMode] = useState<boolean>(() => {
+    try {
+      return typeof sessionStorage !== 'undefined' && sessionStorage.getItem('ml_exam_focus_mode') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [guestInviteDismissed, setGuestInviteDismissed] = useState(false);
+  const [visibleQuestionWindow, setVisibleQuestionWindow] = useState<number>(50);
+  const localDraftDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const activeExamSkin = wallet.exam_equipped?.exam_theme || '';
+
+  const toggleFocusMode = useCallback(() => {
+    setFocusMode((prev) => {
+      const next = !prev;
+      try {
+        sessionStorage.setItem('ml_exam_focus_mode', next ? '1' : '0');
+      } catch {
+        // ignore
+      }
+      window.dispatchEvent(new CustomEvent('metalearn:set-exam-focus', { detail: { active: next } }));
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    if (phase === 'taking' && focusMode) {
+      window.dispatchEvent(new CustomEvent('metalearn:set-exam-focus', { detail: { active: true } }));
+    } else if (phase !== 'taking') {
+      window.dispatchEvent(new CustomEvent('metalearn:set-exam-focus', { detail: { active: false } }));
+    }
+    return () => {
+      window.dispatchEvent(new CustomEvent('metalearn:set-exam-focus', { detail: { active: false } }));
+    };
+  }, [phase, focusMode]);
 
   // Lobby state
   const [studentName, setStudentName] = useState('');
@@ -517,15 +571,25 @@ export function ExamRoomPage() {
         }
       }
 
+      const cachedExam = await readExamFromInstantCache(examCode);
+      if (active && cachedExam && cachedExam.id) {
+        setExam(cachedExam);
+        setPassages(cachedExam.passages || []);
+        setExamMode(cachedExam.exam_mode || 'EXAM');
+        setLoading(false);
+      }
+
       try {
         const res = await api.get<PublicExamResponse>(`/api/public/exams/${encodedCode}`);
         if (!active) return;
+        primeExamPrefetchCache(examCode, res);
         setExam(res);
         setPassages(res.passages || []);
         setExamMode(res.exam_mode || 'EXAM');
 
         const savedAttemptId =
           sessionStorage.getItem(`ml_active_attempt_${examCode}`) || localSnap?.attempt_id || '';
+        const savedGuestToken = loadGuestExamToken(examCode) || loadGuestExamToken(res.id);
         if (savedAttemptId) {
           try {
             const resumed = await api.get<
@@ -541,7 +605,9 @@ export function ExamRoomPage() {
                 cheat_violation_count?: number;
                 draft_updated_at_ms?: number | null;
               }
-            >(`/api/attempts/${savedAttemptId}/resume`);
+            >(`/api/attempts/${savedAttemptId}/resume`, {
+              headers: buildExamGuestHeaders(savedGuestToken),
+            });
             if (!active) return;
 
             const unlimited = isUnlimitedExam(
@@ -787,52 +853,105 @@ export function ExamRoomPage() {
     };
   }, [phase, exam?.id, attemptId, studentName, className, questions.length, sendProctorEvent]);
 
-  // Save draft + full offline session snapshot locally immediately + silent 3s server autosave
+  // Debounced 300ms local draft save + silent 3s server autosave (zero main-thread jank)
   const scheduleAutosave = useCallback(
     (nextState: AttemptAnswerState, nextSwitches = tabSwitches) => {
       if (!attemptId) return;
-      saveExamDraft({
-        share_code: draftKey,
-        attempt_id: attemptId,
-        student_name: studentName,
-        class_name: className,
-        answers: nextState.mcq,
-        tf_answers: nextState.tf,
-        short_answers: nextState.short,
-        essay_texts: nextState.essayText,
-        essay_media: nextState.essayMedia,
-        question_timings: timingsMs,
-        tab_switch_count: nextSwitches,
-        updated_at: Date.now(),
-      }).then(() => setLastSavedAt(Date.now()));
+      if (localDraftDebounceRef.current) clearTimeout(localDraftDebounceRef.current);
+      localDraftDebounceRef.current = setTimeout(() => {
+        saveExamDraft({
+          share_code: draftKey,
+          attempt_id: attemptId,
+          student_name: studentName,
+          class_name: className,
+          answers: nextState.mcq,
+          tf_answers: nextState.tf,
+          short_answers: nextState.short,
+          essay_texts: nextState.essayText,
+          essay_media: nextState.essayMedia,
+          question_timings: timingsMs,
+          tab_switch_count: nextSwitches,
+          updated_at: Date.now(),
+        }).then(() => setLastSavedAt(Date.now()));
 
-      persistSessionSnapshot({
-        answers: nextState,
-        tab_switch_count: nextSwitches,
-        dirty_sync: true,
-      });
+        persistSessionSnapshot({
+          answers: nextState,
+          tab_switch_count: nextSwitches,
+          dirty_sync: true,
+        });
+      }, 300);
 
       if (autosaveTimerRef.current) clearTimeout(autosaveTimerRef.current);
       if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      const guestToken = loadGuestExamToken(examCode) || (exam?.id ? loadGuestExamToken(exam.id) : null);
       autosaveTimerRef.current = setTimeout(() => {
         if (typeof navigator !== 'undefined' && !navigator.onLine) return;
         api
-          .post(`/api/attempts/${attemptId}/autosave`, {
-            answers: buildAnswerPayload(nextState, questions),
-            question_timings: Object.entries(timingsMs).map(([question_id, time_ms]) => ({
-              question_id,
-              time_ms,
-            })),
-            tab_switch_count: nextSwitches,
-          })
+          .post(
+            `/api/attempts/${attemptId}/autosave`,
+            {
+              answers: buildAnswerPayload(nextState, questions),
+              question_timings: Object.entries(timingsMs).map(([question_id, time_ms]) => ({
+                question_id,
+                time_ms,
+              })),
+              tab_switch_count: nextSwitches,
+            },
+            { headers: buildExamGuestHeaders(guestToken) }
+          )
           .then(() => {
             persistSessionSnapshot({ answers: nextState, dirty_sync: false });
           })
           .catch(() => {});
       }, 3000);
     },
-    [attemptId, draftKey, studentName, className, timingsMs, tabSwitches, questions, persistSessionSnapshot]
+    [attemptId, draftKey, examCode, exam?.id, studentName, className, timingsMs, tabSwitches, questions, persistSessionSnapshot]
   );
+
+  // Global keyboard shortcuts during exam taking (`1`-`4` select option A-D, `ArrowLeft`/`ArrowRight` navigate)
+  // Strictly ignores focused inputs, textareas, selects, math-fields, and contenteditable elements!
+  useEffect(() => {
+    if (phase !== 'taking' || questions.length === 0) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (shouldIgnoreExamShortcut(e.target, e)) return;
+      if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        const nextIdx = Math.min(questions.length - 1, focusedIdx + 1);
+        setFocusedIdx(nextIdx);
+        if (nextIdx >= visibleQuestionWindow) setVisibleQuestionWindow(nextIdx + 25);
+        document.getElementById(`exam-q-${nextIdx}`)?.scrollIntoView({
+          behavior: graphicsSpec.enableTransitions ? 'smooth' : 'auto',
+          block: 'center',
+        });
+        return;
+      }
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        const prevIdx = Math.max(0, focusedIdx - 1);
+        setFocusedIdx(prevIdx);
+        document.getElementById(`exam-q-${prevIdx}`)?.scrollIntoView({
+          behavior: graphicsSpec.enableTransitions ? 'smooth' : 'auto',
+          block: 'center',
+        });
+        return;
+      }
+      if (e.key >= '1' && e.key <= '4') {
+        const currentQ = questions[focusedIdx];
+        if (!currentQ || (currentQ.question_type || 'MCQ_SINGLE') !== 'MCQ_SINGLE') return;
+        const dispIdx = Number(e.key) - 1;
+        if (dispIdx >= (currentQ.options?.length || 0)) return;
+        e.preventDefault();
+        const origIdx = currentQ.option_order?.[dispIdx] ?? dispIdx;
+        setAnswerState((prev) => {
+          const next = { ...prev, mcq: { ...prev.mcq, [currentQ.id]: origIdx } };
+          scheduleAutosave(next);
+          return next;
+        });
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [phase, questions, focusedIdx, visibleQuestionWindow, graphicsSpec.enableTransitions, scheduleAutosave]);
 
   // Guaranteed 3-second periodic local draft checkpoint during active exam taking (F5 / disconnect protection)
   useEffect(() => {
@@ -878,9 +997,12 @@ export function ExamRoomPage() {
       };
 
       try {
+        const guestToken =
+          loadGuestExamToken(examCode) || (exam?.id ? loadGuestExamToken(exam.id) : null);
         const res = await api.post<SubmissionResult>(
           `/api/public/exams/${encodedCode}/submit`,
-          payload
+          payload,
+          { headers: buildExamGuestHeaders(guestToken) }
         );
         sendProctorEvent({
           type: 'submit',
@@ -894,30 +1016,11 @@ export function ExamRoomPage() {
         setResult(res);
         setReviewFilter('all');
         setSyncedMistakeIndices({});
+        setGuestInviteDismissed(false);
         setQueuedOfflineMeta(null);
         setPhase('submitted');
-        const submitAwardId = res.submission_id || res.id || exam?.id || examCode;
-        const examTargetId = exam?.id || examCode;
-        awardMetaLearnCoin({
-          reason: 'exam_submit',
-          idempotencyKey: `exam_reward:${attemptId || submitAwardId}`,
-          label: 'Hoàn thành bài thi',
-          metadata: { exam_id: examTargetId, target_id: examTargetId, attempt_id: attemptId },
-        });
-        const maxScoreVal = (res.max_score_centi ?? totalScoreCenti ?? 1000) / 100;
-        const pct =
-          typeof res.score === 'number' && maxScoreVal > 0
-            ? (res.score / maxScoreVal) * 100
-            : res.total_questions > 0 && typeof res.correct_count === 'number'
-            ? (res.correct_count / res.total_questions) * 100
-            : 0;
-        if (pct >= 80) {
-          awardMetaLearnCoin({
-            reason: 'exam_high_score',
-            idempotencyKey: `exam_high_score:${attemptId || submitAwardId}`,
-            label: 'Đạt điểm cao ≥ 80%',
-            metadata: { exam_id: examTargetId, target_id: examTargetId, score_percent: pct },
-          });
+        if (isAuthenticated && (res.mlc_reward?.total_awarded_mlc || 0) > 0) {
+          void syncNow();
         }
         sessionStorage.removeItem(`ml_active_attempt_${examCode}`);
         await deleteExamDraft(draftKey);
@@ -1093,10 +1196,13 @@ export function ExamRoomPage() {
         void appendPendingCheatLogToSession(examCode, cheatEvt);
         return;
       }
+      const guestToken =
+        loadGuestExamToken(examCode) || (exam?.id ? loadGuestExamToken(exam.id) : null);
       api
         .post<{ violation_count: number; should_auto_submit: boolean }>(
           `/api/attempts/${attemptId}/cheat-log`,
-          { event_type, detail }
+          { event_type, detail },
+          { headers: buildExamGuestHeaders(guestToken) }
         )
         .then((res) => {
           setTabSwitches(res.violation_count);
@@ -1159,6 +1265,10 @@ export function ExamRoomPage() {
       toast.warning('Vui lòng nhập họ và tên.');
       return;
     }
+    if (shouldShowRequiredClassField(exam) && !className.trim()) {
+      toast.warning('Vui lòng nhập tên lớp trước khi bắt đầu làm bài.');
+      return;
+    }
     setStarting(true);
     try {
       let token = roomToken;
@@ -1176,7 +1286,11 @@ export function ExamRoomPage() {
         setRoomToken(token);
       }
 
-      const headers: Record<string, string> = {};
+      const existingGuestTok =
+        loadGuestExamToken(examCode) || (exam.id ? loadGuestExamToken(exam.id) : null);
+      const headers: Record<string, string> = {
+        ...buildExamGuestHeaders(existingGuestTok),
+      };
       if (token) headers['X-Exam-Room-Token'] = token;
 
       const res = await api.post<ExamStartResponse>(
@@ -1188,6 +1302,11 @@ export function ExamRoomPage() {
         },
         { headers }
       );
+
+      if (res.guest_session_id) {
+        saveGuestExamToken(examCode, res.guest_session_id);
+        if (exam.id) saveGuestExamToken(exam.id, res.guest_session_id);
+      }
 
       const unlimited = isUnlimitedExam(
         res.duration_minutes ?? exam.duration_minutes,
@@ -1326,12 +1445,18 @@ export function ExamRoomPage() {
   const handleCheckPractice = async (q: Question) => {
     if (!attemptId) return;
     try {
-      const res = await api.post<PracticeFeedback>(`/api/attempts/${attemptId}/check-question`, {
-        question_id: q.id,
-        selected_index: answerState.mcq[q.id] ?? null,
-        tf_answers: answerState.tf[q.id] || {},
-        short_answer: answerState.short[q.id] || '',
-      });
+      const guestToken =
+        loadGuestExamToken(examCode) || (exam?.id ? loadGuestExamToken(exam.id) : null);
+      const res = await api.post<PracticeFeedback>(
+        `/api/attempts/${attemptId}/check-question`,
+        {
+          question_id: q.id,
+          selected_index: answerState.mcq[q.id] ?? null,
+          tf_answers: answerState.tf[q.id] || {},
+          short_answer: answerState.short[q.id] || '',
+        },
+        { headers: buildExamGuestHeaders(guestToken) }
+      );
       setPracticeFeedback((prev) => ({ ...prev, [q.id]: res }));
       if (res.is_correct) {
         if (!practiceCorrectIdsRef.current.has(q.id)) {
@@ -1471,6 +1596,8 @@ export function ExamRoomPage() {
     setAiExplanations((p) => ({ ...p, [qid]: '' }));
 
     let receivedAny = false;
+    const guestToken =
+      loadGuestExamToken(examCode) || (exam?.id ? loadGuestExamToken(exam.id) : null);
     try {
       await explainQuestionStream(
         payload,
@@ -1484,11 +1611,12 @@ export function ExamRoomPage() {
             setAiExplanations((prev) => ({ ...prev, [qid]: (prev[qid] || '') + parsed.chunk }));
           }
         },
-        controller.signal
+        controller.signal,
+        { guestToken }
       );
 
       if (!receivedAny && !controller.signal.aborted) {
-        const fallback = await explainQuestion(payload);
+        const fallback = await explainQuestion(payload, { guestToken });
         const text =
           fallback.explanation ||
           fallback.explanation_markdown ||
@@ -1498,7 +1626,9 @@ export function ExamRoomPage() {
     } catch (streamErr) {
       if (controller.signal.aborted) return;
       try {
-        const fallback = await explainQuestion(payload);
+        const guestToken =
+          loadGuestExamToken(examCode) || (exam?.id ? loadGuestExamToken(exam.id) : null);
+        const fallback = await explainQuestion(payload, { guestToken });
         const text =
           fallback.explanation ||
           fallback.explanation_markdown ||
@@ -1546,7 +1676,8 @@ export function ExamRoomPage() {
 
   // ==================== LOBBY ====================
   if (phase === 'lobby') {
-    const loginRequired = !isAuthenticated;
+    const loginRequired = shouldRequireExamLogin(exam, isAuthenticated);
+    const requireClass = shouldShowRequiredClassField(exam);
     const isEnded = exam.available_to ? Date.now() > new Date(exam.available_to).getTime() : false;
     const durationVal = exam.duration_minutes ?? 45;
 
@@ -1624,7 +1755,7 @@ export function ExamRoomPage() {
             ) : (
               <form onSubmit={handleStartExam} className="mt-6 space-y-4">
                 <div>
-                  <label className="label">Họ và tên thí sinh</label>
+                  <label className="label">Họ và tên</label>
                   <input
                     className="input"
                     value={studentName}
@@ -1633,18 +1764,18 @@ export function ExamRoomPage() {
                     required
                   />
                 </div>
-                <div>
-                  <label className="label">
-                    Lớp {exam.ask_class_name ? '(bắt buộc)' : '(tùy chọn)'}
-                  </label>
-                  <input
-                    className="input"
-                    value={className}
-                    onChange={(e) => setClassName(e.target.value)}
-                    placeholder="Ví dụ: 12A1"
-                    required={Boolean(exam.ask_class_name)}
-                  />
-                </div>
+                {requireClass && (
+                  <div>
+                    <label className="label">Lớp (bắt buộc)</label>
+                    <input
+                      className="input"
+                      value={className}
+                      onChange={(e) => setClassName(e.target.value)}
+                      placeholder="Ví dụ: 12A1"
+                      required
+                    />
+                  </div>
+                )}
                 {exam.has_password && (
                   <div>
                     <label className="label flex items-center gap-1">
@@ -1661,14 +1792,18 @@ export function ExamRoomPage() {
                   </div>
                 )}
                 <button type="submit" disabled={starting} className="btn-accent w-full py-2.5">
-                  {starting ? 'Đang khởi tạo phòng thi...' : 'Bắt đầu làm bài'}
+                  {starting ? 'Đang khởi tạo phòng thi...' : 'Bắt đầu làm bài ngay'}
                 </button>
               </form>
             )}
           </div>
 
           {exam.leaderboard_public && (
-            <LeaderboardPanel shareCode={exam.share_code} initialMode={exam.leaderboard_mode} />
+            <LeaderboardPanel
+              shareCode={exam.share_code}
+              initialMode={exam.leaderboard_mode}
+              bountyPool={exam.bounty_pool}
+            />
           )}
         </div>
       </Layout>
@@ -1694,7 +1829,11 @@ export function ExamRoomPage() {
         ? Math.min(100, Math.round(((result.score || 0) / maxScoreNum) * 100))
         : 0;
     const showCelebration =
-      canShowScore && scorePct >= 80 && !settings.lowSpecMode && !settings.reduceMotion;
+      canShowScore &&
+      scorePct >= 80 &&
+      graphicsSpec.enableConfetti &&
+      !settings.lowSpecMode &&
+      !settings.reduceMotion;
 
     const correctTotal = rawDetails.filter((d) => d.is_correct).length;
     const wrongTotal = rawDetails.filter(
@@ -1809,6 +1948,60 @@ export function ExamRoomPage() {
             <p className="mt-1 text-sm text-ink-muted">
               {result.message || `Thí sinh: ${studentName}`}
             </p>
+
+            {/* Authoritative Server MLC Reward Outcome (Logged-in Accounts) */}
+            {isAuthenticated && result.mlc_reward && (
+              <div className="mt-4 inline-flex flex-wrap items-center justify-center gap-2 rounded-xl border border-amber-300/70 bg-amber-50/75 px-4 py-2 text-xs text-amber-900 dark:border-amber-700/60 dark:bg-amber-950/35 dark:text-amber-200">
+                <Coins className="h-4 w-4 shrink-0 text-amber-500" />
+                {result.mlc_reward.total_awarded_mlc > 0 ? (
+                  <span>
+                    Nhận <strong className="font-mono">+{result.mlc_reward.total_awarded_mlc} MLC</strong>
+                    {result.mlc_reward.top1_bounty_mlc > 0 && (
+                      <> (gồm <strong className="font-mono">+{result.mlc_reward.top1_bounty_mlc} MLC</strong> thưởng chạm Top 1!)</>
+                    )}
+                    {' '}· Hạn mức còn lại hôm nay:{' '}
+                    <span className="font-mono font-semibold">{result.mlc_reward.daily_remaining} MLC</span>
+                  </span>
+                ) : result.mlc_reward.reason === 'DAILY_CAP_REACHED' ? (
+                  <span>Bạn đã đạt trần thưởng {result.mlc_reward.daily_cap} MLC hôm nay — kết quả điểm vẫn được lưu đầy đủ.</span>
+                ) : result.mlc_reward.reason === 'NO_PERSONAL_BEST_IMPROVEMENT' ? (
+                  <span>Phá kỷ lục cá nhân trên đề này ở lần sau để nhận thêm phần MLC chênh lệch!</span>
+                ) : (
+                  <span>Kết quả bài thi đã được ghi nhận an toàn.</span>
+                )}
+              </div>
+            )}
+
+            {/* Non-blocking Dismissible Login Invite for Unauthenticated Submissions */}
+            {!isAuthenticated && !guestInviteDismissed && (
+              <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-accent-300/60 bg-accent-50/70 px-4 py-3 text-left text-xs dark:border-accent-800/60 dark:bg-accent-950/35">
+                <div className="min-w-0 flex-1">
+                  <p className="font-semibold text-ink">
+                    Đăng nhập để lưu lịch sử làm bài vĩnh viễn và nhận thưởng MLC!
+                  </p>
+                  <p className="mt-0.5 text-ink-muted">
+                    Kết quả lượt thi này đã được ghi nhận lên bảng xếp hạng. Tạo tài khoản miễn phí để lưu sổ câu sai và tích xu mua giao diện.
+                  </p>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <Link
+                    to="/login"
+                    state={{ from: `/exam/${encodedCode}` }}
+                    className="btn-accent px-3 py-1.5 text-xs"
+                  >
+                    Đăng nhập ngay
+                  </Link>
+                  <button
+                    type="button"
+                    onClick={() => setGuestInviteDismissed(true)}
+                    className="rounded-lg p-1.5 text-ink-muted hover:bg-surface hover:text-ink"
+                    aria-label="Đóng gợi ý đăng nhập"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+              </div>
+            )}
 
             {queuedOfflineMeta && (
               <div className="mt-3 inline-flex items-center justify-center gap-2 rounded-xl border border-amber-300 bg-amber-50 px-4 py-2.5 text-xs text-amber-800 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
@@ -1939,6 +2132,19 @@ export function ExamRoomPage() {
               </Link>
             </div>
           </div>
+
+          {/* Instant Lightweight SVG Speed & Accuracy Analytics by Part (I-IV) + 1-Click Save Mistakes */}
+          {access !== 'DISABLED' && rawDetails.length > 0 && (
+            <PostExamSectionAnalytics
+              details={rawDetails}
+              questions={questions}
+              timingsMs={timingsMs}
+              wrongCount={wrongTotal}
+              canSaveMistakes={isAuthenticated && Boolean(submissionServerId)}
+              savingAllMistakes={syncingAllMistakes}
+              onSaveAllWrong={() => void handleSyncAllWrongToNotebook()}
+            />
+          )}
 
           {/* Post-Exam Diagnostic Gap Analysis & 1-Click Practice */}
           {access !== 'DISABLED' && (
@@ -2399,7 +2605,11 @@ export function ExamRoomPage() {
           )}
 
           {exam.leaderboard_public && (
-            <LeaderboardPanel shareCode={exam.share_code} initialMode={exam.leaderboard_mode} />
+            <LeaderboardPanel
+              shareCode={exam.share_code}
+              initialMode={exam.leaderboard_mode}
+              bountyPool={exam.bounty_pool}
+            />
           )}
         </div>
       </Layout>
@@ -2420,13 +2630,24 @@ export function ExamRoomPage() {
 
   const jumpToQuestion = (idx: number) => {
     setFocusedIdx(idx);
+    if (idx >= visibleQuestionWindow) {
+      setVisibleQuestionWindow(idx + 30);
+    }
     setSheetOpen(false);
-    document.getElementById(`exam-q-${idx}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    setTimeout(() => {
+      document.getElementById(`exam-q-${idx}`)?.scrollIntoView({
+        behavior: graphicsSpec.enableTransitions ? 'smooth' : 'auto',
+        block: 'center',
+      });
+    }, 10);
   };
 
   return (
     <Layout>
-      <div className="space-y-5 pb-20 lg:pb-0">
+      <div
+        className={`exam-room-shell space-y-5 pb-20 lg:pb-0 ${focusMode ? 'mx-auto max-w-6xl px-2 pt-2' : ''}`}
+        data-exam-skin={activeExamSkin || undefined}
+      >
         {/* Sticky Top Control Bar */}
         <div className="card sticky top-2 z-30 flex flex-wrap items-center justify-between gap-3 px-4 py-3 shadow-sm">
           <div className="min-w-0">
@@ -2478,6 +2699,23 @@ export function ExamRoomPage() {
           </div>
 
           <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={toggleFocusMode}
+              className={`px-2.5 py-1.5 text-xs ${
+                focusMode ? 'btn-accent' : 'btn-secondary'
+              }`}
+              title={
+                focusMode
+                  ? 'Thoát chế độ thi tập trung'
+                  : 'Ẩn thanh bên và mở rộng không gian đề thi'
+              }
+            >
+              {focusMode ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+              <span className="hidden sm:inline">
+                {focusMode ? 'Thoát tập trung' : 'Tập trung'}
+              </span>
+            </button>
             <button
               type="button"
               onClick={() => setScratchpadOpen(true)}
@@ -2586,15 +2824,22 @@ export function ExamRoomPage() {
             }`}
           >
             {sections.map((sec) => {
-              const items = questions
+              const allSectionItems = questions
                 .map((q, idx) => ({ q, idx }))
                 .filter(({ q }) => (q.section || 'PART_I') === sec);
+              if (allSectionItems.length === 0) return null;
+              const items =
+                questions.length >= 50
+                  ? allSectionItems.filter(
+                      ({ idx }) => idx < visibleQuestionWindow || Math.abs(idx - focusedIdx) <= 8
+                    )
+                  : allSectionItems;
               if (items.length === 0) return null;
               return (
                 <section key={sec} className="space-y-4">
                   {!hideGroupTitles && (
                     <div className="rounded-xl border border-accent-200 bg-accent-50/70 px-4 py-2.5 text-sm font-semibold text-accent-900 dark:border-accent-900/60 dark:bg-accent-950/35 dark:text-accent-200">
-                      {SECTION_LABELS[sec]} ({items.length} câu)
+                      {SECTION_LABELS[sec]} ({allSectionItems.length} câu)
                     </div>
                   )}
 
@@ -2657,7 +2902,7 @@ export function ExamRoomPage() {
                         <div
                           id={`exam-q-${idx}`}
                           onClick={() => setFocusedIdx(idx)}
-                          className={`card scroll-mt-24 space-y-4 p-5 ${
+                          className={`card exam-q-card scroll-mt-24 space-y-4 p-5 ${
                             idx === focusedIdx ? 'border-accent-500' : ''
                           }`}
                         >
@@ -2760,7 +3005,7 @@ export function ExamRoomPage() {
                                   }}
                                   className={`flex min-h-[50px] items-start gap-2.5 rounded-xl border px-4 py-3 text-left text-base transition-colors ${
                                     selected
-                                      ? 'border-accent-500 bg-accent-50 text-ink dark:border-accent-500 dark:bg-accent-950/45'
+                                      ? `${graphicsTier >= 3 ? 'exam-opt-selected-fx ' : ''}border-accent-500 bg-accent-50 text-ink dark:border-accent-500 dark:bg-accent-950/45`
                                       : 'border-line bg-surface text-ink-secondary hover:bg-surface-muted'
                                   }`}
                                 >
@@ -3028,6 +3273,27 @@ export function ExamRoomPage() {
                 </section>
               );
             })}
+            {questions.length >= 50 && visibleQuestionWindow < questions.length && (
+              <div className="flex flex-wrap items-center justify-center gap-2 rounded-xl border border-line bg-surface-muted/40 p-4 text-xs">
+                <span className="text-ink-muted">
+                  Đang hiển thị tối ưu {Math.min(visibleQuestionWindow, questions.length)}/{questions.length} câu hỏi
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setVisibleQuestionWindow((w) => Math.min(questions.length, w + 40))}
+                  className="btn-secondary text-xs"
+                >
+                  Hiển thị thêm 40 câu
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setVisibleQuestionWindow(questions.length)}
+                  className="btn-ghost text-xs"
+                >
+                  Hiển thị toàn bộ
+                </button>
+              </div>
+            )}
           </div>
 
           <aside className="hidden lg:block">

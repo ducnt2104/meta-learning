@@ -692,3 +692,44 @@ export async function appendPendingCheatLogToSession(
     updated_at_ms: Date.now(),
   });
 }
+
+// ============================================================
+// v5.1 Local-First — Public Exam Instant Cache (Prefetch + F5)
+// ============================================================
+
+const PUB_EXAM_CACHE_PREFIX = 'pub_exam_cache:';
+
+export interface CachedPublicExamRecord<T = unknown> {
+  key: string;
+  share_code: string;
+  data: T;
+  cached_at_ms: number;
+}
+
+export async function saveCachedPublicExam<T = unknown>(
+  shareCode: string,
+  data: T
+): Promise<void> {
+  const code = normalizeExamSessionKey(shareCode);
+  if (!code) return;
+  const record: CachedPublicExamRecord<T> = {
+    key: `${PUB_EXAM_CACHE_PREFIX}${code}`,
+    share_code: code,
+    data,
+    cached_at_ms: Date.now(),
+  };
+  lsSet(record.key, record);
+  await idbPut(STORE_META, record);
+}
+
+export async function getCachedPublicExam<T = unknown>(
+  shareCode: string
+): Promise<CachedPublicExamRecord<T> | null> {
+  const code = normalizeExamSessionKey(shareCode);
+  if (!code) return null;
+  const key = `${PUB_EXAM_CACHE_PREFIX}${code}`;
+  const idbHit = await idbGet<CachedPublicExamRecord<T>>(STORE_META, key);
+  if (idbHit && idbHit.data) return idbHit;
+  const lsHit = lsGet<CachedPublicExamRecord<T> | null>(key, null);
+  return lsHit && lsHit.data ? lsHit : null;
+}

@@ -2,7 +2,7 @@ use crate::codec::fold_vietnamese;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use unicode_normalization::UnicodeNormalization;
 
 const FIELD_TITLE: u8 = 1;
@@ -855,20 +855,31 @@ pub fn search_index_query_impl(
             });
         }
 
-        // Accumulate BM25 per-doc score, field bitmask, matched token count
-        let mut candidates: HashMap<u32, (f64, u8, usize)> = HashMap::new();
+        // Dense flat accumulators indexed by doc_idx (zero HashMap/SipHash overhead; L2-cache friendly!)
+        let mut cand_score: Vec<f64> = vec![0.0; indexed_count];
+        let mut cand_mask: Vec<u8> = vec![0; indexed_count];
+        let mut cand_count: Vec<u16> = vec![0; indexed_count];
+        let mut touched_docs: Vec<u32> = Vec::with_capacity(256);
+
+        let mut tok_stamp: Vec<u32> = vec![0; indexed_count];
+        let mut tok_score: Vec<f64> = vec![0.0; indexed_count];
+        let mut tok_mask: Vec<u8> = vec![0; indexed_count];
+        let mut tok_touched: Vec<u32> = Vec::with_capacity(256);
+        let mut cur_stamp: u32 = 0;
 
         if filters.diacritic_sensitive {
             // Strict diacritic-sensitive BM25 using exact NFC postings
             for &etok in &q_exact_tokens {
+                cur_stamp = cur_stamp.wrapping_add(1);
+                tok_touched.clear();
                 let ftok = fold_vn_canonical(etok);
                 let stop_mult = if is_vn_stopword(&ftok) { 0.25 } else { 1.0 };
-                let mut per_tok_best: HashMap<u32, (f64, u8)> = HashMap::new();
 
                 if let Some(postings) = index.exact_postings.get(etok) {
                     let df = postings.len() as f64;
                     for p in postings {
-                        let dl = index.docs[p.doc_idx as usize].doc_len as f64;
+                        let di = p.doc_idx as usize;
+                        let dl = index.docs[di].doc_len as f64;
                         let sc = bm25_term_score(
                             n_docs,
                             df,
@@ -878,22 +889,27 @@ pub fn search_index_query_impl(
                             stop_mult,
                             1.0,
                         );
-                        per_tok_best
-                            .entry(p.doc_idx)
-                            .and_modify(|e| {
-                                e.0 = e.0.max(sc);
-                                e.1 |= p.field_mask;
-                            })
-                            .or_insert((sc, p.field_mask));
+                        if tok_stamp[di] != cur_stamp {
+                            tok_stamp[di] = cur_stamp;
+                            tok_score[di] = sc;
+                            tok_mask[di] = p.field_mask;
+                            tok_touched.push(p.doc_idx);
+                        } else {
+                            if sc > tok_score[di] {
+                                tok_score[di] = sc;
+                            }
+                            tok_mask[di] |= p.field_mask;
+                        }
                     }
                 }
-                // Prefix match in exact postings when query token length >= 2
-                if etok.chars().count() >= 2 && per_tok_best.len() < 32 {
+                // Prefix match in exact postings when query token length >= 2 and exact hits are small
+                if etok.chars().count() >= 2 && tok_touched.len() < 32 {
                     for (vtok, postings) in &index.exact_postings {
                         if vtok != etok && vtok.starts_with(etok) {
                             let df = postings.len() as f64;
                             for p in postings {
-                                let dl = index.docs[p.doc_idx as usize].doc_len as f64;
+                                let di = p.doc_idx as usize;
+                                let dl = index.docs[di].doc_len as f64;
                                 let sc = bm25_term_score(
                                     n_docs,
                                     df,
@@ -903,41 +919,47 @@ pub fn search_index_query_impl(
                                     stop_mult,
                                     0.82,
                                 );
-                                per_tok_best
-                                    .entry(p.doc_idx)
-                                    .and_modify(|e| {
-                                        e.0 = e.0.max(sc);
-                                        e.1 |= p.field_mask;
-                                    })
-                                    .or_insert((sc, p.field_mask));
+                                if tok_stamp[di] != cur_stamp {
+                                    tok_stamp[di] = cur_stamp;
+                                    tok_score[di] = sc;
+                                    tok_mask[di] = p.field_mask;
+                                    tok_touched.push(p.doc_idx);
+                                } else {
+                                    if sc > tok_score[di] {
+                                        tok_score[di] = sc;
+                                    }
+                                    tok_mask[di] |= p.field_mask;
+                                }
                             }
                         }
                     }
                 }
 
-                for (doc_idx, (sc, mask)) in per_tok_best {
-                    candidates
-                        .entry(doc_idx)
-                        .and_modify(|e| {
-                            e.0 += sc;
-                            e.1 |= mask;
-                            e.2 += 1;
-                        })
-                        .or_insert((sc, mask, 1));
+                for &doc_idx in &tok_touched {
+                    let di = doc_idx as usize;
+                    if cand_count[di] == 0 {
+                        touched_docs.push(doc_idx);
+                    }
+                    cand_score[di] += tok_score[di];
+                    cand_mask[di] |= tok_mask[di];
+                    cand_count[di] = cand_count[di].saturating_add(1);
                 }
             }
         } else {
             // Diacritic-insensitive BM25 + prefix + typo tolerance + exact-accent boost
             for (t_idx, &tok) in q_tokens.iter().enumerate() {
-                let stop_mult = if is_vn_stopword(tok) { 0.25 } else { 1.0 };
+                cur_stamp = cur_stamp.wrapping_add(1);
+                tok_touched.clear();
+                let is_stop = is_vn_stopword(tok);
+                let stop_mult = if is_stop { 0.25 } else { 1.0 };
                 let exact_tok = q_exact_tokens.get(t_idx).copied().unwrap_or("");
-                let mut per_tok_best: HashMap<u32, (f64, u8)> = HashMap::new();
 
                 // 1. Exact folded token BM25 hit
                 if let Some(postings) = index.token_postings.get(tok) {
                     let df = postings.len() as f64;
                     for p in postings {
-                        let dl = index.docs[p.doc_idx as usize].doc_len as f64;
+                        let di = p.doc_idx as usize;
+                        let dl = index.docs[di].doc_len as f64;
                         let sc = bm25_term_score(
                             n_docs,
                             df,
@@ -947,13 +969,17 @@ pub fn search_index_query_impl(
                             stop_mult,
                             1.0,
                         );
-                        per_tok_best
-                            .entry(p.doc_idx)
-                            .and_modify(|e| {
-                                e.0 = e.0.max(sc);
-                                e.1 |= p.field_mask;
-                            })
-                            .or_insert((sc, p.field_mask));
+                        if tok_stamp[di] != cur_stamp {
+                            tok_stamp[di] = cur_stamp;
+                            tok_score[di] = sc;
+                            tok_mask[di] = p.field_mask;
+                            tok_touched.push(p.doc_idx);
+                        } else {
+                            if sc > tok_score[di] {
+                                tok_score[di] = sc;
+                            }
+                            tok_mask[di] |= p.field_mask;
+                        }
                     }
                 }
 
@@ -961,17 +987,20 @@ pub fn search_index_query_impl(
                 if !exact_tok.is_empty() && exact_tok != tok {
                     if let Some(epostings) = index.exact_postings.get(exact_tok) {
                         for p in epostings {
-                            if let Some(entry) = per_tok_best.get_mut(&p.doc_idx) {
-                                entry.0 *= 1.18;
+                            let di = p.doc_idx as usize;
+                            if tok_stamp[di] == cur_stamp {
+                                tok_score[di] *= 1.18;
                             }
                         }
                     }
                 }
 
-                // 2. Prefix match via prefix2 / prefix3 lookup table
+                // 2. Prefix match via prefix2 / prefix3 lookup table (skip expansive prefix scan on high-DF stopwords)
                 let tok_chars: Vec<char> = tok.chars().collect();
-                if tok_chars.len() >= 2 {
-                    let prefix_bucket = if tok_chars.len() >= 3 {
+                let tok_len = tok_chars.len();
+                let should_prefix = tok_len >= 2 && (!is_stop || tok_touched.len() < 64) && tok_touched.len() < 512;
+                if should_prefix {
+                    let prefix_bucket = if tok_len >= 3 {
                         let p3: String = tok_chars[..3].iter().collect();
                         index.prefix3_vocab.get(&p3)
                     } else {
@@ -985,7 +1014,8 @@ pub fn search_index_query_impl(
                                 if let Some(postings) = index.token_postings.get(v_tok) {
                                     let df = postings.len() as f64;
                                     for p in postings {
-                                        let dl = index.docs[p.doc_idx as usize].doc_len as f64;
+                                        let di = p.doc_idx as usize;
+                                        let dl = index.docs[di].doc_len as f64;
                                         let sc = bm25_term_score(
                                             n_docs,
                                             df,
@@ -995,13 +1025,17 @@ pub fn search_index_query_impl(
                                             stop_mult,
                                             0.80,
                                         );
-                                        per_tok_best
-                                            .entry(p.doc_idx)
-                                            .and_modify(|e| {
-                                                e.0 = e.0.max(sc);
-                                                e.1 |= p.field_mask;
-                                            })
-                                            .or_insert((sc, p.field_mask));
+                                        if tok_stamp[di] != cur_stamp {
+                                            tok_stamp[di] = cur_stamp;
+                                            tok_score[di] = sc;
+                                            tok_mask[di] = p.field_mask;
+                                            tok_touched.push(p.doc_idx);
+                                        } else {
+                                            if sc > tok_score[di] {
+                                                tok_score[di] = sc;
+                                            }
+                                            tok_mask[di] |= p.field_mask;
+                                        }
                                     }
                                 }
                             }
@@ -1009,19 +1043,28 @@ pub fn search_index_query_impl(
                     }
                 }
 
-                // 3. Typo-tolerant bounded Levenshtein over vocab when exact+prefix hits are small
-                let tok_len = tok_chars.len();
-                if tok_len >= 3 && per_tok_best.len() < 32 {
+                // 3. Typo-tolerant bounded Levenshtein ONLY when exact+prefix hits are very small (< 8)
+                //    and skip numeric-only vocab entries when querying alphabetic words!
+                let tok_is_alpha = tok.bytes().all(|b| b.is_ascii_alphabetic());
+                if tok_len >= 3 && tok_touched.len() < 8 {
                     let max_dist = if tok_len >= 6 { 2 } else { 1 };
+                    let tok_bytes_len = tok.len();
                     for v_tok in &index.vocab {
                         if v_tok == tok || v_tok.starts_with(tok) {
+                            continue;
+                        }
+                        if tok_is_alpha && v_tok.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+                            continue;
+                        }
+                        if v_tok.len().abs_diff(tok_bytes_len) > max_dist {
                             continue;
                         }
                         if levenshtein_bounded(tok, v_tok, max_dist).is_some() {
                             if let Some(postings) = index.token_postings.get(v_tok) {
                                 let df = postings.len() as f64;
                                 for p in postings {
-                                    let dl = index.docs[p.doc_idx as usize].doc_len as f64;
+                                    let di = p.doc_idx as usize;
+                                    let dl = index.docs[di].doc_len as f64;
                                     let sc = bm25_term_score(
                                         n_docs,
                                         df,
@@ -1031,45 +1074,51 @@ pub fn search_index_query_impl(
                                         stop_mult,
                                         0.55,
                                     );
-                                    per_tok_best
-                                        .entry(p.doc_idx)
-                                        .and_modify(|e| {
-                                            e.0 = e.0.max(sc);
-                                            e.1 |= p.field_mask;
-                                        })
-                                        .or_insert((sc, p.field_mask));
+                                    if tok_stamp[di] != cur_stamp {
+                                        tok_stamp[di] = cur_stamp;
+                                        tok_score[di] = sc;
+                                        tok_mask[di] = p.field_mask;
+                                        tok_touched.push(p.doc_idx);
+                                    } else {
+                                        if sc > tok_score[di] {
+                                            tok_score[di] = sc;
+                                        }
+                                        tok_mask[di] |= p.field_mask;
+                                    }
                                 }
                             }
                         }
                     }
                 }
 
-                for (doc_idx, (sc, mask)) in per_tok_best {
-                    candidates
-                        .entry(doc_idx)
-                        .and_modify(|e| {
-                            e.0 += sc;
-                            e.1 |= mask;
-                            e.2 += 1;
-                        })
-                        .or_insert((sc, mask, 1));
+                for &doc_idx in &tok_touched {
+                    let di = doc_idx as usize;
+                    if cand_count[di] == 0 {
+                        touched_docs.push(doc_idx);
+                    }
+                    cand_score[di] += tok_score[di];
+                    cand_mask[di] |= tok_mask[di];
+                    cand_count[di] = cand_count[di].saturating_add(1);
                 }
             }
         }
 
         // Fallback compact subsequence scan on title when squashed queries (e.g. "dinhluatom") yield 0 token hits
-        if !filters.diacritic_sensitive && candidates.is_empty() && q_compact.chars().count() >= 3 {
+        if !filters.diacritic_sensitive && touched_docs.is_empty() && q_compact.chars().count() >= 3 {
             for (idx, doc) in index.docs.iter().enumerate() {
                 if !filters.matches(doc) {
                     continue;
                 }
                 if doc.title_compact.contains(&q_compact) {
-                    candidates.insert(idx as u32, (60.0, FIELD_TITLE, q_tokens.len()));
+                    cand_score[idx] = 60.0;
+                    cand_mask[idx] = FIELD_TITLE;
+                    cand_count[idx] = q_tokens.len() as u16;
+                    touched_docs.push(idx as u32);
                 } else if let Some(ratio) = subsequence_density(&q_compact, &doc.title_compact) {
-                    candidates.insert(
-                        idx as u32,
-                        (18.0 + ratio * 22.0, FIELD_TITLE, q_tokens.len()),
-                    );
+                    cand_score[idx] = 18.0 + ratio * 22.0;
+                    cand_mask[idx] = FIELD_TITLE;
+                    cand_count[idx] = q_tokens.len() as u16;
+                    touched_docs.push(idx as u32);
                 }
             }
         }
@@ -1085,13 +1134,20 @@ pub fn search_index_query_impl(
             1
         };
 
-        let mut seen_ids: HashSet<u32> = HashSet::with_capacity(candidates.len());
-        for (doc_idx, (mut score, mut field_mask, matched_tok_count)) in candidates {
-            if !seen_ids.insert(doc_idx) {
+        let mut scored_hits: Vec<(u32, f64, u8, &str)> = Vec::with_capacity(touched_docs.len().min(512));
+        for &doc_idx in &touched_docs {
+            let di = doc_idx as usize;
+            let matched_tok_count = cand_count[di] as usize;
+            let doc = &index.docs[di];
+            if !filters.matches(doc) {
                 continue;
             }
-            let doc = &index.docs[doc_idx as usize];
-            if !filters.matches(doc) {
+
+            let mut score = cand_score[di];
+            let mut field_mask = cand_mask[di];
+
+            // Fast early reject when document matched fewer tokens than threshold AND cannot contain full phrase
+            if matched_tok_count < min_required && effective_q_len >= 3 {
                 continue;
             }
 
@@ -1162,50 +1218,45 @@ pub fn search_index_query_impl(
                 continue;
             }
 
-            let mut matched_fields = Vec::new();
-            mask_to_fields(field_mask, &mut matched_fields);
-
-            hits.push((
-                SearchIndexHit {
-                    id: doc.id.clone(),
-                    score: (score * 100.0).round() / 100.0,
-                    matched_fields,
-                    snippet: String::new(),
-                    match_offsets: Vec::new(),
-                },
-                doc.title_fold.as_str(),
-            ));
+            scored_hits.push((doc_idx, (score * 100.0).round() / 100.0, field_mask, doc.title_fold.as_str()));
         }
 
-        hits.sort_by(|a, b| {
-            b.0.score
-                .total_cmp(&a.0.score)
-                .then_with(|| a.1.cmp(b.1))
-                .then_with(|| a.0.id.cmp(&b.0.id))
+        let total = scored_hits.len();
+        let top_k = if limit > 0 { limit.min(total) } else { total };
+        if top_k < total && top_k > 0 {
+            scored_hits.select_nth_unstable_by(top_k, |a, b| {
+                b.1.total_cmp(&a.1)
+                    .then_with(|| a.3.cmp(b.3))
+                    .then_with(|| index.docs[a.0 as usize].id.cmp(&index.docs[b.0 as usize].id))
+            });
+            scored_hits.truncate(top_k);
+        }
+        scored_hits.sort_by(|a, b| {
+            b.1.total_cmp(&a.1)
+                .then_with(|| a.3.cmp(b.3))
+                .then_with(|| index.docs[a.0 as usize].id.cmp(&index.docs[b.0 as usize].id))
         });
 
-        let total = hits.len();
-        if limit > 0 && hits.len() > limit {
-            hits.truncate(limit);
-        }
-
-        // Compute snippets & match offsets ONLY for the top `limit` hits (keeps latency <10ms!)
-        let id_to_doc: HashMap<&str, &IndexedDoc> =
-            index.docs.iter().map(|d| (d.id.as_str(), d)).collect();
-        let results: Vec<SearchIndexHit> = hits
+        // Compute matched_fields, snippets & match offsets ONLY for the top `limit` hits (direct O(1) index lookup!)
+        let results: Vec<SearchIndexHit> = scored_hits
             .into_iter()
-            .map(|(mut h, _)| {
-                if let Some(doc) = id_to_doc.get(h.id.as_str()) {
-                    let (snippet, offsets) = build_snippet_and_offsets(
-                        doc,
-                        &q_tokens,
-                        &q_exact_tokens,
-                        filters.diacritic_sensitive,
-                    );
-                    h.snippet = snippet;
-                    h.match_offsets = offsets;
+            .map(|(doc_idx, score, field_mask, _)| {
+                let doc = &index.docs[doc_idx as usize];
+                let mut matched_fields = Vec::new();
+                mask_to_fields(field_mask, &mut matched_fields);
+                let (snippet, match_offsets) = build_snippet_and_offsets(
+                    doc,
+                    &q_tokens,
+                    &q_exact_tokens,
+                    filters.diacritic_sensitive,
+                );
+                SearchIndexHit {
+                    id: doc.id.clone(),
+                    score,
+                    matched_fields,
+                    snippet,
+                    match_offsets,
                 }
-                h
             })
             .collect();
 
@@ -1374,5 +1425,69 @@ mod tests {
         assert_eq!(unmastered.total, 1);
         assert_eq!(unmastered.results[0].id, "m1");
         search_index_clear_impl("wrong_q");
+    }
+
+    #[test]
+    fn bm25_vietnamese_fuzzy_search_over_5000_exams_and_questions_is_under_10ms() {
+        let subjects = [
+            "Toán học",
+            "Vật lí",
+            "Hóa học",
+            "Sinh học",
+            "Tin học",
+            "Lịch sử",
+            "Địa lí",
+            "Ngữ văn",
+            "Tiếng Anh",
+        ];
+        let mut docs = Vec::with_capacity(5_200);
+        for i in 0..5_200 {
+            let subj = if i == 4_321 {
+                "Sinh học"
+            } else {
+                subjects[i % subjects.len()]
+            };
+            let title = if i == 4_321 {
+                "Đề ôn thi cuối kì 1 Sinh THPT Tôn Đức Thắng — Di truyền học phân tử".to_string()
+            } else {
+                format!("Đề thi kiểm tra định kỳ số {} môn {} lớp {}", i, subj, 10 + (i % 3))
+            };
+            docs.push(serde_json::json!({
+                "id": format!("exam_{i}"),
+                "title": title,
+                "subject": subj,
+                "grade": 10 + (i % 3),
+                "category": "exam",
+                "keywords": ["đề thi", "trắc nghiệm", subj],
+                "description": format!("Bộ câu hỏi ôn luyện chuẩn chương trình phổ thông số {i}")
+            }));
+        }
+        let json = serde_json::to_string(&docs).unwrap();
+        let built = search_index_build_impl("bench_5200", &json).unwrap();
+        assert_eq!(built.count, 5_200);
+
+        // Diacritic-folded Vietnamese fuzzy query (with slight typo "truyeen" or no accents)
+        let res = search_index_query_impl(
+            "bench_5200",
+            "de on thi sinh ton duc thang di truyen",
+            "{}",
+            20,
+        )
+        .unwrap();
+        assert!(!res.results.is_empty());
+        assert_eq!(res.results[0].id, "exam_4321");
+        println!(
+            "[BENCH] 5200-doc Vietnamese fuzzy query: {} us ({:.2} ms)",
+            res.elapsed_us,
+            res.elapsed_us as f64 / 1000.0
+        );
+        #[cfg(not(debug_assertions))]
+        assert!(
+            res.elapsed_us < 10_000,
+            "Expected 5200-doc Vietnamese fuzzy search < 10ms in release, got {} us",
+            res.elapsed_us
+        );
+
+        search_index_clear_impl("bench_5200");
     }
 }

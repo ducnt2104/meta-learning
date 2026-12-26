@@ -3,6 +3,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import {
   Bookmark,
   Clock,
+  Coins,
   Eye,
   FileText,
   Filter,
@@ -18,6 +19,7 @@ import { useAuth } from '@/contexts/AuthContext';
 import { useToast } from '@/contexts/ToastContext';
 import { usePagination } from '@/hooks/usePagination';
 import { getPublicExams, toggleExamBookmark } from '@/lib/api';
+import { cancelExamPrefetch, scheduleExamPrefetch } from '@/lib/examPrefetch';
 import {
   DURATION_BUCKET_OPTIONS,
   examDifficultyLabel,
@@ -355,6 +357,10 @@ export function PublicExamsTab() {
           {items.map((exam) => (
             <article
               key={exam.id}
+              onMouseEnter={() => scheduleExamPrefetch(exam.code)}
+              onMouseLeave={() => cancelExamPrefetch(exam.code)}
+              onFocus={() => scheduleExamPrefetch(exam.code)}
+              onBlur={() => cancelExamPrefetch(exam.code)}
               className="card flex flex-col justify-between gap-3.5 p-4 transition-colors hover:border-accent-500/60"
             >
               <div className="space-y-2.5">
@@ -373,6 +379,12 @@ export function PublicExamsTab() {
                     <span className="rounded-full border border-line px-2 py-0.5 text-[10px] font-medium text-ink-muted">
                       {examDifficultyLabel(exam.difficulty)}
                     </span>
+                    {exam.bounty_pool?.enabled && exam.bounty_pool.remaining_balance > 0 && (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 font-mono text-[10px] font-bold text-amber-700 dark:text-amber-300">
+                        <Coins className="h-3 w-3" />
+                        {exam.bounty_pool.remaining_balance.toLocaleString('vi-VN')} MLC
+                      </span>
+                    )}
                   </div>
 
                   <button

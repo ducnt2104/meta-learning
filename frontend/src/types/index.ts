@@ -44,6 +44,86 @@ export function isTeacherOrAboveRole(role?: UserRole | string | null): boolean {
 export type Difficulty = 'easy' | 'medium' | 'hard';
 export type KeyStatus = 'HEALTHY' | 'COOLDOWN' | 'DEAD';
 
+export type GraphicsTier = 1 | 2 | 3 | 4 | 5;
+
+export type BountyPoolStatus = 'NONE' | 'ACTIVE' | 'SETTLING' | 'SETTLED' | 'REFUNDED';
+
+export interface BountyPayoutRecord {
+  user_id: string;
+  display_name: string;
+  rank: number;
+  payout_type: string;
+  amount_mlc: number;
+  idempotency_key: string;
+  paid_at: string;
+}
+
+export interface ExamBountyPool {
+  enabled: boolean;
+  total_funded: number;
+  remaining_balance: number;
+  status: BountyPoolStatus;
+  top1_milestone_reward: number;
+  one_time_per_user: boolean;
+  jackpot_splits_pct: [number, number, number];
+  funded_by?: string | null;
+  settled_at?: string | null;
+  settlement_summary?: BountyPayoutRecord[];
+}
+
+export interface SubmitMlcOutcome {
+  score_awarded_mlc: number;
+  top1_bounty_mlc: number;
+  total_awarded_mlc: number;
+  is_personal_best: boolean;
+  reached_rank?: number | null;
+  daily_cap: number;
+  daily_remaining: number;
+  reason: string;
+  wallet_balance?: number | null;
+}
+
+export interface ExamEquippedLoadout {
+  exam_theme?: string | null;
+  answer_effect?: string | null;
+  transition_effect?: string | null;
+  timer_style?: string | null;
+  celebration_effect?: string | null;
+}
+
+export interface ExamShopItem {
+  id: string;
+  category:
+    | 'exam_theme'
+    | 'answer_effect'
+    | 'transition_effect'
+    | 'timer_style'
+    | 'celebration_effect'
+    | string;
+  name: string;
+  description: string;
+  price_mlc: number;
+  rarity: string;
+  preview_tokens: string[];
+  css_key: string;
+  min_graphics_tier: number;
+  sort_order: number;
+}
+
+export interface MlcLedgerItem {
+  id: string;
+  user_id: string;
+  idempotency_key: string;
+  kind: string;
+  delta_mlc: number;
+  balance_after: number;
+  exam_id?: string | null;
+  title_vi: string;
+  metadata?: Record<string, unknown>;
+  created_at: string;
+  created_at_ms: number;
+}
+
 export interface User {
   id: string;
   username: string;
@@ -55,6 +135,7 @@ export interface User {
   education_level?: EducationLevel | string;
   grade_level?: string;
   school_name?: string | null;
+  default_graphics_tier?: GraphicsTier | number | null;
   class_ids?: string[];
   created_at?: string;
 }
@@ -261,6 +342,7 @@ export interface Exam {
   parent_exam_id?: string | null;
   sub_exam_code?: string | null;
   dynamic_matrix_enabled?: boolean;
+  bounty_pool?: ExamBountyPool | null;
   created_at?: string;
   updated_at?: string;
 }
@@ -307,6 +389,7 @@ export interface PublicExamResponse {
   anti_cheat_config?: AntiCheatConfig;
   scoring_rule?: ScoringRule;
   dynamic_matrix_enabled?: boolean;
+  bounty_pool?: ExamBountyPool | null;
   creator_name?: string;
 }
 
@@ -333,6 +416,8 @@ export interface ExamStartResponse {
   passages?: ReadingPassage[];
   question_order?: string[];
   option_orders?: Record<string, number[]>;
+  guest_session_id?: string | null;
+  attempt_seed?: string;
 }
 
 export interface ExamAnswerInput {
@@ -409,6 +494,8 @@ export interface SubmissionResult {
   question_results?: SubmissionDetail[];
   details?: SubmissionDetail[];
   diagnostic_report?: import('./exams').DiagnosticGapReport | null;
+  mlc_reward?: SubmitMlcOutcome | null;
+  is_guest_submission?: boolean;
   cheat_logs?: CheatLogEntry[];
   submitted_at?: string;
   created_at?: string;

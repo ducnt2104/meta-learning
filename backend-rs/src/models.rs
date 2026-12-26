@@ -100,6 +100,8 @@ pub struct User {
     #[serde(default)]
     pub dashboard_layout: Vec<String>,
     #[serde(default)]
+    pub default_graphics_tier: Option<u8>,
+    #[serde(default)]
     pub token_version: u32,
     pub created_at: String,
     pub updated_at: String,
@@ -125,6 +127,8 @@ pub struct UserPublic {
     pub muted_until_ms: Option<i64>,
     #[serde(default)]
     pub dashboard_layout: Vec<String>,
+    #[serde(default)]
+    pub default_graphics_tier: Option<u8>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -144,6 +148,7 @@ impl From<User> for UserPublic {
             school_name: u.school_name,
             muted_until_ms: u.muted_until_ms,
             dashboard_layout: u.dashboard_layout,
+            default_graphics_tier: u.default_graphics_tier,
             created_at: u.created_at,
             updated_at: u.updated_at,
         }
@@ -165,6 +170,7 @@ impl From<&User> for UserPublic {
             school_name: u.school_name.clone(),
             muted_until_ms: u.muted_until_ms,
             dashboard_layout: u.dashboard_layout.clone(),
+            default_graphics_tier: u.default_graphics_tier,
             created_at: u.created_at.clone(),
             updated_at: u.updated_at.clone(),
         }
@@ -635,6 +641,8 @@ pub struct Exam {
     pub sub_exam_code: Option<String>,
     #[serde(default)]
     pub dynamic_matrix_enabled: bool,
+    #[serde(default)]
+    pub bounty_pool: Option<ExamBountyPool>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -677,6 +685,8 @@ pub struct ExamAttempt {
     pub sub_exam_code: Option<String>,
     #[serde(default)]
     pub snapshot_id: Option<String>,
+    #[serde(default)]
+    pub attempt_seed: String,
     #[serde(default)]
     pub draft_answers: Vec<AnswerEntry>,
     #[serde(default)]

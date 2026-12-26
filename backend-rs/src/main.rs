@@ -3,6 +3,7 @@ mod ai_cache;
 mod ai_grading;
 mod analytics;
 mod auth;
+mod bounty;
 mod cache;
 mod catalog_phase2_data;
 mod catalog_registry;
@@ -87,6 +88,7 @@ async fn main() {
     if !db_ok {
         tracing::warn!("Starting HTTP server without active MongoDB connection (health endpoint reports db_connected: false).");
     }
+    db.spawn_health_monitor();
 
     let gemini = Arc::new(GeminiPool::new_tiered(
         cfg.gemini_api_keys.clone(),
@@ -124,13 +126,14 @@ async fn main() {
         worker,
         started_at: Instant::now(),
     };
+    bounty::spawn_bounty_settlement_sweeper(state.clone());
 
     let cors = build_cors(&cfg.cors_origin);
     let limiter = RateLimiter::new();
 
     let api_router = Router::new()
-        // Health (Render / load-balancer / monitoring)
-        .route("/healthz", get(routes::health::health_check))
+        // Health (Render / load-balancer / monitoring — /healthz is O(1) < 5ms)
+        .route("/healthz", get(routes::health::healthz_fast))
         .route("/api/health", get(routes::health::health_check))
         // Auth (Real Email OTP + Profile)
         .route("/api/auth/request-otp", post(routes::auth::request_otp))
@@ -439,6 +442,14 @@ async fn main() {
         .route(
             "/api/exams/{id}/create-remedial-exam",
             post(routes::exams::create_remedial_exam_from_analytics),
+        )
+        .route(
+            "/api/exams/{id}/bounty/fund",
+            post(bounty::fund_exam_bounty_endpoint),
+        )
+        .route(
+            "/api/exams/{id}/bounty/settle",
+            post(bounty::settle_exam_bounty_endpoint),
         )
         .route("/api/ws/proctor/{exam_id}", get(routes::exams::proctor_ws_handler))
         .route("/api/public/featured-exams", get(routes::exams::featured_exams))
@@ -814,6 +825,16 @@ async fn main() {
             post(routes::economy::equip_preset_by_id),
         )
         .route("/api/economy/ledger", get(routes::economy::list_ledger))
+        .route("/api/economy/mlc-ledger", get(bounty::list_mlc_ledger))
+        .route("/api/economy/exam-shop", get(bounty::get_exam_shop))
+        .route(
+            "/api/economy/exam-shop/purchase",
+            post(bounty::purchase_exam_shop_item),
+        )
+        .route(
+            "/api/economy/exam-shop/equip",
+            put(bounty::equip_exam_shop_item),
+        )
         .route("/api/economy/sync-outbox", post(routes::economy::sync_outbox))
         .route("/api/economy/mystery-box", post(routes::economy_v3::open_mystery_box))
         .route("/api/economy/mystery-box/open", post(routes::economy_v3::open_mystery_box))
@@ -958,6 +979,7 @@ fn build_cors(origin_cfg: &str) -> CorsLayer {
             header::ACCEPT,
             header::IF_NONE_MATCH,
             header::HeaderName::from_static("x-exam-room-token"),
+            header::HeaderName::from_static("x-exam-guest-token"),
         ])
         .expose_headers([
             header::ETAG,

@@ -28,6 +28,7 @@ pub struct AzotaLeaderboardEntry {
     pub status: GradingStatus,
     pub sub_exam_code: Option<String>,
     pub is_viewer: bool,
+    pub is_guest: bool,
     // v2.6: All 3 metrics computed simultaneously per participant
     pub highest_score: f64,
     pub highest_score_centi: i64,
@@ -54,6 +55,9 @@ pub struct AzotaLeaderboardResponse {
     pub viewer_rank: Option<usize>,
     pub entries: Vec<AzotaLeaderboardEntry>,
     pub available_classes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
 }
 
 struct ParticipantMetrics<'a> {
@@ -170,6 +174,35 @@ pub fn build_azota_leaderboard_v2(
     search_query: Option<&str>,
     viewer_user_id: Option<&str>,
 ) -> AzotaLeaderboardResponse {
+    build_azota_leaderboard_v3(
+        submissions,
+        config,
+        class_filter,
+        search_query,
+        viewer_user_id,
+        None,
+        None,
+        None,
+    )
+}
+
+/// Authoritative Backend Leaderboard v3:
+/// - Computes ALL 3 metrics (`highest`, `first`, `latest`) for every participant simultaneously
+/// - Multi-tier sort by teacher-configured `priority_order` (#1 -> #2 -> #3)
+/// - Tie-breaker on priority #1 attempt (`duration_asc` or `submitted_asc`, integer seconds)
+/// - Competition Ranking (1, 2, 2, 4) applied globally BEFORE display filters
+/// - Supports guest viewer identification (`is_guest`, `is_viewer`) & cursor-based pagination
+#[allow(clippy::too_many_arguments)]
+pub fn build_azota_leaderboard_v3(
+    submissions: &[Submission],
+    config: &LeaderboardConfig,
+    class_filter: Option<&str>,
+    search_query: Option<&str>,
+    viewer_user_id: Option<&str>,
+    viewer_guest_sid: Option<&str>,
+    cursor: Option<&str>,
+    limit: Option<usize>,
+) -> AzotaLeaderboardResponse {
     let normalized = config.clone().normalized();
     let order = &normalized.priority_order;
 
@@ -249,7 +282,16 @@ pub fn build_azota_leaderboard_v2(
         let is_viewer = viewer_user_id
             .zip(primary.student_id.as_deref())
             .map(|(v, sid)| v == sid)
-            .unwrap_or(false);
+            .unwrap_or(false)
+            || viewer_guest_sid
+                .zip(primary.guest_session_id.as_deref())
+                .map(|(vg, gsid)| vg == gsid)
+                .unwrap_or(false);
+        let is_guest = primary
+            .student_id
+            .as_deref()
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true);
 
         let highest_centi = pm.highest.effective_score_centi();
         let first_centi = pm.first.effective_score_centi();
@@ -275,6 +317,7 @@ pub fn build_azota_leaderboard_v2(
             status: primary.status,
             sub_exam_code: primary.sub_exam_code.clone(),
             is_viewer,
+            is_guest,
             highest_score: centi_to_points(highest_centi),
             highest_score_centi: highest_centi,
             highest_duration_seconds: pm.highest.effective_duration_ms() / 1000,
@@ -319,6 +362,29 @@ pub fn build_azota_leaderboard_v2(
         })
         .collect();
 
+    let total_filtered = filtered.len();
+    let offset = cursor
+        .and_then(|c| c.trim().parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(total_filtered);
+
+    let (paged_entries, next_cursor, has_more) = match limit.filter(|&l| l > 0) {
+        Some(lim) => {
+            let end = (offset + lim).min(total_filtered);
+            let slice = filtered[offset..end].to_vec();
+            let more = end < total_filtered;
+            let next = if more { Some(end.to_string()) } else { None };
+            (slice, next, more)
+        }
+        None => {
+            if offset > 0 {
+                (filtered[offset..].to_vec(), None, false)
+            } else {
+                (filtered, None, false)
+            }
+        }
+    };
+
     AzotaLeaderboardResponse {
         mode: normalized.primary_as_legacy_mode(),
         enabled: normalized.enabled,
@@ -326,8 +392,10 @@ pub fn build_azota_leaderboard_v2(
         tie_breaker: normalized.tie_breaker,
         total_participants,
         viewer_rank,
-        entries: filtered,
+        entries: paged_entries,
         available_classes: classes_set,
+        next_cursor,
+        has_more,
     }
 }
 
@@ -533,5 +601,38 @@ mod tests {
                 LeaderboardCriterion::First
             ]
         );
+    }
+
+    #[test]
+    fn v3_leaderboard_handles_1_2_2_4_ties_guest_flags_and_cursor_pagination() {
+        let mut g_sub = make_sub("s-g", None, "Khách Minh", "12A1", 900, 120_000, 1_200_000);
+        g_sub.guest_session_id = Some("gs_demo_1".into());
+        let subs = vec![
+            make_sub("s-1", Some("u1"), "An", "12A1", 1000, 100_000, 1_000_000),   // rank 1
+            make_sub("s-2", Some("u2"), "Bình", "12A1", 900, 120_000, 1_200_000), // rank 2 (exact tie with Guest!)
+            g_sub,                                                                 // rank 2 (exact tie: 9.0, 120s, 1_200_000)
+            make_sub("s-4", Some("u4"), "Dũng", "12A2", 800, 90_000, 1_300_000),  // rank 4 (skips 3 -> 1-2-2-4!)
+        ];
+        let cfg = LeaderboardConfig::default();
+
+        // Page 1 (limit 2) with viewer_guest_sid = "gs_demo_1"
+        let page1 = build_azota_leaderboard_v3(&subs, &cfg, None, None, None, Some("gs_demo_1"), None, Some(2));
+        assert_eq!(page1.total_participants, 4);
+        assert_eq!(page1.entries.len(), 2);
+        assert!(page1.has_more);
+        assert_eq!(page1.next_cursor.as_deref(), Some("2"));
+        assert_eq!(page1.entries[0].rank, 1);
+        assert_eq!(page1.entries[1].rank, 2);
+        assert_eq!(page1.viewer_rank, Some(2));
+
+        // Page 2 (cursor "2", limit 2)
+        let page2 = build_azota_leaderboard_v3(&subs, &cfg, None, None, None, Some("gs_demo_1"), page1.next_cursor.as_deref(), Some(2));
+        assert_eq!(page2.entries.len(), 2);
+        assert!(!page2.has_more);
+        assert!(page2.next_cursor.is_none());
+        assert_eq!(page2.entries[0].rank, 2);
+        assert!(page2.entries[0].is_guest);
+        assert_eq!(page2.entries[1].rank, 4);
+        assert!(!page2.entries[1].is_guest);
     }
 }

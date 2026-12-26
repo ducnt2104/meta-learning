@@ -1823,6 +1823,7 @@ mod tests {
             school_name: None,
             muted_until_ms: None,
             dashboard_layout: Vec::new(),
+            default_graphics_tier: None,
             token_version: 0,
             created_at: String::new(),
             updated_at: String::new(),

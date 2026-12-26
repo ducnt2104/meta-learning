@@ -210,6 +210,43 @@ export function setAuthToken(token: string | null): void {
   }
 }
 
+const EXAM_GUEST_TOKEN_PREFIX = 'ml_exam_guest_tok_';
+
+export function saveGuestExamToken(examKey: string, token: string | null): void {
+  const norm = (examKey || '').trim().toUpperCase();
+  if (!norm) return;
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const key = `${EXAM_GUEST_TOKEN_PREFIX}${norm}`;
+    if (token && token.trim()) {
+      localStorage.setItem(key, token.trim());
+    } else {
+      localStorage.removeItem(key);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function loadGuestExamToken(examKey: string): string | null {
+  const norm = (examKey || '').trim().toUpperCase();
+  if (!norm) return null;
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    return localStorage.getItem(`${EXAM_GUEST_TOKEN_PREFIX}${norm}`);
+  } catch {
+    return null;
+  }
+}
+
+export function clearGuestExamToken(examKey: string): void {
+  saveGuestExamToken(examKey, null);
+}
+
+export function buildExamGuestHeaders(guestToken?: string | null): Record<string, string> {
+  return guestToken && guestToken.trim() ? { 'X-Exam-Guest-Token': guestToken.trim() } : {};
+}
+
 interface RequestOptions extends RequestInit {
   skipAuth?: boolean;
   isBlob?: boolean;
@@ -448,11 +485,13 @@ export async function apiStreamPost(
   path: string,
   body: unknown,
   onEvent: (ev: SseEvent) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  extraHeaders?: Record<string, string>
 ): Promise<void> {
   const isFormData = typeof FormData !== 'undefined' && body instanceof FormData;
   const headers = new Headers({
     Accept: 'text/event-stream',
+    ...(extraHeaders || {}),
   });
   if (!isFormData) {
     headers.set('Content-Type', 'application/json');
@@ -847,7 +886,7 @@ function extractStreamTextFromSseData(raw: string): { chunk: string; full?: stri
 
 export async function explainQuestion(
   payload: ExplainQuestionPayload,
-  options?: AiRequestOptions
+  options?: AiRequestOptions & { guestToken?: string | null }
 ): Promise<ExplainQuestionResponse> {
   const cacheKey = buildExplainCacheKey(payload);
 
@@ -862,7 +901,10 @@ export async function explainQuestion(
   const { signal, cleanup } = createAbortableAiRequest(channelKey, options?.signal);
 
   try {
-    const res = await api.post<ExplainQuestionResponse>('/api/ai/explain-question', payload, { signal });
+    const res = await api.post<ExplainQuestionResponse>('/api/ai/explain-question', payload, {
+      signal,
+      headers: buildExamGuestHeaders(options?.guestToken),
+    });
     const text = res.explanation || res.explanation_markdown || '';
     if (text.trim()) {
       void setAiCachedValue(cacheKey, 'explain_question', res, options?.ttlMs);
@@ -877,7 +919,7 @@ export async function explainQuestionStream(
   payload: ExplainQuestionPayload,
   onEvent: (ev: SseEvent) => void,
   signal?: AbortSignal,
-  options?: Omit<AiRequestOptions, 'signal'>
+  options?: Omit<AiRequestOptions, 'signal'> & { guestToken?: string | null }
 ): Promise<void> {
   const cacheKey = buildExplainCacheKey(payload);
 
@@ -916,7 +958,8 @@ export async function explainQuestionStream(
         }
         onEvent(ev);
       },
-      managed.signal
+      managed.signal,
+      buildExamGuestHeaders(options?.guestToken)
     );
 
     const finalText = (fullOverride || accumulated).trim();
@@ -1792,9 +1835,10 @@ export async function getMySubmissionsPage(
   return normalizePageResponse<SubmissionResult>(raw, limit, page);
 }
 
-export const getSubmissionReview = (submissionId: string) =>
+export const getSubmissionReview = (submissionId: string, guestToken?: string | null) =>
   api.get<SubmissionReviewResponse>(
-    `/api/submissions/${encodeURIComponent(submissionId)}/review`
+    `/api/submissions/${encodeURIComponent(submissionId)}/review`,
+    { headers: buildExamGuestHeaders(guestToken) }
   );
 
 export const syncSubmissionMistakes = (
@@ -2415,6 +2459,78 @@ export const contributeGroupSpace = (groupId: string, amount_mlc: number) =>
   api.post<{ ok: boolean; space_level: number; space_mlc_pool: number; wallet?: UserWallet }>(
     `/api/groups/${encodeURIComponent(groupId)}/contribute`,
     { amount_mlc }
+  );
+
+// ============================================================
+// 12. Phase 3 & 4 — Exam Bounty Pool Escrow, Exam Room Shop & Unified MLC Ledger
+// ============================================================
+
+export const fundExamBounty = (
+  examId: string,
+  payload: import('@/types').ExamBountyPool
+) =>
+  api.post<{ ok: boolean; bounty_pool: import('@/types').ExamBountyPool }>(
+    `/api/exams/${encodeURIComponent(examId)}/bounty/fund`,
+    payload
+  );
+
+export const settleExamBounty = (examId: string, closeExamNow = true) =>
+  api.post<{
+    ok: boolean;
+    settled: boolean;
+    already_settled: boolean;
+    total_disbursed_mlc: number;
+    refunded_to_creator_mlc: number;
+    payouts: import('@/types').BountyPayoutRecord[];
+  }>(`/api/exams/${encodeURIComponent(examId)}/bounty/settle`, {
+    close_exam_now: closeExamNow,
+  });
+
+export interface ExamShopResponse {
+  items: import('@/types').ExamShopItem[];
+  owned_items: string[];
+  exam_equipped: import('@/types').ExamEquippedLoadout;
+  balance: number;
+}
+
+export const getExamShop = () => api.get<ExamShopResponse>('/api/economy/exam-shop');
+
+export const purchaseExamShopItem = (itemId: string, idempotencyKey?: string) =>
+  api.post<{
+    ok: boolean;
+    purchased: boolean;
+    already_owned: boolean;
+    balance: number;
+    owned_items: string[];
+    exam_equipped: import('@/types').ExamEquippedLoadout;
+    item_id: string;
+  }>('/api/economy/exam-shop/purchase', {
+    item_id: itemId,
+    idempotency_key: idempotencyKey,
+  });
+
+export const equipExamShopItem = (itemId: string, category?: string) =>
+  api.put<{
+    ok: boolean;
+    exam_equipped: import('@/types').ExamEquippedLoadout;
+  }>('/api/economy/exam-shop/equip', {
+    item_id: itemId,
+    category,
+  });
+
+export interface MlcLedgerPageResponse {
+  items: import('@/types').MlcLedgerItem[];
+  next_cursor: string | null;
+  has_more: boolean;
+}
+
+export const getMlcLedger = (params?: { cursor?: string | null; limit?: number; kind?: string }) =>
+  api.get<MlcLedgerPageResponse>(
+    `/api/economy/mlc-ledger${toQueryString({
+      cursor: params?.cursor || undefined,
+      limit: params?.limit ?? 20,
+      kind: params?.kind || undefined,
+    })}`
   );
 
 export const economyApi = {

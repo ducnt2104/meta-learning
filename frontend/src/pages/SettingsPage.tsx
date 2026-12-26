@@ -37,6 +37,7 @@ import { openHandbook } from '@/components/HandbookCornerWidget';
 import { launchOnboardingTour } from '@/components/OnboardingTour';
 import { GiftcodeRedeemModal } from '@/components/GiftcodeRedeemModal';
 import { GlobalAudioPlayer } from '@/components/audio/GlobalAudioPlayer';
+import { GraphicsTierPanel } from '@/components/GraphicsTierPanel';
 import {
   readAudioMixerPrefs,
   writeAudioMixerPrefs,
@@ -152,7 +153,7 @@ export function SettingsPage() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const { user, isAuthenticated, updateProfile } = useAuth();
-  const { settings, persistedTheme, updateSettings, setBorderRadius, resetSettings } = useTheme();
+  const { settings, persistedTheme, isSystemTheme, setColorMode, updateSettings, setBorderRadius, resetSettings } = useTheme();
   const {
     wallet,
     syncStatus,
@@ -564,6 +565,56 @@ export function SettingsPage() {
         {/* TAB 2: Giao diện & Kho đồ đã sở hữu */}
         {activeTab === 'appearance' && (
           <div className="space-y-6">
+            {/* Auto System Light/Dark Mode Selector (Zero-FOUC) */}
+            <section className="card space-y-3 p-5 sm:p-6">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-base font-semibold text-ink">Chế độ Sáng / Tối tự động</h2>
+                  <p className="mt-0.5 text-xs text-ink-muted">
+                    Mặc định đồng bộ tức thì theo hệ điều hành của bạn và chuyển mượt mà khi thiết bị đổi chế độ ngày/đêm.
+                  </p>
+                </div>
+                <div className="inline-flex rounded-xl border border-line bg-surface-muted/50 p-1 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setColorMode('system')}
+                    className={`rounded-lg px-3 py-1.5 font-semibold transition-colors ${
+                      isSystemTheme
+                        ? 'bg-accent-600 text-white shadow-sm'
+                        : 'text-ink-secondary hover:text-ink'
+                    }`}
+                  >
+                    Tự động theo hệ thống
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setColorMode('light')}
+                    className={`rounded-lg px-3 py-1.5 font-semibold transition-colors ${
+                      !isSystemTheme && persistedTheme === 'light'
+                        ? 'bg-accent-600 text-white shadow-sm'
+                        : 'text-ink-secondary hover:text-ink'
+                    }`}
+                  >
+                    Sáng
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setColorMode('dark')}
+                    className={`rounded-lg px-3 py-1.5 font-semibold transition-colors ${
+                      !isSystemTheme && persistedTheme === 'dark'
+                        ? 'bg-accent-600 text-white shadow-sm'
+                        : 'text-ink-secondary hover:text-ink'
+                    }`}
+                  >
+                    Tối
+                  </button>
+                </div>
+              </div>
+            </section>
+
+            {/* 5-Tier Adaptive Graphics & Live FPS Preview */}
+            <GraphicsTierPanel />
+
             <section className="card space-y-5 p-5 sm:p-6">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
@@ -989,6 +1040,8 @@ export function SettingsPage() {
         {/* TAB 5: Hiệu năng & Dữ liệu ngoại tuyến */}
         {activeTab === 'performance' && (
           <div className="space-y-6">
+            <GraphicsTierPanel />
+
             <section className="card space-y-3 p-5 sm:p-6">
               <h2 className="flex items-center gap-2 text-base font-semibold text-ink">
                 <Cpu className="h-4 w-4 text-accent-600" /> Hiệu năng & Tập trung

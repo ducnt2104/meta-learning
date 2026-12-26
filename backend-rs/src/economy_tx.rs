@@ -7,7 +7,8 @@ use crate::catalog_registry;
 use crate::error::{AppError, AppResult};
 use crate::models::{now_iso, User};
 use crate::models_v3::{
-    CoinLedgerEntry, MlcTransactionDoc, ProfileSnapshotDoc, RewardLedgerDoc, UserWalletDoc,
+    CoinLedgerEntry, ExamEquippedLoadout, MlcLedgerDoc, MlcTransactionDoc, ProfileSnapshotDoc,
+    RewardLedgerDoc, UserWalletDoc,
 };
 use crate::routes::economy::get_or_init_wallet;
 use mongodb::bson::doc;
@@ -136,6 +137,7 @@ pub async fn capture_profile_snapshot(
         daily_streak: wallet.daily_streak,
         owned_items: wallet.owned_items,
         equipped: wallet.equipped,
+        exam_equipped: wallet.exam_equipped,
         presets: wallet.presets,
         wallet_version: wallet.version,
         created_at: now,
@@ -339,6 +341,7 @@ async fn execute_in_session(
     let tx_col = db.collection::<MlcTransactionDoc>("mlc_transactions");
     let ledger_col = db.collection::<CoinLedgerEntry>("coin_ledger");
     let reward_ledger_col = db.collection::<RewardLedgerDoc>("reward_ledger");
+    let mlc_ledger_col = db.collection::<MlcLedgerDoc>("mlc_ledger");
 
     let existing_tx = tx_col
         .find_one(doc! { "idempotency_key": idemp })
@@ -473,6 +476,21 @@ async fn execute_in_session(
         .session(&mut *session)
         .await;
 
+    let unified_ledger = crate::bounty::build_mlc_ledger_doc(
+        &spec.user_id,
+        idemp,
+        &spec.kind,
+        effective_delta,
+        updated_wallet.balance,
+        &spec.metadata,
+        now,
+        now_ms,
+    );
+    let _ = mlc_ledger_col
+        .insert_one(&unified_ledger)
+        .session(&mut *session)
+        .await;
+
     Ok(MlcTxOutcome {
         wallet: updated_wallet,
         tx_doc,
@@ -494,6 +512,7 @@ async fn execute_standalone_atomic(
     let tx_col = db.collection::<MlcTransactionDoc>("mlc_transactions");
     let ledger_col = db.collection::<CoinLedgerEntry>("coin_ledger");
     let reward_ledger_col = db.collection::<RewardLedgerDoc>("reward_ledger");
+    let mlc_ledger_col = db.collection::<MlcLedgerDoc>("mlc_ledger");
 
     let wallet_before = get_or_init_wallet(db, &spec.user_id).await?;
     let (effective_delta, next_balance) = compute_balance_transition(&wallet_before, spec)?;
@@ -616,6 +635,18 @@ async fn execute_standalone_atomic(
         created_at_ms: now_ms,
     };
     let _ = ledger_col.insert_one(&ledger_entry).await;
+
+    let unified_ledger = crate::bounty::build_mlc_ledger_doc(
+        &spec.user_id,
+        idemp,
+        &spec.kind,
+        effective_delta,
+        updated_wallet.balance,
+        &spec.metadata,
+        now,
+        now_ms,
+    );
+    let _ = mlc_ledger_col.insert_one(&unified_ledger).await;
 
     Ok(MlcTxOutcome {
         wallet: updated_wallet,
@@ -780,6 +811,7 @@ mod tests {
                 theme: "cyberpunk".into(),
                 ..Default::default()
             },
+            exam_equipped: ExamEquippedLoadout::default(),
             presets: vec![],
             onboarding_completed_v1: true,
             read_handbook_chapters: vec![],
